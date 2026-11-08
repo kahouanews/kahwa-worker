@@ -1,0 +1,331 @@
+# Kahwa — Cloudflare Worker: TEXT-ONLY backup publishing leg.
+# Part 4 of the Kahwa FINAL CHAIN (2026-11-07).
+#
+# Deploy:  npx wrangler deploy
+# See README.md for the full deploy checklist (KV namespace, secrets).
+#
+# HARD RULES for this file:
+# - NO secret VALUES here. Tokens go in via `wrangler secret put`
+#   (see the SECRETS section below). Page IDs are public numeric IDs;
+#   they are vars, but still replace the placeholders before deploy.
+# - PUBLISHING_ENABLED stays "false" until the owner turns publishing
+#   on. DRY_RUN stays "true" until the first live test is approved.
+
+name = "kahwa-worker"
+main = "worker.js"
+compatibility_date = "2026-11-07"
+
+# --- Plain-text config (NOT secrets) -----------------------------------
+[vars]
+PUBLISHING_ENABLED = "false"   # master kill switch: "true" only when the owner turns publishing on
+DRY_RUN = "true"               # "true" = log what would be posted, post nothing (even if publishing is on)
+WORKER_ENABLED = "true"        # "false" = Worker does nothing at all (second kill switch)
+HAYA_POST_ENABLED = "false"    # "false" = Haya (tech) slots are CHECK-ONLY: the Worker never posts for Haya (GLUE.md §1.2 — no verified Haya publish step). Flip to "true" only when a Haya publish step is confirmed and the owner approves.
+
+# CAPACITY (vs schedule — see worker.js CAPACITY note):
+# The scheduled rate is 8 slots/day per page via CircleCI (24 full
+# posts/day). The Worker text leg can post far beyond that via
+# POST /burst — these two vars bound it. Defaults = the safe
+# scheduled rate; raise ONLY deliberately, with measurement.
+DAILY_TEXT_CAP_PER_PAGE = "8"   # max Worker text posts per page per day (all legs: slots + burst)
+BURST_MAX_PER_CALL = "2"        # max posts per /burst call (CPU: ~2–4 ms per post of a 10 ms cap)
+
+# LLM legs — FIXED ordered chain in worker.js (llmLegs), BEST→WEAKEST,
+# new legs on top, old legs below as the safety net (owner rule
+# 2026-11-07: add on top, never delete). NO provider selector var:
+# the chain always walks top→bottom and falls over automatically.
+# Gemini Gemma 4 is the PRODUCTION PRIMARY and the default first
+# leg (revised order 2026-11-08 — Groq signup is blocked; Groq is
+# the aspirational #1 and retakes the top the day a signup
+# succeeds). Z.ai is #1 on paper only — PROTOTYPE-ONLY, test-first
+# behind ZAI_TEST_ENABLED="true". LLM_START_LEG (a leg id, testing
+# only — leave unset in production) starts the walk at one leg.
+LLM_START_LEG = ""           # testing only; "" = top of the chain
+# Groq (ranks 7–9, IF signup ever unblocks): 30 RPM, 1,000 req/day,
+# 200,000 tokens/day PER MODEL, no card — 300 posts/day = 30% of
+# RPD / ~45% of TPD on ONE model. Production default within Groq
+# is openai/gpt-oss-120b (rank 7), then qwen/qwen3.8-27b (rank 8 —
+# best Arabic, but PREVIEW: Groq says "evaluation purposes only,
+# should not be used in production", research 2026-11-08), then
+# openai/gpt-oss-20b (rank 9).
+# CORRECTION: the model is qwen3.8-27b — "qwen3-32b" does NOT exist
+# on Groq (retired; qwen3.6-27b was renamed qwen3.8-27b on 14 Sep
+# 2026). NOTE (2026-11-08): Groq signup is BLOCKED for the project
+# email (signup_blocked) — at deploy the chain skips ranks 7–9
+# (no key) and falls through; the order is unchanged. Only
+# documented route: support@groq.com / console.groq.com/support.
+LLM_GROQ_MODEL = "qwen/qwen3.8-27b"   # rank 8 leg (PREVIEW, eval-only); rank 7 is hardcoded gpt-oss-120b in worker.js
+LLM_GROQ_ENDPOINT = "https://api.groq.com/openai/v1/chat/completions"
+# Z.ai (rank 3, TEST-FIRST): $0 on official pricing, no cap
+# published, UNPROVEN. Leave ZAI_TEST_ENABLED="false" until a live
+# test confirms signup works with no card/phone and a call succeeds.
+# Endpoint verified 2026-11-07: https://api.z.ai/api/paas/v4/
+# chat/completions, model "glm-4.7-flash". Third-party rate hints
+# (~1 QPS, ~1,000 calls/day) are UNOFFICIAL.
+ZAI_TEST_ENABLED = "false"
+LLM_ZAI_MODEL = "glm-4.7-flash"
+LLM_ZAI_ENDPOINT = "https://api.z.ai/api/paas/v4/chat/completions"
+# --- Scheduler legs (REVISED 2026-11-08, Buffer-alternative research) ---
+# Order: 0 Graph API direct → 1 Buffer Free → 2 Voholabs (TEST-FIRST)
+# → 3 Activepieces → 4 Make → 5 Status 200 → 6 Ampli → 7 Zapier →
+# 8 Metricool (manual-only) → 9 Manual (Business Suite/Publer).
+# NOTE: ranks 8–9 are manual-only LAST-RESORT legs (no API on Free,
+# so they cannot be automated — owner decision 2026-11-08: keep them
+# manual). They are used only if all automated legs fail; if all
+# automated legs fail the slot is also retried automatically by the
+# T+90 sweep.
+# VOHO_TEST_ENABLED stays "false" until the Voholabs live test passes
+# (same pattern as ZAI_TEST_ENABLED). VOHO_API_BASE is empty until the
+# live test records the real API base URL + endpoints. Buffer channel
+# IDs are vars (public IDs, not secrets) — set them at deploy.
+# STATUS200_ENDPOINT / AMPLI_ENDPOINT are empty until their exact
+# API paths are verified at deploy (empty = leg skipped).
+VOHO_TEST_ENABLED = "false"
+VOHO_API_BASE = ""
+BUFFER_CHANNEL_ID_NEWS = ""
+BUFFER_CHANNEL_ID_SPORTS = ""
+BUFFER_CHANNEL_ID_HAYA = ""
+STATUS200_ENDPOINT = ""
+AMPLI_ENDPOINT = ""
+# Workers AI (rank 4): gpt-oss-120b "@cf/openai/gpt-oss-120b"
+# (~4,841 neurons/day of the 10,000/day free pool — fits).
+# Alternates (set the var, no code change):
+# "@cf/zai-org/glm-4.7-flash" or "@cf/google/gemma-4-26b-a4b-it"
+# (~1,700/day each). Qwen3.8-27B does NOT fit (~13,541/day) —
+# NEVER use it here.
+LLM_WORKERS_AI_MODEL = "@cf/openai/gpt-oss-120b"
+# Gemini (ranks 0–1, PRODUCTION PRIMARY): model ids are vars —
+# verify on the AI Studio console at deploy (Google renames models;
+# a 404 moves to the next leg). Limits VERIFIED in our own AI Studio
+# 2026-11-08 ~00:17 CET (Default Gemini Project, Free tier): Gemma 4
+# 30 RPM / 16K TPM / 14.4K RPD; Flash-Lite 15 / 250K / 500; Flash
+# 5 / 250K / 20 — per-project, console-only, NOT guaranteed. Live
+# smoke test PASSED 2026-11-08 ~00:19 CET (AI Studio Playground,
+# gemma-4-31b-it returned Arabic headlines, no rate-limit error —
+# the banner was a stale peak warning). Latency 24.9s for one
+# headline prompt (875 tokens — the prompt invited multiple
+# options); real post prompts ask for ONE short headline, and a
+# slow leg is moved past by the chain's 25s budget / breaker. Gemma
+# uses DIRECT AI Studio only — Gemma via OpenRouter is DEAD.
+# Gemini 3.8 Flash is NOT a leg (20 RPD — fails outright at 300/day).
+LLM_GEMINI_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models"
+LLM_GEMINI_FLASHLITE_MODEL = "gemini-3.5-flash-lite"
+LLM_GEMINI_GEMMA_MODEL = "gemma-4-31b-it"
+# NVIDIA NIM (rank 2, EXISTING connected leg — NOT a candidate):
+# secret NVIDIA_API_KEY already exists in ALL THREE repos and the
+# NIM lane is wired into the project's lane_proxy.py (nvidia-ds,
+# nvidia-mistral, nvidia-glm, nvidia-kimi; HANDOVER 2026-11-05 +
+# INFISICAL-SYNC-DESIGN.md). The account was opened with a phone
+# (SMS) before, so the phone barrier is already passed.
+# IMMEDIATE BRIDGE / FIRST FAILOVER — but NEVER the named production
+# primary (Trial Terms ban production twice). KEY VALIDITY
+# UNVERIFIED — probe needs the key value (in GitHub secrets / vault;
+# do NOT attempt to read it). Standing rule: the whole project must
+# be on tffhjhfxdguu@gmail.com, so if the working key turns out to
+# be momomani1995's, that is a MIGRATION item, not a reason to drop
+# the leg. Model: DeepSeek-V4.1 Flash — the only DeepSeek model left
+# free on NIM (R1/V3 removed 11 Sep 2026). Reported ceiling 40 RPM /
+# 10,000 RPD — NVIDIA publishes no limit table: a ceiling, NOT a
+# guarantee (in Hark's time the lane ran ~40 req/min, ~10,000
+# req/day). Lane health (research 2026-11-08): nvidia-ds alive,
+# nvidia-glm alive ONLY on glm-5.3-flash, nvidia-mistral alive
+# (Large 4), nvidia-kimi DEAD. Fix nvidia-glm to glm-5.3-flash and
+# drop / re-point nvidia-kimi in lane_proxy.py. PHONE/SMS
+# verification is REQUIRED to generate a (new) key; models EOL
+# with HTTP 410. Verify the model id at deploy; empty = leg skipped.
+LLM_NIM_ENDPOINT = "https://integrate.api.nvidia.com/v1/chat/completions"
+LLM_NIM_MODEL = "deepseek-ai/deepseek-v4.1-flash"
+# IteraCompute (rank 5, BRIDGE ONLY): Qwen3.8-27B, 30M tokens/month,
+# 160,000 TPM, 128K context — but the free promotion ENDS
+# 2026-11-24 00:00 PT. Email/Google signup, no card, no automatic
+# paid overage (429 at exhaustion); shared spare capacity, queues
+# possible, no SLA. Endpoint is empty by default — VERIFY the base
+# URL + model id at deploy and fill it in; empty = leg skipped.
+LLM_ITERACOMPUTE_ENDPOINT = ""
+LLM_ITERACOMPUTE_MODEL = "qwen/qwen3.8-27b"
+# Hetzner (rank 6, LAST RESORT ONLY): qwen3.8-27b, 10 req/60s, no
+# daily cap published; EXPERIMENTAL, production forbidden, no SLA.
+# Endpoint is empty by default — VERIFY in Hetzner docs at deploy
+# and fill it in (likely https://inference.hetzner.cloud/v1/chat/completions);
+# empty = leg skipped. Token minting may need payment verification.
+LLM_HETZNER_ENDPOINT = ""
+LLM_HETZNER_MODEL = "qwen3.8-27b"
+# OLD legs (legacy last-resort — kept per the never-delete rule).
+# Mistral (rank 10): phone/SMS verification CONFIRMED mandatory for
+# NEW accounts (community check 2026-11-07); limits unpublished
+# since 7 Oct 2026; Large 3 deprecated 31 Oct. The old key expires
+# 2026-12-01 — renew ONLY if the owner wants this leg alive.
+LLM_MISTRAL_ENDPOINT = "https://api.mistral.ai/v1/chat/completions"
+LLM_MISTRAL_MODEL = "ministral-8b-latest"
+# LLM7 (rank 11): 100k tokens/24h, 1 req/s, 60/min, 250/hour; key
+# expires 2026-12-01. Model is a var — set from the project's lane
+# config at deploy; empty = leg skipped.
+LLM_LLM7_ENDPOINT = "https://api.llm7.io/v1/chat/completions"
+LLM_LLM7_MODEL = ""
+# Dahl (rank 12): 100M tokens ONCE per account, one-time trial.
+# InferX (rank 13): $0 models, cap unpublished. Zro (rank 14):
+# NEW 1 Nov 2026, free daily GLM-5.3 Flash, amount unpublished.
+# Endpoint/model are vars — set from the project's lane config at
+# deploy; empty = leg skipped.
+LLM_DAHL_ENDPOINT = ""
+LLM_DAHL_MODEL = ""
+LLM_INFERX_ENDPOINT = ""
+LLM_INFERX_MODEL = ""
+LLM_ZRO_ENDPOINT = ""
+LLM_ZRO_MODEL = ""
+# OpenRouter (rank 15): :free, 50/day; CORRECTED DOWN — 12 free
+# models (was 16), only 5/16 answered reliably in a 10-day test;
+# Gemma via OpenRouter is DEAD (0/20) — use direct AI Studio only.
+# Model is a var — pick a :free model at deploy; empty = skipped.
+LLM_OPENROUTER_ENDPOINT = "https://openrouter.ai/api/v1/chat/completions"
+LLM_OPENROUTER_MODEL = ""
+# SambaNova (rank 16, DeepSeek-V3.1): EVAL/BACKUP A/B ONLY —
+# 20/day cap vs 300 needed; free tier for NEW accounts disputed
+# (community check says dead since Aug/Sep 2026). KNOWN-DEAD FOR
+# NEW ACCOUNTS (console demands a payment method; $5 one-time
+# trial only). Kept per the never-delete rule; fails fast.
+# Verify the model id at deploy.
+LLM_SAMBANOVA_ENDPOINT = "https://api.sambanova.ai/v1/chat/completions"
+LLM_SAMBANOVA_MODEL = "DeepSeek-V3.1"
+# Cohere (rank 17): 1,000 calls/month, EVAL-ONLY, barred from
+# production use; endpoint shape UNVERIFIED (OpenAI compatibility
+# endpoint — verify at deploy).
+LLM_COHERE_ENDPOINT = "https://api.cohere.com/compatibility/v1/chat/completions"
+LLM_COHERE_MODEL = "command-r7b"
+# BeatAPI (rank 18): limited-time, 1 RPM. IONET (rank 19): no
+# verified free tier. Endpoint/model are vars; empty = skipped.
+LLM_BEATAPI_ENDPOINT = ""
+LLM_BEATAPI_MODEL = ""
+LLM_IONET_ENDPOINT = ""
+LLM_IONET_MODEL = ""
+# KNOWN-DEAD (kept, fail fast — ranks 21–22): HF Inference (free
+# credit $0 since 7 Oct 2026); GitHub Models (retired 30 Jul 2026).
+LLM_HF_ENDPOINT = "https://router.huggingface.co/v1/chat/completions"
+LLM_HF_MODEL = ""
+LLM_GITHUB_ENDPOINT = "https://models.github.ai/inference/chat/completions"
+LLM_GITHUB_MODEL = ""
+
+# DeepSeek OWN API: NO free tier (prepaid + phone) — NOT a leg.
+# Only a possible PAID fallback (~$1.60/month at this volume) if
+# the owner ever decides to pay — he has not. Do not add a key.
+# NO thinking/reasoning models in the post legs (DeepSeek-R1 and
+# similar): ~1,500–3,000 thinking tokens/post, 50–90s latency —
+# non-thinking instruct models only.
+
+FB_API_VERSION = "v26.0"
+
+# Page IDs — REPLACE with the real numeric Page IDs before deploy.
+# (Public IDs, not secrets — but never guess them; copy from
+# facebook.com > Page > Settings, or GET /me/accounts.)
+FB_PAGE_ID_NEWS = "REPLACE_WITH_NEWS_PAGE_ID"
+FB_PAGE_ID_SPORTS = "REPLACE_WITH_SPORTS_PAGE_ID"
+FB_PAGE_ID_TECH = "REPLACE_WITH_TECH_PAGE_ID"
+
+# --- Secrets (set with `wrangler secret put <NAME>` — NEVER here) ----
+#   GROQ_API_KEY         Groq API key (free tier) — ranks 7–9, only if signup ever unblocks (rank 7 = gpt-oss-120b)
+#   ZAI_API_KEY          Z.ai API key (free tier) — rank 3, TEST-FIRST ONLY
+#                        (used only when ZAI_TEST_ENABLED="true")
+#   VOHO_API_KEY         Voholabs API key — scheduler rank 2, TEST-FIRST ONLY
+#                        (used only when VOHO_TEST_ENABLED="true")
+#   BUFFER_API_KEY       Buffer personal API key — scheduler rank 1 (expires
+#                        2026-11-27; regenerate 24–26 Nov with 1-YEAR expiry, human step)
+#   ACTIVEPIECES_WEBHOOK_URL  Activepieces flow webhook — scheduler rank 3
+#                        (1 flow + router covering all 3 Pages)
+#   MAKE_WEBHOOK_URL     Make scenario webhook — scheduler rank 4
+#   ZAPIER_WEBHOOK_URL   Zapier webhook — scheduler rank 7, micro-emergency
+#   STATUS200_API_KEY    Status 200 Uploads API key — scheduler rank 5, emergency
+#   AMPLI_API_KEY        Ampli API key — scheduler rank 6, emergency
+#   GEMINI_API_KEY       Google AI Studio key (free tier) — ranks 0–1, PRODUCTION PRIMARY
+#   ITERACOMPUTE_API_KEY IteraCompute key — rank 5, bridge only (free promotion ends 2026-11-24)
+#   HETZNER_API_KEY      Hetzner Inference API token — rank 6, last resort only
+#   NIM_API_KEY          NVIDIA NIM key (build.nvidia.com) — rank 2, existing connected leg, immediate bridge/first failover (key validity unverified — verify at deploy; never the named production primary)
+#   MISTRAL_API_KEY      Mistral key — rank 10, legacy last-resort
+#   LLM7_API_KEY         LLM7 key — rank 11, legacy (expires 2026-12-01)
+#   DAHL_API_KEY         Dahl key — rank 12, legacy
+#   INFERX_API_KEY       InferX key — rank 13, legacy
+#   ZRO_API_KEY          Zro key — rank 14, legacy
+#   OPENROUTER_API_KEY   OpenRouter key — rank 15, legacy
+#   SAMBANOVA_API_KEY    SambaNova key — rank 16, DeepSeek-V3.1, eval/backup A/B only, known-dead for new accounts
+#   COHERE_API_KEY       Cohere trial key — rank 17, legacy, eval-only
+#   BEATAPI_API_KEY      BeatAPI key — rank 18, legacy
+#   IONET_API_KEY        IONET key — rank 19, legacy
+#   HF_API_KEY           Hugging Face token — rank 21, known-dead ($0 credit)
+#   GITHUB_MODELS_TOKEN  GitHub PAT — rank 22, known-dead (retired)
+#   FB_PAGE_TOKEN_NEWS   Long-lived Page access token, Kahwa News page
+#   FB_PAGE_TOKEN_SPORTS Long-lived Page access token, Kahwa Sports page
+#   FB_PAGE_TOKEN_TECH   Long-lived Page access token, Haya Tech page
+#   WORKER_ADMIN_KEY     Random string protecting POST /run (manual runs)
+#   KAHWA_GLUE_TRIGGER_KEY  Shared key for the GLUE endpoints
+#                        (/health, /slot-check, /mark-done, /slot-state,
+#                        /sweep, /burst) — generated by the Workers builder,
+#                        pasted by the owner into the cron-job.org jobs.
+#   CIRCLECI_PERSONAL_TOKEN  CircleCI personal API token (sweep ONLY:
+#                        re-firing a missed slot). Same token as the
+#                        cron-job.org trigger jobs hold; never logged,
+#                        never returned by any endpoint. If unset, the
+#                        sweep skips the re-fire and goes straight to
+#                        the Worker backup.
+# Rotate any token the same way: `wrangler secret put <NAME>` then
+# `npx wrangler deploy` is NOT needed for secrets (they apply live).
+
+# --- Cron triggers (3 of the 5 free-tier max; 2 spare) -----------------
+# All times UTC. Slot N starts at 07:00 + (N-1)*2 h (S1 07:00 ...
+# S8 21:00) = 08:00–22:00 CET (GLUE.md §1.2). Slots are PER PAGE:
+# every page runs all 8 slots at the same times, so each trigger
+# covers all 3 pages for its slot time (worker.js scheduled() loops
+# PAGES). Typical cost per invocation is ~0.1 ms per page (KV dedup
+# short-circuit); only pages CircleCI actually missed do the
+# expensive feed+LLM+post path.
+#   T1  "30 7,9,11,13,15,17,19,21 * * *"
+#                               T+30 backup check for each slot:
+#                               CircleCI claims at :00 and finishes
+#                               ~:05–:07, so at :30 the run is done
+#                               (or clearly missed) and KV has
+#                               propagated. Checking at :10 was a
+#                               race (a healthy run is mid-flight).
+#   T2  "30 8,10,12,14,16,18,20,22 * * *"
+#                               T+90 retry sweep for each slot
+#                               (90 min after the slot start).
+#   T3  "30 5 * * *"            daily 05:30 token-health check (log-only).
+#   T4/T5 (spare — unallocated; do not use without updating README.md)
+# worker.js routes on scheduledTime (minute 30), NOT on the cron
+# string, so these patterns can change without touching code.
+# NOTE on clocks: these self-triggers are the Worker's PRIMARY check
+# clock. cron-job.org ALSO has 24 /slot-check jobs at T+30 (GLUE.md
+# §3.3) as the redundant backup clock — both call the same
+# idempotent endpoint, so a double invocation is harmless. At deploy
+# time verify the Cloudflare account has >=3 free cron triggers;
+# if not, delete T1/T2 here and rely on cron-job.org only.
+[triggers]
+crons = [
+  "30 7,9,11,13,15,17,19,21 * * *",
+  "30 8,10,12,14,16,18,20,22 * * *",
+  "30 5 * * *",
+]
+
+# --- KV (dedup + state) -------------------------------------------------
+# Create first: npx wrangler kv namespace create KAHWA_STATE
+# Then paste the returned id below (and the preview_id for local dev).
+# Free tier (verify at deploy on the Cloudflare dashboard): 100,000
+# reads/day, 1,000 writes/day. This Worker does ~1,400 reads/day
+# (/health reads 24 slot keys every 30 min) and ~100 writes/day —
+# far inside the allowance. Burst traffic adds ~4 KV ops per post.
+# Slot keys use the GLUE contract format slot:<page>:<YYYY-MM-DD>:<N>
+# (e.g. slot:news:2026-11-08:3) — see worker.js / GLUE.md §4.1.
+# Burst records use burst:<page>:<YYYY-MM-DD>:<N>; the daily cap
+# counter is kahwa:count:<page>:<YYYY-MM-DD>.
+[[kv_namespaces]]
+binding = "KAHWA_STATE"
+id = "a9a763a617024e37816560b52c31e12a"
+preview_id = "a9a763a617024e37816560b52c31e12a"
+
+# --- Workers AI (OPTIONAL, commented out by default) --------------------
+# Uncomment to enable the Workers AI leg (rank 7, Gemma-4-26b
+# "@cf/google/gemma-4-26b-a4b-it"). The chain tries it automatically
+# at its rank when the binding exists — no provider var to set.
+# Free pool: 10,000 neurons/day, shared with any image use
+# (~1,100 posts/day on Gemma-4-26b). Leave commented out unless a
+# higher-ranked lane is dead — one LLM provider at a time keeps the
+# neuron budget clear.
+# [ai]
+# binding = "AI"

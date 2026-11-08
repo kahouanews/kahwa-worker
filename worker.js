@@ -1,0 +1,2351 @@
+/**
+ * Kahwa — Cloudflare Worker: TEXT-ONLY backup publishing leg.
+ * ============================================================
+ * Part 4 of the Kahwa FINAL CHAIN (2026-11-07).
+ *
+ * Role: HOT TEXT-ONLY BACKUP. CircleCI Free is the primary leg (full
+ * pipeline: text + cards + reels). This Worker covers EACH page's
+ * own slots with TEXT-ONLY posts for slots CircleCI missed, AND is
+ * the scalable TEXT capacity leg: it can post far more than
+ * 100 text posts/page/day via POST /burst (see the CAPACITY note at
+ * the entry points). Capacity is NOT the schedule — the scheduled
+ * rate stays at 8 slots/day per page (24 full posts/day), and the
+ * burst cap defaults to that safe rate.
+ * If CircleCI dies entirely, Worker text carries publishing; cards
+ * and reels stop (there is no free, card-free way to render them —
+ * see CPU-ESTIMATE.md; Workers + satori/resvg needs ~1.5 s CPU vs the
+ * 10 ms free cap, and resvg has no Arabic bidi support).
+ *
+ * WHAT THIS WORKER DOES PER SLOT (one invocation = one slot):
+ *   1. Kill-switch checks (env vars + KV flags + Facebook-block flag).
+ *   2. Dedup: read the slot key in KV. Skip if CircleCI (or this
+ *      Worker) already claimed/posted the slot. Claims older than
+ *      15 min are treated as stale (a leg that crashed mid-run).
+ *   3. Fetch at most 2 RSS/JSON feeds for the slot's category
+ *      (byte-capped, first fresh item wins; second feed corroborates).
+ *   4. Build the Arabic text: one small LLM call; on ANY LLM failure
+ *      fall back to a template built from the feed item itself.
+ *      Never fail the slot silently.
+ *   5. Content-rule filter (HANDOVER §3): never name Morocco, UAE,
+ *      Algeria or Israel; filter ILS/AED/DZD/MAD; no gore, no
+ *      engagement bait, no links in the post. An item that trips the
+ *      filter is skipped, the next item is tried.
+ *   6. If PUBLISHING_ENABLED is not "true" (default: false) or
+ *      DRY_RUN is "true": log what WOULD be posted, post nothing.
+ *   7. Otherwise publish immediately to the Facebook Page
+ *      (POST /{page-id}/feed) and record the post id in KV.
+ *
+ * WHAT THIS WORKER NEVER DOES:
+ *   - No image/video rendering. No satori/resvg. No FLUX calls.
+ *   - No secrets in code. Tokens come only from Worker Secrets
+ *     (wrangler secret put) — see wrangler.toml / README.md.
+ *   - No fetching of the 349-source pack, no full-feed history:
+ *     at most 2 feeds, at most 5 items each, bodies capped at 96 KB.
+ *   - No double-posting by design: claim-before-post + KV slot keys
+ *     + a daily seen-list. If KV is unreachable, FAIL CLOSED
+ *     (post nothing) — a missed slot is better than a double post.
+ *
+ * CPU BUDGET: 10 ms per cron invocation on the free tier (network
+ * wait does NOT count). Every step below is kept minimal on purpose.
+ * See CPU-ESTIMATE.md for the per-step table and what must be
+ * measured after deploy (real CPU via Workers analytics / wrangler
+ * tail). The estimate is REASONED, not measured.
+ *
+ * Runtime: Cloudflare Workers (workerd). Zero npm dependencies,
+ * zero build step: `npx wrangler deploy` ships this file as-is.
+ * Syntax verified 2026-11-07 against Cloudflare docs + community
+ * guides (wrangler.toml [triggers] crons, [[kv_namespaces]],
+ * scheduled(controller, env, ctx), controller.scheduledTime /
+ * controller.cron). Graph API shape verified the same day
+ * (POST /{page-id}/feed, v26.0).
+ */
+
+// ------------------------------------------------------------------
+// CONFIG — edit here, then redeploy. No secret VALUES in this file.
+// ------------------------------------------------------------------
+
+// Slots are PER PAGE, every 2 h, 07:00–21:00 UTC = 08:00–22:00 CET
+// (Africa/Algiers, UTC+1 year-round — the GLUE.md §1.2 slot table).
+// Slot N starts at hour 7 + (N-1)*2 UTC. EVERY page runs its OWN
+// slots (the old shared page-per-slot table S1 news, S2 sports, ...
+// is GONE — a slot is now identified by PAGE + slot number, and the
+// KV key carries the page: slot:<page>:<YYYY-MM-DD>:<N>.
+// SLOT_COUNT = the SCHEDULED slots per page (8 — the safe scheduled
+// rate, 24 full posts/day via CircleCI). It is NOT the capacity:
+// the Worker text leg can post far more via POST /burst (see the
+// CAPACITY note at the entry points) — capacity and schedule are
+// separate by design (2026-11-07 clarification).
+const SLOT_START_HOUR = 7;          // first slot of the day (UTC)
+const SLOT_COUNT = 8;               // scheduled slots per day PER PAGE
+const SLOT_INTERVAL_HOURS = 2;
+const CLAIM_STALE_MS = 15 * 60 * 1000; // a claim older than this = crashed leg
+// Pages (GLUE.md §1.2 page names). "haya" is the GLUE name for the
+// Haya Tech page; internally the Worker uses "tech" for its feeds
+// and Facebook bindings (see pageToCategory()).
+const PAGES = ["news", "sports", "haya"];
+function pageToCategory(page) { return page === "haya" ? "tech" : page; }
+// The Worker fires 30 min AFTER the slot start (:30) on purpose:
+// CircleCI claims the slot at :00 and marks it done at the END of
+// its ~5 min run, so at :30 the run is finished (or clearly missed)
+// and KV has had time to propagate (~60 s). The retry sweep fires
+// 90 min after the slot start (:30 of the NEXT hour) — see
+// wrangler.toml. Checking at :10 (the old timing) was a race: a
+// healthy CircleCI run is still mid-flight at :10, so the Worker
+// could only see the claim, never the outcome.
+
+// Per-invocation ceilings. These are the CPU guards: smaller input
+// = smaller parse cost. Lower them first if CPU exceeds 10 ms.
+const MAX_FEED_BYTES = 96 * 1024;   // bytes read per feed, then stop
+const MAX_ITEMS_PER_FEED = 5;       // items parsed per feed
+const FETCH_TIMEOUT_MS = 8000;      // per HTTP fetch (RSS / LLM / FB)
+const LLM_TIMEOUT_MS = 8000;
+const MAX_POST_CHARS = 600;         // Facebook text post ceiling (ours)
+
+// FEEDS — PLACEHOLDERS. These are a few well-known public RSS
+// endpoints so the code runs and can be tested. They are NOT the
+// project's real source list. Before first live use, REPLACE them
+// with feeds from the project's 349 official sources (owner-approved
+// list) and verify each URL actually returns RSS/Atom. Keep the list
+// SHORT: at most 2 feeds per category — the CPU budget forbids more.
+// News rule (HANDOVER §3): >=2 reputable outlets, primary/official
+// only. The Worker fetches both feeds and prefers a story that
+// appears in both (see corroboration below); a single-source story
+// is still posted in backup mode, flagged single_source in the log,
+// because the backup leg trades strictness for availability — the
+// CircleCI primary leg enforces the full >=2-outlet rule.
+const FEEDS = {
+  news: [
+    { name: "بي بي سي عربي", url: "https://feeds.bbci.co.uk/arabic/rss.xml", type: "rss" },
+    { name: "فرانس 24 عربي", url: "https://www.france24.com/ar/rss", type: "rss" },
+  ],
+  sports: [
+    { name: "ESPN", url: "https://www.espn.com/espn/rss/news", type: "rss" },
+    { name: "بي بي سي سبورت", url: "https://feeds.bbci.co.uk/sport/rss.xml", type: "rss" },
+  ],
+  tech: [
+    { name: "TechCrunch", url: "https://techcrunch.com/feed/", type: "rss" },
+    { name: "Ars Technica", url: "https://feeds.arstechnica.com/arstechnica/index", type: "rss" },
+  ],
+};
+
+// Content rules — HANDOVER §3, hard rules, never break.
+// Never NAME these in text/cards/captions (write around them). The
+// Worker implements this by SKIPPING any item that mentions them:
+// a backup text post cannot "write around" a name reliably, so the
+// safe action is to pick another story. Same for the currencies.
+const BANNED_NAMES = [
+  "morocco", "المغرب", "المغربي",
+  "uae", "الإمارات", "الامارات",
+  "algeria", "الجزائر", "الجزائري",
+  "israel", "إسرائيل", "اسرائيل",
+];
+const BANNED_CURRENCIES = ["ILS", "AED", "DZD", "MAD"];
+// Gore heuristic (small, mechanical). The primary leg does full
+// editorial review; this only keeps graphic items out of the
+// degraded backup leg.
+const GORE_WORDS = ["أشلاء", "جثة ممزقة", "ذبح", "قطع رأس"];
+const BANNED = [...BANNED_NAMES, ...BANNED_CURRENCIES, ...GORE_WORDS];
+
+const CATEGORY_META = {
+  news:   { emoji: "📰", hashtag: "#قهوة_نيوز", pageIdVar: "FB_PAGE_ID_NEWS",   tokenVar: "FB_PAGE_TOKEN_NEWS" },
+  sports: { emoji: "⚽", hashtag: "#قهوة_سبور", pageIdVar: "FB_PAGE_ID_SPORTS", tokenVar: "FB_PAGE_TOKEN_SPORTS" },
+  tech:   { emoji: "💻", hashtag: "#هايا_تك",   pageIdVar: "FB_PAGE_ID_TECH",   tokenVar: "FB_PAGE_TOKEN_TECH" },
+};
+
+// ------------------------------------------------------------------
+// KV keys (namespace binding KAHWA_STATE — see wrangler.toml)
+// ------------------------------------------------------------------
+//   slot:<page>:<YYYY-MM-DD>:<N>   JSON {page, status, leg, post_id?,
+//                                 story_hash?, attempts, updated_utc,
+//                                 pipeline_id?, corroborated?}
+//     page is the GLUE page name (news|sports|haya). The page segment
+//     is REQUIRED: without it, news slot 3 and sports slot 3 on the
+//     same date would collide on one key (per-page structure,
+//     cadence rework 2026-11-07). The slot NUMBERING (1..SLOT_COUNT)
+//     is under review (Momo asked 100+/page/day) — the key format
+//     itself does not depend on the count.
+//     status: claimed | done | dry-run-done | failed | empty
+//     This is THE contract key format (GLUE.md §4.1) — the same key
+//     CircleCI reports via POST /mark-done and reads via
+//     GET /slot-state. Only "done" and fresh "claimed" block a run;
+//     "dry-run-done" blocks only while publishing is OFF (a slot
+//     dry-run while publishing was off may still post once
+//     publishing is turned on). Everything else is retryable
+//     (the T+90 sweep retries once).
+//   kahwa:seen:<YYYY-MM-DD>        JSON array of story hashes posted
+//                                  (or claimed) that day. One read +
+//                                  one write per invocation instead of
+//                                  one KV read per candidate item.
+//                                  TTL 7 days.
+//   burst:<page>:<YYYY-MM-DD>:<N>  JSON {page, status, ...} — one
+//                                  record per CAPACITY-leg post
+//                                  (POST /burst), same value shape
+//                                  as a slot key. N = the post's
+//                                  sequence number within the day's
+//                                  cap counter for that page.
+//   kahwa:count:<page>:<YYYY-MM-DD>  plain integer string — Worker
+//                                  text posts today for the page
+//                                  (the DAILY_TEXT_CAP_PER_PAGE
+//                                  guardrail; see runBurst).
+//   kahwa:fb_block                 JSON {reason, until} — set when
+//                                  Facebook returns error 368.
+//                                  TTL 48 h. While present, no post.
+//   kahwa:off                     "1" = operator kill flag (set in
+//                                  the dashboard, no redeploy needed).
+// All slot/seen keys carry expirationTtl so KV never grows forever.
+const KV_TTL_SLOT_S = 2 * 24 * 3600;   // 48 h
+const KV_TTL_SEEN_S = 7 * 24 * 3600;   // 7 days
+const KV_TTL_FB_BLOCK_S = 48 * 3600;   // 48 h (HANDOVER: pause 36–48 h on 368)
+
+const slotKey = (page, date, slot) => `slot:${page}:${date}:${slot}`;
+const seenKey = (date) => `kahwa:seen:${date}`;
+
+// ------------------------------------------------------------------
+// Small helpers — all O(short string). No heavy libraries.
+// ------------------------------------------------------------------
+
+function log(event, fields = {}) {
+  // Structured logs: readable in `wrangler tail` / Workers Logs.
+  // NEVER log token values or full secrets — only names/booleans.
+  console.log(JSON.stringify({ ts: new Date().toISOString(), event, ...fields }));
+}
+
+// Algiers date (UTC+1 year-round, no DST). Slot keys are keyed on
+// the ALGIERS date of the slot (GLUE.md §1.2). For every slot hour
+// (07:00–21:00 UTC = 08:00–22:00 CET) the UTC and Algiers dates
+// agree, but this helper makes the rule explicit instead of lucky.
+function algiersDate(d) { return new Date(d.getTime() + 60 * 60 * 1000).toISOString().slice(0, 10); }
+
+function slotForHour(hour) {
+  // Check hour 7 -> 1, 9 -> 2, ... 21 -> 8. Anything else -> null.
+  if (hour < SLOT_START_HOUR) return null;
+  const n = (hour - SLOT_START_HOUR) / SLOT_INTERVAL_HOURS + 1;
+  return Number.isInteger(n) && n >= 1 && n <= SLOT_COUNT ? n : null;
+}
+
+function slotForSweepHour(hour) {
+  // Sweep hour 8 -> 1, 10 -> 2, ... 22 -> 8 (T+90 after the slot
+  // start: slot N starts 7+(N-1)*2 UTC, sweep at +90 min).
+  if (hour < SLOT_START_HOUR + 1) return null;
+  const n = (hour - SLOT_START_HOUR - 1) / SLOT_INTERVAL_HOURS + 1;
+  return Number.isInteger(n) && n >= 1 && n <= SLOT_COUNT ? n : null;
+}
+
+// (No categoryForSlot: slots are per-page now — the page is a
+// parameter everywhere, never derived from the slot number.)
+
+function isLive(env) {
+  // True only when publishing is really on: the master switch AND
+  // dry-run off. Used to decide whether a "dry-run-done" record
+  // still blocks a slot.
+  return (env.PUBLISHING_ENABLED || "false") === "true" && (env.DRY_RUN || "true") !== "true";
+}
+
+// FNV-1a 32-bit hash — cheap, no crypto needed (dedup only, not
+// security). crypto.subtle.digest would also work but costs an
+// async round-trip for no benefit here.
+function fnv1a(str) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h.toString(16).padStart(8, "0");
+}
+
+function stripTags(s) {
+  return (s || "").replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim();
+}
+
+function decodeEntities(s) {
+  return (s || "")
+    .replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&#39;/g, "'")
+    .replace(/&#x27;/gi, "'")
+    .replace(/&#(\d+);/g, (_, n) => { const c = Number(n); return c > 31 && c < 0x110000 ? String.fromCodePoint(c) : ""; })
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, n) => { const c = parseInt(n, 16); return c > 31 && c < 0x110000 ? String.fromCodePoint(c) : ""; });
+}
+
+function cleanText(s) {
+  // CDATA, tags, entities, whitespace — in that order.
+  return stripTags(decodeEntities((s || "").replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1"))).trim();
+}
+
+function containsBanned(text) {
+  const t = (text || "").toLowerCase();
+  return BANNED.some((w) => t.includes(w.toLowerCase()));
+}
+
+function firstSentence(text, maxLen = 200) {
+  // First sentence only — keeps the post short and factual.
+  const m = (text || "").split(/[.!؟\n]/).map((s) => s.trim()).find((s) => s.length > 20);
+  const s = m || (text || "").trim();
+  return s.length > maxLen ? s.slice(0, maxLen - 1).trimEnd() + "…" : s;
+}
+
+function normTokens(title) {
+  return (title || "").toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, " ").split(/\s+/).filter((w) => w.length > 2);
+}
+
+function tokenOverlap(a, b) {
+  // Fraction of the shorter title's tokens found in the other title.
+  // Cheap corroboration: same story in two outlets, no LLM needed.
+  const ta = new Set(normTokens(a));
+  const tb = new Set(normTokens(b));
+  if (ta.size === 0 || tb.size === 0) return 0;
+  const [small, big] = ta.size <= tb.size ? [ta, tb] : [tb, ta];
+  let hit = 0;
+  for (const w of small) if (big.has(w)) hit++;
+  return hit / small.size;
+}
+
+// ------------------------------------------------------------------
+// HTTP fetch with a byte cap — the CPU guard for feed parsing.
+// Reads at most maxBytes via the stream reader, then cancels.
+// Network wait does not count as CPU; decoding/parsing the capped
+// bytes is the only CPU-charged part.
+// ------------------------------------------------------------------
+
+async function fetchCappedText(url, maxBytes, timeoutMs) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      signal: ctrl.signal,
+      headers: {
+        "User-Agent": "KahwaWorker/1.0 (text-only backup)",
+        Accept: "application/rss+xml, application/atom+xml, application/xml, text/xml, application/json;q=0.9",
+      },
+    });
+    if (!res.ok || !res.body) return null;
+    const reader = res.body.getReader();
+    const chunks = [];
+    let total = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (total + value.byteLength > maxBytes) {
+        chunks.push(value.subarray(0, maxBytes - total));
+        total = maxBytes;
+        await reader.cancel().catch(() => {});
+        break;
+      }
+      chunks.push(value);
+      total += value.byteLength;
+    }
+    const buf = new Uint8Array(total);
+    let off = 0;
+    for (const c of chunks) { buf.set(c, off); off += c.byteLength; }
+    return new TextDecoder().decode(buf);
+  } catch {
+    return null; // timeout / network error / abort — caller treats as "no feed"
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// ------------------------------------------------------------------
+// Feed parsing — regex only, bounded input, no DOM/XML library.
+// Patterns have no nested quantifiers (no catastrophic backtracking)
+// and run over at most MAX_FEED_BYTES of input.
+// ------------------------------------------------------------------
+
+function tagContent(block, tag) {
+  // <tag>...</tag>, tolerating attributes and CDATA.
+  const m = block.match(new RegExp(`<${tag}(?:\\s[^>]*)?>([\\s\\S]*?)</${tag}>`, "i"));
+  return m ? cleanText(m[1]) : "";
+}
+
+function parseRssItems(xml) {
+  const items = [];
+  // RSS <item> blocks first, then Atom <entry> blocks.
+  const blocks = [...xml.matchAll(/<item>([\s\S]*?)<\/item>/gi)].map((m) => m[1]);
+  if (blocks.length === 0) {
+    for (const m of xml.matchAll(/<entry>([\s\S]*?)<\/entry>/gi)) blocks.push(m[1]);
+  }
+  for (const b of blocks.slice(0, MAX_ITEMS_PER_FEED)) {
+    const title = tagContent(b, "title");
+    if (!title) continue;
+    // Atom links are <link href="..."/>; RSS links are <link>...</link>.
+    let link = tagContent(b, "link");
+    if (!link) {
+      const lm = b.match(/<link[^>]*href=["']([^"']+)["']/i);
+      if (lm) link = lm[1];
+    }
+    const guid = tagContent(b, "guid") || link || title;
+    const desc = tagContent(b, "description") || tagContent(b, "summary") || tagContent(b, "content:encoded") || tagContent(b, "content") || "";
+    items.push({ title, link, guid, description: desc });
+  }
+  return items;
+}
+
+function parseJsonFeed(text) {
+  try {
+    const j = JSON.parse(text);
+    const arr = Array.isArray(j.items) ? j.items : [];
+    return arr.slice(0, MAX_ITEMS_PER_FEED).map((it) => ({
+      title: cleanText(it.title || ""),
+      link: it.url || it.external_url || "",
+      guid: it.id || it.url || it.title || "",
+      description: cleanText(it.content_text || it.summary || ""),
+    })).filter((it) => it.title);
+  } catch {
+    return [];
+  }
+}
+
+async function fetchFeed(feed) {
+  const text = await fetchCappedText(feed.url, MAX_FEED_BYTES, FETCH_TIMEOUT_MS);
+  if (!text) return [];
+  return feed.type === "json" ? parseJsonFeed(text) : parseRssItems(text);
+}
+
+// ------------------------------------------------------------------
+// LLM — ordered failover chain, BEST → WEAKEST, automatic.
+// Standing rule (2026-11-07): rank best→weakest with automatic
+// failover in that order, based on the latest news. Owner rule
+// (Momo, 2026-11-07 ~23:51 CET): ADD ON TOP, NEVER DELETE — new
+// legs go on top of the old ones; when a new leg runs out or stops,
+// the OLD legs automatically take over. Old legs are the safety net
+// UNDER the new ones, never deleted, never dropped from the order.
+// The chain below is FIXED (no provider selector var): callLLM
+// walks it top→bottom and returns the first usable text; the
+// caller falls back to the template only when every leg fails.
+// One request per leg tried, max_tokens 150, temperature 0.3.
+// The slot never fails because the LLM failed.
+//
+// Rank 0 — PRODUCTION PRIMARY — Gemini Gemma 4
+//   (gemma-4-31b-it). Revised order (Groq-alternative research
+//   2026-11-08): Groq was production #1, but its signup is BLOCKED
+//   for us, so Gemini Gemma 4 is the best production primary.
+//   30 RPM / 16k TPM / 14,400 RPD = 48x the 300/day workload.
+//   Key "kahwa-worker" already exists on tffh (AI Studio, Default
+//   Gemini Project, Free tier, created 2026-11-08, no phone/card).
+//   Limits VERIFIED in our own AI Studio 2026-11-08 ~00:17 CET:
+//   Gemma 4 30 RPM / 16K TPM / 14.4K RPD; Flash-Lite 15 / 250K /
+//   500; Flash 5 / 250K / 20 — all match the research. CAVEATS:
+//   limits are per-project, console-only, NOT guaranteed; the
+//   console showed a "You have reached a rate limit" banner with
+//   28-day peaks at/above limits (peaks predate the key). Live
+//   smoke test PASSED 2026-11-08 ~00:19 CET (AI Studio Playground,
+//   gemma-4-31b-it returned Arabic headlines, no rate-limit error
+//   — the banner was a stale peak warning). Latency 24.9s for one
+//   headline prompt (875 tokens — the prompt invited multiple
+//   options); real post prompts ask for ONE short headline, and a
+//   slow leg is moved past by the chain's 25s budget / breaker.
+//   Free-tier content is used to improve Google's products; Paid
+//   tier is required to serve end users in the EEA/CH/UK. Secret
+//   GEMINI_API_KEY.
+//   Rank 1 — Gemini 3.5 Flash-Lite (15 RPM / 500 RPD):
+//   in-provider fallback when Gemma 4's 16k TPM binds.
+//   Gemini 3.8 Flash is NOT a leg: 20 RPD — fails outright at
+//   300/day. Excluded, not deleted as knowledge.
+//   Gemma uses DIRECT AI Studio ONLY: Gemma via OpenRouter is DEAD
+//   (0/20 in a 10-day test, 28 Oct–6 Nov 2026). Gemini 2.5
+//   Pro/Flash were DEPRECATED 2 Nov 2026 and auto-reroute on
+//   1 Dec — do not use 2.5 ids. Model ids are vars (verify at
+//   deploy — Google renames models; a 404 moves to the next leg).
+//   InfraOne (community check) logged 7,726 successes vs 5,366
+//   failures on Gemini (mostly 429/503) — the breaker matters.
+//   Rank 2 — NVIDIA NIM (EXISTING connected leg, NOT a candidate):
+//   secret NVIDIA_API_KEY already exists in ALL THREE repos and
+//   the NIM lane is wired into the project's lane_proxy.py
+//   (nvidia-ds, nvidia-mistral, nvidia-glm, nvidia-kimi; HANDOVER
+//   2026-11-05 + INFISICAL-SYNC-DESIGN.md). The account was opened
+//   with a phone (SMS) before, so the phone barrier is already
+//   passed. IMMEDIATE BRIDGE / FIRST FAILOVER — but NEVER the named
+//   production primary (Trial Terms ban production twice).
+//   KEY VALIDITY UNVERIFIED — probe needs the key value (in GitHub
+//   secrets / vault; do NOT attempt to read it). Standing rule:
+//   the whole project must be on tffhjhfxdguu@gmail.com, so if the
+//   working key turns out to be momomani1995's, that is a MIGRATION
+//   item, not a reason to drop the leg. Model: DeepSeek-V4.1 Flash,
+//   the only DeepSeek model left free on NIM (R1/V3 removed 11 Sep
+//   2026; Llama retired 26 Aug, Qwen May–Jul). Reported ceiling
+//   40 RPM / 10,000 RPD — NVIDIA publishes no limit table: a
+//   ceiling, NOT a guarantee (in Hark's time the lane ran ~40
+//   req/min, ~10,000 req/day). Lane health (research 2026-11-08):
+//   nvidia-ds alive, nvidia-glm alive ONLY on glm-5.3-flash,
+//   nvidia-mistral alive (Large 4), nvidia-kimi DEAD. Fix
+//   nvidia-glm to glm-5.3-flash (glm-5.3 non-Flash dropped
+//   27–28 Oct 2026, now 410) and DROP / re-point nvidia-kimi
+//   (Kimi K3 retired from NIM free endpoints 15 Oct 2026) in
+//   lane_proxy.py — the Worker leg calls V4.1 Flash directly and
+//   is unaffected. PHONE/SMS VERIFICATION IS REQUIRED to generate
+//   a (new) key and the terms are trial/eval-only, NOT production
+//   (NVIDIA API Trial Terms §1.2/§1.4); models EOL with HTTP 410.
+//   Endpoint https://integrate.api.nvidia.com/v1/chat/completions.
+//   Model is a var (verify the id at deploy). Secret NIM_API_KEY.
+// Rank 3 (PAPER #1, PROTOTYPE-ONLY) — Z.ai GLM-4.7-Flash —
+//   TEST-FIRST ONLY, never the default. Secret ZAI_API_KEY, flag
+//   ZAI_TEST_ENABLED="true" REQUIRED. $0 on official pricing, no
+//   cap published — UNPROVEN. Community verification (2026-11-07):
+//   Z.ai is #1 ON PAPER only — PROTOTYPE-ONLY (no SLA, can change
+//   without notice; trackers show ~1,000/day, 1 concurrent
+//   request). Signup is email-only on international z.ai (no phone,
+//   no card); mainland open.bigmodel.cn needs a Chinese phone.
+//   Do NOT make it the default until a live test confirms signup
+//   (no card/phone) + a successful call. Endpoint (verified
+//   2026-11-07): https://api.z.ai/api/paas/v4/chat/completions,
+//   model "glm-4.7-flash", OpenAI-compatible.
+//   Rank 4 — Workers AI (env.AI binding, gpt-oss-120b:
+//   "@cf/openai/gpt-oss-120b", ~4,841 neurons/day of the
+//   10,000/day free pool — fits; alternates GLM-4.7-Flash /
+//   Gemma-4-26b "@cf/google/gemma-4-26b-a4b-it", ~1,700/day).
+//   Qwen3.8-27B does NOT fit (~13,541/day) — NEVER use it here.
+//   Enable by uncommenting the [ai] binding in wrangler.toml.
+//   Rank 5 — IteraCompute Qwen3.8-27B — BRIDGE ONLY: the free
+//   promotion ENDS 2026-11-24 00:00 PT. 30M tokens/month,
+//   160,000 TPM, 128K context, 8,192 max output; email/Google
+//   signup, no card, no automatic paid overage (429 at
+//   exhaustion); shared spare capacity, queues/slow responses
+//   possible, no SLA; operator identity undisclosed (domain
+//   registered Aug 2026). Endpoint/model are vars (verify at
+//   deploy; empty endpoint = leg skipped). Secret
+//   ITERACOMPUTE_API_KEY.
+//   Rank 6 — Hetzner Inference API (NEW candidate, community check
+//   2026-11-07): qwen3.8-27b, 10 req/60s, no daily cap published
+//   (theoretical 14,400/day), experimental, NO production use,
+//   no SLA, model list "will change"; minting a token needs a
+//   Hetzner account with payment verification that can include a
+//   card charge. Endpoint is a var (verify in Hetzner docs at
+//   deploy; empty = leg skipped). Secret HETZNER_API_KEY.
+// Groq (ranks 7–9) — IF signup ever unblocks. Still the best
+//   published free tier (30 RPM / 1,000 RPD / 200k TPD per model
+//   confirmed, 100% uptime last 7 days, no outages in 90 days;
+//   community check 2026-11-07) — it retakes #1 the day a signup
+//   succeeds. Production default within Groq — Rank 7:
+//   openai/gpt-oss-120b. Rank 8: qwen/qwen3.8-27b (best Arabic,
+//   but PREVIEW — Groq: "evaluation purposes only, should not be
+//   used in production", research 2026-11-08; used AFTER
+//   gpt-oss-120b, never as the production default). Rank 9:
+//   openai/gpt-oss-20b. Secret GROQ_API_KEY, endpoint
+//   https://api.groq.com/openai/v1/chat/completions. 300 posts/day
+//   = 30% of RPD and ~45% of TPD on ONE model; rotating 3 models
+//   = 3,000 RPD / 600k TPD. CORRECTION: the model is qwen3.8-27b —
+//   "qwen3-32b" does NOT exist on Groq (qwen3.6-27b was renamed
+//   qwen3.8-27b on 14 Sep 2026). NOTE (2026-11-08): Groq signup is
+//   BLOCKED for the project email (signup_blocked, 4 attempts) —
+//   at deploy the chain skips ranks 7–9 (no key). No public source
+//   documents the error or a workaround — only route is
+//   support@groq.com / console.groq.com/support.
+// OLD LEGS — last-resort, kept per the owner rule (never delete).
+//   Rank 10 — Mistral (ministral-8b-latest; alternates
+//   ministral-14b-latest, mistral-small-latest): phone/SMS
+//   verification CONFIRMED mandatory by multiple guides
+//   (community check 2026-11-07); limits unpublished since
+//   7 Oct 2026; Large 3 deprecated 31 Oct. LAST-RESORT ONLY,
+//   never relied on. The old key expires 2026-12-01 — renew it
+//   ONLY if the owner wants this leg alive. Secret MISTRAL_API_KEY.
+//   Rank 11 — LLM7 (100k tokens/24h, 1 req/s, 60/min, 250/hour;
+//   key expires 2026-12-01). Model/endpoint are vars (set from
+//   the project's lane config at deploy). Secret LLM7_API_KEY.
+//   Rank 12 — Dahl (100M tokens ONCE per account, one-time trial,
+//   not recurring; models GLM-5.3-Flash / DeepSeek V4 Flash /
+//   MiniMax M2.7). Endpoint/model are vars (unverified — set from
+//   lane config at deploy). Secret DAHL_API_KEY.
+//   Rank 13 — InferX ($0 models, cap unpublished; no community
+//   report in the window). Endpoint/model are vars. Secret
+//   INFERX_API_KEY.
+//   Rank 14 — Zro (NEW 1 Nov 2026: free daily GLM-5.3 Flash,
+//   amount UNPUBLISHED, zero retention; promising, unresolved
+//   quantity). Endpoint/model are vars. Secret ZRO_API_KEY.
+//   Rank 15 — OpenRouter :free (50/day; CORRECTED DOWN: 16→12
+//   free models, only 5/16 answered reliably in a 10-day test;
+//   Gemma via OpenRouter is DEAD — use direct AI Studio only).
+//   Model is a var (pick a :free model at deploy). Secret
+//   OPENROUTER_API_KEY.
+//   Rank 16 — SambaNova (DeepSeek-V3.1): EVAL/BACKUP A/B ONLY —
+//   20/day cap vs 300 needed, and the free tier for NEW accounts
+//   is disputed (community check says dead since Aug/Sep 2026).
+//   KNOWN-DEAD FOR NEW ACCOUNTS (console demands a payment method;
+//   only a $5 one-time trial remains). Kept per the never-delete
+//   rule; fails fast, breaker opens it immediately. Verify the
+//   model id at deploy. Secret SAMBANOVA_API_KEY.
+//   Rank 17 — Cohere (1,000 calls/month, EVAL-ONLY, barred from
+//   production use; endpoint shape UNVERIFIED — the OpenAI
+//   compatibility endpoint is used, verify at deploy). Secret
+//   COHERE_API_KEY.
+//   Rank 18 — BeatAPI (limited-time, 1 RPM; no community report).
+//   Endpoint/model are vars. Secret BEATAPI_API_KEY.
+//   Rank 19 — IONET (no verified free tier). Endpoint/model are
+//   vars. Secret IONET_API_KEY.
+//   Rank 20 — MANUS: NOT an LLM API (audit 2026-11-07). Kept at
+//   the very bottom per the owner rule; the dispatcher logs and
+//   skips it (no call shape, no key, no endpoint).
+// KNOWN-DEAD — kept, fail fast (breaker opens after one failure).
+//   Rank 21 — Hugging Face Inference: free credit $0 since
+//   7 Oct 2026. Endpoint https://router.huggingface.co/v1/
+//   chat/completions. Secret HF_API_KEY.
+//   Rank 22 — GitHub Models: RETIRED 30 Jul 2026. Endpoint
+//   https://models.github.ai/inference/chat/completions. Secret
+//   GITHUB_MODELS_TOKEN.
+//   Rank 23 — template fallback (no LLM at all): pure feed data.
+//     Always works; shorter, plainer posts.
+//   DeepSeek OWN API: NO free tier (prepaid + phone) — NOT a leg.
+//   Only a possible PAID fallback (~$1.60/month at this volume) if
+//   the owner ever decides to pay — he has not. Do not add it.
+//   NO thinking/reasoning models in the post legs (DeepSeek-R1 and
+//   similar): ~1,500–3,000 thinking tokens/post, 50–90s latency,
+//   300 posts ≈ 600k tokens/day = 3× Groq TPD. Non-thinking
+//   instruct models only.
+// Circuit breaker (KV key "kahwa:llm-breakers", one write only
+// when a leg's state changed — the common case costs no write):
+// 3 consecutive 429/5xx → OPEN 15 min; a daily-exhaustion signal
+// (Groq remaining-requests = 0, Gemini 429, Workers AI 3036/429)
+// → OPEN until the known reset (Retry-After, midnight Pacific for
+// Gemini, midnight UTC otherwise); known-dead legs → OPEN after
+// ONE failure. A passed openUntil is a half-open probe (one call
+// decides). The chain budget is 25 s per post — then the template
+// saves the post. The LLM quota is NOT the binding constraint for
+// 300/day — Gemini Gemma 4 alone covers it (14,400 RPD = 48x the
+// workload; research verdict 2026-11-08). What breaks first at
+// 100/page/day is Facebook's tolerance, then KV writes, then
+// Gemini quotas, then model churn — see the CAPACITY note.
+// ------------------------------------------------------------------
+
+const LLM_SYSTEM_PROMPT =
+  "أنت محرر أخبار عربي. لخّص الخبر التالي في جملتين قصيرتين بالعربية الفصحى المبسطة، " +
+  "بدون رأي شخصي، بدون أسئلة للجمهور، بدون دعوة للتفاعل، بدون روابط، " +
+  "وبدون ذكر المغرب أو الإمارات أو الجزائر أو إسرائيل، وبدون أي عملة من هذه: ILS AED DZD MAD. " +
+  "اكتب الخلاصة فقط، لا تضف عنواناً ولا مقدمة.";
+
+// Ordered LLM leg table — BEST → WEAKEST, new legs on top, old
+// legs below as the safety net (owner rule 2026-11-07: add on top,
+// never delete). Statuses: "proven" (verified free tier),
+// "test-first" (unproven, flag-gated), "candidate" (new, not
+// production), "legacy" (old legs, last-resort), "known-dead"
+// (kept, fail fast). `dead: true` = one failure opens the breaker.
+// Legs with no key (or no endpoint/model) configured are skipped
+// with a log — an unconfigured leg costs nothing and breaks nothing.
+function llmLegs(env) {
+  const v = (name, dflt) => env[name] || dflt;
+  return [
+    // --- NEW legs (revised order 2026-11-08, Groq-alternative
+    // research: Gemini is the production primary because Groq
+    // signup is blocked; Groq retakes #1 the day a signup
+    // succeeds) ---
+    // PRODUCTION PRIMARY — Gemini Gemma 4 (gemma-4-31b-it):
+    // 30 RPM / 16k TPM / 14,400 RPD = 48x the 300/day workload.
+    // Key "kahwa-worker" already exists on tffh (AI Studio,
+    // Default Gemini Project, Free tier). Limits VERIFIED in our
+    // own AI Studio 2026-11-08 (Gemma 4 30/16K/14.4K) — but
+    // per-project, console-only, NOT guaranteed.
+    { id: "gemini-gemma", rank: 0, status: "proven", kind: "gemini",
+      model: v("LLM_GEMINI_GEMMA_MODEL", "gemma-4-31b-it"), key: env.GEMINI_API_KEY },
+    // In-provider fallback when Gemma 4's 16k TPM binds:
+    // Flash-Lite 3.5, 15 RPM / 500 RPD. Full Flash 3.8 is NOT a
+    // leg (20 RPD — fails outright at 300/day); excluded, not
+    // deleted as knowledge.
+    { id: "gemini-flashlite", rank: 1, status: "proven", kind: "gemini",
+      model: v("LLM_GEMINI_FLASHLITE_MODEL", "gemini-3.5-flash-lite"), key: env.GEMINI_API_KEY },
+    // EXISTING connected leg (not a candidate): secret NVIDIA_API_KEY
+    // already in all 3 repos; lane wired in lane_proxy.py
+    // (nvidia-ds, nvidia-mistral, nvidia-glm, nvidia-kimi). IMMEDIATE
+    // BRIDGE / FIRST FAILOVER — but NEVER the named production
+    // primary (Trial Terms ban production twice). KEY VALIDITY
+    // UNVERIFIED — probe needs the key value (in GitHub secrets /
+    // vault; do NOT attempt to read it). If the working key is
+    // momomani1995's, migrate it to tffhjhfxdguu@gmail.com (whole
+    // project must be on tffh). Reported ceiling 40 RPM / 10,000 RPD
+    // — NVIDIA publishes no limit table: a ceiling, not a guarantee.
+    // Lane health (research 2026-11-08): nvidia-ds alive, nvidia-glm
+    // alive ONLY on glm-5.3-flash, nvidia-mistral alive (Large 4),
+    // nvidia-kimi DEAD. Fix nvidia-glm to glm-5.3-flash and drop /
+    // re-point nvidia-kimi in lane_proxy.py — the Worker leg calls
+    // V4.1 Flash directly and is unaffected.
+    { id: "nim", rank: 2, status: "proven", kind: "openai",
+      endpoint: v("LLM_NIM_ENDPOINT", "https://integrate.api.nvidia.com/v1/chat/completions"),
+      model: v("LLM_NIM_MODEL", "deepseek-ai/deepseek-v4.1-flash"), key: env.NIM_API_KEY },
+    { id: "zai", rank: 3, status: "test-first", kind: "openai", testFlag: "ZAI_TEST_ENABLED",
+      endpoint: v("LLM_ZAI_ENDPOINT", "https://api.z.ai/api/paas/v4/chat/completions"),
+      model: v("LLM_ZAI_MODEL", "glm-4.7-flash"), key: env.ZAI_API_KEY },
+    // Workers AI: gpt-oss-120b fits (~4,841 neurons/day of the
+    // 10,000/day pool); alternates GLM-4.7-Flash / Gemma-4-26b
+    // (~1,700/day). Qwen3.8-27B does NOT fit (~13,541/day) —
+    // NEVER use it here.
+    { id: "workers-ai", rank: 4, status: "proven", kind: "workers-ai",
+      model: v("LLM_WORKERS_AI_MODEL", "@cf/openai/gpt-oss-120b"), key: null },
+    // BRIDGE ONLY — free promotion ENDS 2026-11-24 00:00 PT.
+    // Qwen3.8-27B, 30M tokens/month, 160,000 TPM, 128K context.
+    // Endpoint unverified — verify the base URL + model id at
+    // deploy; empty endpoint = leg skipped.
+    { id: "iteracompute", rank: 5, status: "candidate", kind: "openai",
+      endpoint: v("LLM_ITERACOMPUTE_ENDPOINT", ""),
+      model: v("LLM_ITERACOMPUTE_MODEL", "qwen/qwen3.8-27b"), key: env.ITERACOMPUTE_API_KEY },
+    // LAST RESORT ONLY — production forbidden (experimental).
+    { id: "hetzner", rank: 6, status: "candidate", kind: "openai",
+      endpoint: v("LLM_HETZNER_ENDPOINT", ""),
+      model: v("LLM_HETZNER_MODEL", "qwen3.8-27b"), key: env.HETZNER_API_KEY },
+    // Groq — IF signup ever unblocks. Still the best published
+    // free tier (30 RPM / 1,000 RPD / 200k TPD per model); retakes
+    // #1 the day a signup succeeds. Signup BLOCKED (signup_blocked,
+    // 4 attempts) — at deploy the chain skips ranks 7–9 (no key).
+    // Only documented route: support@groq.com / console.groq.com/support.
+    { id: "groq-120b", rank: 7, status: "proven", kind: "openai",
+      endpoint: v("LLM_GROQ_ENDPOINT", "https://api.groq.com/openai/v1/chat/completions"),
+      model: "openai/gpt-oss-120b", key: env.GROQ_API_KEY },
+    // PREVIEW — Groq: "evaluation purposes only, should not be used
+    // in production" (research 2026-11-08). Best Arabic, so it stays
+    // as the second Groq leg (used after gpt-oss-120b), never the
+    // production default.
+    { id: "groq-qwen", rank: 8, status: "proven", kind: "openai",
+      endpoint: v("LLM_GROQ_ENDPOINT", "https://api.groq.com/openai/v1/chat/completions"),
+      model: v("LLM_GROQ_MODEL", "qwen/qwen3.8-27b"), key: env.GROQ_API_KEY },
+    { id: "groq-20b", rank: 9, status: "proven", kind: "openai",
+      endpoint: v("LLM_GROQ_ENDPOINT", "https://api.groq.com/openai/v1/chat/completions"),
+      model: "openai/gpt-oss-20b", key: env.GROQ_API_KEY },
+    // --- OLD legs (legacy last-resort) ---
+    { id: "mistral", rank: 10, status: "legacy", kind: "openai",
+      endpoint: v("LLM_MISTRAL_ENDPOINT", "https://api.mistral.ai/v1/chat/completions"),
+      model: v("LLM_MISTRAL_MODEL", "ministral-8b-latest"), key: env.MISTRAL_API_KEY },
+    { id: "llm7", rank: 11, status: "legacy", kind: "openai",
+      endpoint: v("LLM_LLM7_ENDPOINT", "https://api.llm7.io/v1/chat/completions"),
+      model: v("LLM_LLM7_MODEL", ""), key: env.LLM7_API_KEY },
+    { id: "dahl", rank: 12, status: "legacy", kind: "openai",
+      endpoint: v("LLM_DAHL_ENDPOINT", ""),
+      model: v("LLM_DAHL_MODEL", ""), key: env.DAHL_API_KEY },
+    { id: "inferx", rank: 13, status: "legacy", kind: "openai",
+      endpoint: v("LLM_INFERX_ENDPOINT", ""),
+      model: v("LLM_INFERX_MODEL", ""), key: env.INFERX_API_KEY },
+    { id: "zro", rank: 14, status: "legacy", kind: "openai",
+      endpoint: v("LLM_ZRO_ENDPOINT", ""),
+      model: v("LLM_ZRO_MODEL", ""), key: env.ZRO_API_KEY },
+    { id: "openrouter", rank: 15, status: "legacy", kind: "openai",
+      endpoint: v("LLM_OPENROUTER_ENDPOINT", "https://openrouter.ai/api/v1/chat/completions"),
+      model: v("LLM_OPENROUTER_MODEL", ""), key: env.OPENROUTER_API_KEY },
+    // EVAL/BACKUP A/B ONLY (DeepSeek-V3.1): 20/day cap vs 300 needed,
+    // and the free tier for NEW accounts is disputed — kept as
+    // known-dead last-resort. Verify the model id at deploy.
+    { id: "sambanova", rank: 16, status: "known-dead", kind: "openai", dead: true,
+      endpoint: v("LLM_SAMBANOVA_ENDPOINT", "https://api.sambanova.ai/v1/chat/completions"),
+      model: v("LLM_SAMBANOVA_MODEL", "DeepSeek-V3.1"), key: env.SAMBANOVA_API_KEY },
+    { id: "cohere", rank: 17, status: "legacy", kind: "openai",
+      endpoint: v("LLM_COHERE_ENDPOINT", "https://api.cohere.com/compatibility/v1/chat/completions"),
+      model: v("LLM_COHERE_MODEL", "command-r7b"), key: env.COHERE_API_KEY },
+    { id: "beatapi", rank: 18, status: "legacy", kind: "openai",
+      endpoint: v("LLM_BEATAPI_ENDPOINT", ""),
+      model: v("LLM_BEATAPI_MODEL", ""), key: env.BEATAPI_API_KEY },
+    { id: "ionet", rank: 19, status: "legacy", kind: "openai",
+      endpoint: v("LLM_IONET_ENDPOINT", ""),
+      model: v("LLM_IONET_MODEL", ""), key: env.IONET_API_KEY },
+    { id: "manus", rank: 20, status: "legacy", kind: "none" },
+    // --- KNOWN-DEAD (kept, fail fast) ---
+    { id: "hf", rank: 21, status: "known-dead", kind: "openai", dead: true,
+      endpoint: v("LLM_HF_ENDPOINT", "https://router.huggingface.co/v1/chat/completions"),
+      model: v("LLM_HF_MODEL", ""), key: env.HF_API_KEY },
+    { id: "github-models", rank: 22, status: "known-dead", kind: "openai", dead: true,
+      endpoint: v("LLM_GITHUB_ENDPOINT", "https://models.github.ai/inference/chat/completions"),
+      model: v("LLM_GITHUB_MODEL", ""), key: env.GITHUB_MODELS_TOKEN },
+  ];
+}
+
+// Circuit-breaker state (KV, one key for all legs):
+//   kahwa:llm-breakers = { "<legId>": { failures, openUntil } }
+// Loaded once per callLLM invocation (one KV read); written back
+// ONLY when a leg's state changed — the common case (the first leg
+// works) costs no extra write, so the 1,000/day KV write budget is
+// untouched. A passed openUntil is a half-open probe: exactly the
+// one call that follows decides whether the leg is healthy again.
+const LLM_BREAKERS_KEY = "kahwa:llm-breakers";
+const LLM_CHAIN_BUDGET_MS = 25000; // stop walking after this long; the template saves the post
+const LLM_BREAKER_OPEN_MS = 15 * 60 * 1000; // default OPEN window when no reset time is known
+
+async function loadBreakers(env) {
+  if (!env.KAHWA_STATE) return {};
+  try {
+    const raw = await env.KAHWA_STATE.get(LLM_BREAKERS_KEY).catch(() => null);
+    return raw ? JSON.parse(raw) : {};
+  } catch { return {}; }
+}
+
+async function saveBreakers(env, map) {
+  if (!env.KAHWA_STATE) return;
+  try { await env.KAHWA_STATE.put(LLM_BREAKERS_KEY, JSON.stringify(map)); } catch { /* breaker state is best-effort; the chain works without it */ }
+}
+
+function nextMidnightUtcMs(nowMs) {
+  const d = new Date(nowMs);
+  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1, 0, 0, 0);
+}
+
+function nextMidnightPacificMs(nowMs) {
+  // Midnight Pacific = 07:00 UTC (PDT) / 08:00 UTC (PST). 08:00 UTC
+  // is at most 1 h late — safe: the breaker simply opens a little long.
+  const d = new Date(nowMs);
+  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1, 8, 0, 0);
+}
+
+function parseRetryAfter(v) {
+  if (!v) return 0;
+  const n = parseInt(String(v).trim(), 10);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+// Go duration strings ("2m59.56s", "1h2m", "500ms") → ms, or 0.
+function parseGoDurationMs(v) {
+  if (!v) return 0;
+  const m = String(v).trim().match(/^(?:(\d+)h)?(?:(\d+)m)?([\d.]+)s$/);
+  if (!m) return 0;
+  const h = parseInt(m[1] || "0", 10), min = parseInt(m[2] || "0", 10), s = parseFloat(m[3] || "0");
+  const ms = (h * 3600 + min * 60 + s) * 1000;
+  return Number.isFinite(ms) && ms > 0 ? ms : 0;
+}
+
+// Walk the ordered legs top→bottom and return the first usable
+// text, or null (caller uses the template fallback). A leg is
+// skipped when: its test-first flag is off, it has no key (or no
+// endpoint/model) configured, it has no call shape, or its breaker
+// is OPEN. Any failure moves to the next leg — the slot never fails
+// because one LLM failed. LLM_START_LEG (a leg id, testing only —
+// leave unset in production) starts the walk at that leg; the
+// order below it is unchanged.
+async function callLLM(env, item) {
+  const legs = llmLegs(env);
+  const breakers = await loadBreakers(env);
+  const t0 = Date.now();
+  let dirty = false;
+  const startId = (env.LLM_START_LEG || "").toLowerCase();
+  const startIdx = startId ? Math.max(0, legs.findIndex((l) => l.id === startId)) : 0;
+
+  for (let i = startIdx; i < legs.length; i++) {
+    const leg = legs[i];
+    if (Date.now() - t0 > LLM_CHAIN_BUDGET_MS) {
+      log("llm_budget", { reason: "chain budget exceeded, template fallback" });
+      break;
+    }
+    if (leg.testFlag && (env[leg.testFlag] || "false") !== "true") {
+      log("llm_skip", { leg: leg.id, reason: "test-first flag off" });
+      continue;
+    }
+    if (leg.kind === "none") {
+      log("llm_skip", { leg: leg.id, reason: "no call shape (kept in order only)" });
+      continue;
+    }
+    if (leg.kind === "workers-ai") {
+      // Workers AI needs the AI binding, not a key secret.
+      if (!env.AI) { log("llm_skip", { leg: leg.id, reason: "no AI binding" }); continue; }
+    } else {
+      if (!leg.key) { log("llm_skip", { leg: leg.id, reason: "no key secret configured" }); continue; }
+      if (leg.kind === "openai" && (!leg.endpoint || !leg.model)) {
+        log("llm_skip", { leg: leg.id, reason: "endpoint/model not configured" });
+        continue;
+      }
+      if (leg.kind === "gemini" && !leg.model) {
+        log("llm_skip", { leg: leg.id, reason: "model not configured" });
+        continue;
+      }
+    }
+    const br = breakers[leg.id];
+    if (br && br.openUntil > Date.now()) {
+      log("llm_skip", { leg: leg.id, reason: "breaker OPEN", openUntil: br.openUntil });
+      continue;
+    }
+
+    let res;
+    try {
+      if (leg.kind === "openai") res = await callOpenAIChat(env, leg.endpoint, leg.key, leg.model, item);
+      else if (leg.kind === "gemini") res = await callGemini(env, leg.key, leg.model, item);
+      else res = await callWorkersAI(env, leg.model, item);
+    } catch (e) {
+      res = { ok: false, status: 0 };
+      log("llm_error", { leg: leg.id, reason: String(e?.name || e).slice(0, 80) });
+    }
+    if (res.ok && validLlmText(res.text)) {
+      if (breakers[leg.id]) { delete breakers[leg.id]; dirty = true; }
+      if (dirty) await saveBreakers(env, breakers);
+      log("llm_ok", { leg: leg.id });
+      return res.text;
+    }
+    // Failure: record it, open the breaker per the rule, move on.
+    const prev = breakers[leg.id] || { failures: 0, openUntil: 0 };
+    const failures = prev.failures + 1;
+    let openUntil = 0;
+    if (leg.dead) {
+      openUntil = nextMidnightUtcMs(Date.now()); // known-dead: ONE failure opens it
+    } else if (res.dailyExhausted) {
+      openUntil = res.resetAt || nextMidnightUtcMs(Date.now());
+    } else if (failures >= 3) {
+      const waitMs = res.retryAfter ? res.retryAfter * 1000 : 0;
+      openUntil = Date.now() + Math.max(LLM_BREAKER_OPEN_MS, waitMs);
+    }
+    breakers[leg.id] = { failures, openUntil };
+    dirty = true;
+    log("llm_fail", { leg: leg.id, status: res.status || 0, failures, openUntil });
+  }
+  if (dirty) await saveBreakers(env, breakers);
+  return null;
+}
+
+// One OpenAI-compatible chat-completions call. Timeout 8 s.
+// Returns { ok: true, text } or { ok: false, status, retryAfter,
+// dailyExhausted, resetAt }. Never throws past the caller.
+// dailyExhausted is true only on a 429 whose
+// x-ratelimit-remaining-requests header is 0 (the day's request
+// budget is spent — retrying today is pointless); a plain 429 is
+// an RPM/TPM hit and the leg stays eligible after backoff.
+async function callOpenAIChat(env, endpoint, apiKey, model, item) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), LLM_TIMEOUT_MS);
+  try {
+    const res = await fetch(endpoint, {
+      method: "POST",
+      signal: ctrl.signal,
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({
+        model,
+        messages: [
+          { role: "system", content: LLM_SYSTEM_PROMPT },
+          { role: "user", content: `العنوان: ${item.title}\nالنص: ${firstSentence(item.description, 500)}\nالمصدر: ${item.sourceName}` },
+        ],
+        max_tokens: 150,
+        temperature: 0.3,
+      }),
+    });
+    if (!res.ok) {
+      const retryAfter = parseRetryAfter(res.headers.get("retry-after"));
+      const remainingReq = res.headers.get("x-ratelimit-remaining-requests");
+      const dailyExhausted = res.status === 429 && remainingReq !== null && remainingReq.trim() === "0";
+      const resetMs = parseGoDurationMs(res.headers.get("x-ratelimit-reset-requests"));
+      const resetAt = dailyExhausted
+        ? (resetMs > 0 ? Date.now() + resetMs : nextMidnightUtcMs(Date.now()))
+        : 0;
+      log("llm_error", { status: res.status, dailyExhausted });
+      return { ok: false, status: res.status, retryAfter, dailyExhausted, resetAt };
+    }
+    const j = await res.json();
+    const text = (j?.choices?.[0]?.message?.content || "").trim();
+    return validLlmText(text)
+      ? { ok: true, text }
+      : { ok: false, status: 200, invalidText: true };
+  } catch {
+    // Timeout (abort) or network error: transient, no daily signal.
+    return { ok: false, status: 0 };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Gemini generateContent call (Google AI Studio). API key in the
+// x-goog-api-key header; model ids are vars (verify at deploy —
+// Google renames models; a 404 moves to the next leg, it never
+// breaks the chain). Returns the same result shape as
+// callOpenAIChat. 429 RESOURCE_EXHAUSTED = daily exhaustion,
+// reset at midnight Pacific. Gemma uses DIRECT AI Studio only —
+// Gemma via OpenRouter is DEAD (0/20 in a 10-day test).
+async function callGemini(env, apiKey, model, item) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), LLM_TIMEOUT_MS);
+  try {
+    const base = env.LLM_GEMINI_ENDPOINT || "https://generativelanguage.googleapis.com/v1beta/models";
+    const url = `${base}/${encodeURIComponent(model)}:generateContent`;
+    const res = await fetch(url, {
+      method: "POST",
+      signal: ctrl.signal,
+      headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
+      body: JSON.stringify({
+        contents: [{ parts: [{ text: `${LLM_SYSTEM_PROMPT}\n\nالعنوان: ${item.title}\nالنص: ${firstSentence(item.description, 500)}\nالمصدر: ${item.sourceName}` }] }],
+        generationConfig: { maxOutputTokens: 150, temperature: 0.3 },
+      }),
+    });
+    if (!res.ok) {
+      const dailyExhausted = res.status === 429;
+      log("llm_error", { leg: "gemini", status: res.status, dailyExhausted });
+      return { ok: false, status: res.status, retryAfter: 0, dailyExhausted, resetAt: dailyExhausted ? nextMidnightPacificMs(Date.now()) : 0 };
+    }
+    const j = await res.json();
+    const text = (j?.candidates?.[0]?.content?.parts?.map((p) => p.text || "").join("") || "").trim();
+    return validLlmText(text)
+      ? { ok: true, text }
+      : { ok: false, status: 200, invalidText: true };
+  } catch {
+    return { ok: false, status: 0 };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Workers AI branch (env.AI binding). Returns the same result
+// shape as callOpenAIChat. Exhaustion surfaces as error 3036 /
+// HTTP 429 "Account limited" — daily exhaustion, reset 00:00 UTC.
+async function callWorkersAI(env, model, item) {
+  try {
+    const out = await env.AI.run(model, {
+      messages: [
+        { role: "system", content: LLM_SYSTEM_PROMPT },
+        { role: "user", content: `العنوان: ${item.title}\nالنص: ${firstSentence(item.description, 500)}\nالمصدر: ${item.sourceName}` },
+      ],
+      max_tokens: 150,
+    });
+    const text = typeof out?.response === "string" ? out.response.trim() : "";
+    return validLlmText(text)
+      ? { ok: true, text }
+      : { ok: false, status: 200, invalidText: true };
+  } catch (e) {
+    const msg = String(e?.message || e);
+    const dailyExhausted = /3036|429|limit/i.test(msg);
+    return { ok: false, status: dailyExhausted ? 429 : 0, dailyExhausted, resetAt: dailyExhausted ? nextMidnightUtcMs(Date.now()) : 0 };
+  }
+}
+
+function validLlmText(t) {
+  // Short, real text, no banned words, no hallucinated link/CTA.
+  if (!t || t.length < 40 || t.length > 600) return false;
+  if (containsBanned(t)) return false;
+  if (/https?:\/\//i.test(t)) return false;
+  if (/ما رأيكم|شارك|تفاعل|اضغط|اشترك/i.test(t)) return false;
+  return true;
+}
+
+// Template fallback — pure feed data, no LLM. This is what saves
+// the slot when the LLM is down, slow, rate-limited or key-dead.
+function templateText(item) {
+  const body = firstSentence(item.description, 220) || item.title;
+  return body;
+}
+
+function buildMessage(category, headline, body, sourceName) {
+  const meta = CATEGORY_META[category];
+  let msg = `${meta.emoji} ${headline}\n\n${body}\n\nالمصدر: ${sourceName}\n${meta.hashtag}`;
+  if (msg.length > MAX_POST_CHARS) {
+    // Trim the body first; headline + attribution stay intact.
+    const over = msg.length - MAX_POST_CHARS;
+    const cutBody = body.slice(0, Math.max(0, body.length - over - 1)).trimEnd() + "…";
+    msg = `${meta.emoji} ${headline}\n\n${cutBody}\n\nالمصدر: ${sourceName}\n${meta.hashtag}`;
+  }
+  return msg;
+}
+
+// ------------------------------------------------------------------
+// Facebook Graph API — POST /{page-id}/feed (immediate publish).
+// The Worker posts IMMEDIATELY (published: true): it fires 30 min
+// after the slot start, so the slot time has already passed and
+// scheduling would only add delay. The scheduled-post buffer role
+// belongs to the CircleCI primary leg. (Shape verified 2026-11-07:
+// Graph API v26.0; scheduled_publish_time window 10 min–30 days
+// per the Posts guide, 75 days per the API reference — plan on 30.)
+// Error 368 (spam block) -> set the 48 h KV block flag, HANDOVER §3.
+// ------------------------------------------------------------------
+
+async function postToFacebook(env, category, message) {
+  const meta = CATEGORY_META[category];
+  const pageId = env[meta.pageIdVar];
+  const token = env[meta.tokenVar];
+  if (!pageId || !token) return { ok: false, code: "missing_page_binding", detail: meta.pageIdVar + "/" + meta.tokenVar };
+  const version = env.FB_API_VERSION || "v26.0";
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
+  try {
+    const res = await fetch(`https://graph.facebook.com/${version}/${pageId}/feed`, {
+      method: "POST",
+      signal: ctrl.signal,
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ message, access_token: token }),
+    });
+    const j = await res.json().catch(() => null);
+    if (!res.ok || !j?.id) {
+      const err = j?.error || {};
+      return { ok: false, code: String(err.code || res.status), detail: String(err.message || "facebook error").slice(0, 200), isBlock: err.code === 368 };
+    }
+    return { ok: true, postId: j.id };
+  } catch (e) {
+    return { ok: false, code: "network", detail: String(e?.name || e).slice(0, 80) };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// ------------------------------------------------------------------
+// SCHEDULER legs — the publishing/scheduling chain (REVISED
+// 2026-11-08, Buffer-alternative research:
+// ~/workspace/research_notes/buffer-alternative-free-replacement-20261107-2316/report.md).
+// Ordered BEST → WEAKEST, automatic failover, same shape as the LLM
+// legs (llmLegs): a leg is skipped when its test-first flag is off,
+// it has no key/endpoint/webhook configured, or its breaker is OPEN.
+// Rank 0 is the Graph API direct post (postToFacebook above — the
+// Worker already posts this way; scheduled posts live on Facebook's
+// own servers, so the buffer IS the first failover). Ranks 1–7 are
+// the scheduler tools that hold/queue a post for a future time.
+// Ranks 8–9 are manual-only LAST-RESORT legs (no call shape — no
+// API on Free, so they cannot be automated; a human queues while
+// the Graph API buffer covers the outage). They are used ONLY if
+// all automated legs fail (owner decision 2026-11-08: if the manual
+// legs cannot be made automatic, keep them manual).
+// (720/mo): Activepieces + Make together = 2,000/mo (~3× need);
+// the three micro-emergency legs combined (Status200 30 + Ampli 30
+// + Zapier 100) = 160 posts ≈ 6.7 days. The Graph API buffer is
+// kept ≥24 h deep at all times (GLUE.md §6). Already-queued posts
+// are NEVER moved between legs (double-post risk): a leg's queue is
+// that leg's responsibility; the sweep (GET /sweep) checks the Page
+// feed by story_hash and only re-creates posts that actually missed.
+// Do NOT change this order without re-reading the research report
+// (its RANKED LIST is authoritative: Voholabs → Activepieces →
+// Make → Status 200 → Ampli → Zapier → Metricool).
+// ------------------------------------------------------------------
+
+// Ordered scheduler leg table — BEST → WEAKEST. Statuses:
+// "proven" (verified free tier), "test-first" (unproven,
+// flag-gated — skipped until a live test passes), "manual" (no call
+// shape, human only — last-resort). Legs with no key (or no
+// endpoint/webhook) configured are skipped with a log — an
+// unconfigured leg costs nothing and breaks nothing.
+function schedulerLegs(env) {
+  return [
+    // Rank 0 — PRIMARY: Facebook Graph API direct (postToFacebook).
+    // Scheduled posts live on Facebook's own servers; the buffer IS
+    // the first failover. No published daily cap (Business Use Case
+    // rate limit 4,800 × engaged users/24 h is the known unquantified
+    // risk on this leg — a new page with ~0 engaged users formulas
+    // to ~0; see the 100/day research).
+    { id: "graph-api", rank: 0, status: "proven", kind: "graph" },
+    // Rank 1 — Buffer Free (stays rank 1 until its key expires
+    // 2026-11-27 or it fails; key regeneration is a human step,
+    // then it auto-returns). 3 channels, 10 scheduled per channel
+    // at a time (refillable queue — posts publish, slots free up;
+    // NOT a monthly cap). API on Free via GraphQL since 27 May 2026
+    // (single endpoint https://api.buffer.com, always POST, Bearer
+    // personal API key). Limits (official dev docs, crawled
+    // 2026-11-07): 150 req/15 min, 600/24 h, 1,000 per channel up
+    // to 3,000/30 days. The 27 Nov 2026 expiry matches a 30-day key
+    // — at regeneration (24–26 Nov, human step) choose 1 YEAR.
+    // Media: NO file-upload endpoint — images/video must be hosted
+    // at a public, stable HTTPS URL.
+    { id: "buffer", rank: 1, status: "proven", kind: "buffer",
+      endpoint: "https://api.buffer.com", key: env.BUFFER_API_KEY },
+    // Rank 2 — Voholabs Studio — TEST-FIRST ONLY, never the default
+    // until a live test passes. Free, unlimited channels + unlimited
+    // scheduled posts + public API + MCP + 30 webhooks, no card, no
+    // trial — THE single best replacement ON PAPER, but the claim is
+    // vendor-only (voholabs.com, Nov 2026; no independent
+    // verification, no uptime promise, free plan weeks old). Secret
+    // VOHO_API_KEY, flag VOHO_TEST_ENABLED="true" REQUIRED — same
+    // pattern as the Z.ai ZAI_TEST_ENABLED gate. Do NOT flip it
+    // until the live test (§7 checklist in the research report)
+    // passes: signup with no card/phone, a Page connects, a post is
+    // scheduled via the public API, it publishes, the queue lists
+    // via API, no cap, no fast-expiring credential. The API base
+    // URL + exact endpoints + error shapes are RECORDED BY THE LIVE
+    // TEST — VOHO_API_BASE is empty until then, and an empty base
+    // means the leg is skipped. Re-check Voholabs pricing in early
+    // Dec 2026 (the free plan is the most likely to change).
+    { id: "voholabs", rank: 2, status: "test-first", kind: "voholabs", testFlag: "VOHO_TEST_ENABLED",
+      endpoint: (env.VOHO_API_BASE || "").replace(/\/$/, ""), key: env.VOHO_API_KEY },
+    // Rank 3 — Activepieces, the LIVE fallback (1,000 runs/mo free,
+    // no card; Facebook Pages piece verified, Nov 2026: Create Page
+    // Post/Photo/Video, OAuth). Wired as 1 flow + router covering
+    // all 3 Pages, so it works under either the "unlimited flows"
+    // or the "2 active flows" reading (sources conflict). The flow
+    // runs at call time and publishes immediately — there is no
+    // queue inside this leg, so failover is just "call the next
+    // leg's webhook instead". Covers 139% of the 720/mo need.
+    { id: "activepieces", rank: 3, status: "proven", kind: "webhook",
+      webhookUrl: env.ACTIVEPIECES_WEBHOOK_URL || "" },
+    // Rank 4 — Make (1,000 credits/mo free, no card; Facebook Pages
+    // module exists; native scheduling UNVERIFIED — the schedule
+    // trigger publishes at slot time instead). 2 active scenarios,
+    // 15-min minimum interval. Covers 139% of the 720/mo need.
+    { id: "make", rank: 4, status: "proven", kind: "webhook",
+      webhookUrl: env.MAKE_WEBHOOK_URL || "" },
+    // Rank 5 — Status 200 Uploads (NEW, Oct 2026; emergency only):
+    // free forever, no card, REST API on Free with unlimited keys
+    // and NO monthly request cap, 30 successful posts/mo (all
+    // networks combined; failed posts don't count). Scheduling via
+    // API up to 365 days, dryRun mode, Idempotency-Key. 31st post
+    // in a calendar month (UTC) → 429 monthly_limit_reached with
+    // error.resets_at = 1st of next month. 1 profile per network on
+    // Free = 1 Facebook Page only. Endpoint is a var
+    // (STATUS200_ENDPOINT, empty = skipped) — verify the exact
+    // path at deploy.
+    { id: "status200", rank: 5, status: "proven", kind: "status200",
+      endpoint: env.STATUS200_ENDPOINT || "", key: env.STATUS200_API_KEY },
+    // Rank 6 — Ampli (emergency only): free $0, 2 channels, 30
+    // published posts/mo, MCP + public API on every plan (1 API key
+    // on Free). Only 2 of the 3 Pages. Endpoint is a var
+    // (AMPLI_ENDPOINT, empty = skipped) — verify the exact path at
+    // deploy.
+    { id: "ampli", rank: 6, status: "proven", kind: "ampli",
+      endpoint: env.AMPLI_ENDPOINT || "", key: env.AMPLI_API_KEY },
+    // Rank 7 — Zapier (100 tasks/mo free, no card; Facebook Pages
+    // is a standard app). Micro-emergency only (~4 days at 24/day).
+    { id: "zapier", rank: 7, status: "proven", kind: "webhook",
+      webhookUrl: env.ZAPIER_WEBHOOK_URL || "" },
+    // Rank 8 — Metricool (manual-only): free, no card, 1 brand,
+    // 20 posts/mo — but NO API on Free (API on Advanced/Custom
+    // only). Dashboard only, so it cannot be automated. No call
+    // shape — the dispatcher logs and skips it. LAST-RESORT ONLY:
+    // used only if all automated legs fail.
+    { id: "metricool", rank: 8, status: "manual", kind: "none" },
+    // Rank 9 — Manual floor (Business Suite / Publer dashboard).
+    // No call shape — the dispatcher logs and skips it. The Graph
+    // API buffer (≥24 h deep) covers the outage while a human
+    // queues. LAST-RESORT ONLY: used only if all automated legs fail.
+    { id: "manual", rank: 9, status: "manual", kind: "none" },
+  ];
+}
+
+// Scheduler circuit-breaker state (KV, one key for all legs):
+//   kahwa:sched-breakers = { "<legId>": { failures, openUntil } }
+// Same shape as the LLM breakers: loaded once per publishViaScheduler
+// invocation (one KV read); written back ONLY when a leg's state
+// changed — the common case (the first leg works) costs no extra
+// write, so the 1,000/day KV write budget is untouched. A passed
+// openUntil is a half-open probe: exactly the one call that follows
+// decides whether the leg is healthy again (a probe success CLOSES
+// the leg automatically — no human step to re-enable).
+const SCHED_BREAKERS_KEY = "kahwa:sched-breakers";
+const SCHED_CHAIN_BUDGET_MS = 20000; // stop walking after this long
+const SCHED_BREAKER_OPEN_MS = 15 * 60 * 1000; // 3×5xx/timeout → OPEN 15 min
+const SCHED_AUTH_OPEN_MS = 60 * 60 * 1000; // 401/403 (key expired) → probe hourly
+
+async function loadSchedBreakers(env) {
+  if (!env.KAHWA_STATE) return {};
+  try {
+    const raw = await env.KAHWA_STATE.get(SCHED_BREAKERS_KEY).catch(() => null);
+    return raw ? JSON.parse(raw) : {};
+  } catch { return {}; }
+}
+
+async function saveSchedBreakers(env, map) {
+  if (!env.KAHWA_STATE) return;
+  try { await env.KAHWA_STATE.put(SCHED_BREAKERS_KEY, JSON.stringify(map)); } catch { /* breaker state is best-effort; the chain works without it */ }
+}
+
+// Walk the ordered scheduler legs top→bottom and return the first
+// successful publish, or { ok: false }. Rules (research report §5.2):
+// - 401/403 → key expired/revoked: OPEN immediately (probe hourly),
+//   alert "key expired — human step needed". NEVER retry. Do NOT
+//   delete/re-queue that leg's already-queued posts.
+// - 429 with a named window → OPEN until the stated reset (Buffer
+//   Retry-After; Status200 resets_at). Never retry into a monthly
+//   window.
+// - Buffer LimitReachedError (queue full) → skip this leg for THIS
+//   post only (do not OPEN the leg — it drains as posts publish).
+// - 3 consecutive 5xx/timeouts → OPEN 15 min, then half-open probe.
+// - Error 368 (Facebook spam block) → global pause of ALL legs:
+//   return immediately with isBlock, try NO other leg.
+// - A leg is skipped when: its test-first flag is off, it has no
+//   key/endpoint/webhook configured, or its breaker is OPEN.
+// Scheduled legs (Buffer/Voholabs/Status200/Ampli) get dueAt = now +
+// 5 min: the post is due now, so it is scheduled as soon as the
+// leg allows (Buffer needs a future dueAt).
+async function publishViaScheduler(env, page, category, message, storyHash) {
+  const legs = schedulerLegs(env);
+  const breakers = await loadSchedBreakers(env);
+  const t0 = Date.now();
+  const dueAtMs = Date.now() + 5 * 60 * 1000;
+  let dirty = false;
+
+  for (const leg of legs) {
+    if (Date.now() - t0 > SCHED_CHAIN_BUDGET_MS) {
+      log("sched_budget", { reason: "chain budget exceeded" });
+      break;
+    }
+    if (leg.testFlag && (env[leg.testFlag] || "false") !== "true") {
+      log("sched_skip", { leg: leg.id, reason: "test-first flag off" });
+      continue;
+    }
+    if (leg.kind === "none") {
+      log("sched_skip", { leg: leg.id, reason: "manual leg — human only, last resort" });
+      continue;
+    }
+    // Per-kind configuration check (an unconfigured leg costs nothing).
+    if (leg.kind === "buffer" && (!leg.key || !env["BUFFER_CHANNEL_ID_" + page.toUpperCase()])) {
+      log("sched_skip", { leg: leg.id, reason: "no key/channel configured" });
+      continue;
+    }
+    if (leg.kind === "voholabs" && (!leg.key || !leg.endpoint)) {
+      log("sched_skip", { leg: leg.id, reason: "no key/endpoint configured" });
+      continue;
+    }
+    if (leg.kind === "webhook" && !leg.webhookUrl) {
+      log("sched_skip", { leg: leg.id, reason: "no webhook URL configured" });
+      continue;
+    }
+    if ((leg.kind === "status200" || leg.kind === "ampli") && (!leg.key || !leg.endpoint)) {
+      log("sched_skip", { leg: leg.id, reason: "no key/endpoint configured" });
+      continue;
+    }
+    const br = breakers[leg.id];
+    if (br && br.openUntil > Date.now()) {
+      log("sched_skip", { leg: leg.id, reason: "breaker OPEN", openUntil: br.openUntil });
+      continue;
+    }
+
+    let res;
+    try {
+      if (leg.kind === "graph") res = await postToFacebook(env, category, message);
+      else if (leg.kind === "buffer") res = await callBuffer(env, page, message, dueAtMs);
+      else if (leg.kind === "voholabs") res = await callVoholabs(env, page, message, dueAtMs);
+      else if (leg.kind === "webhook") res = await callSchedulerWebhook(env, leg.webhookUrl, page, message, storyHash);
+      else if (leg.kind === "status200") res = await callStatus200(env, page, message, storyHash, dueAtMs);
+      else if (leg.kind === "ampli") res = await callAmpli(env, page, message, storyHash, dueAtMs);
+    } catch (e) {
+      res = { ok: false, status: 0 };
+      log("sched_error", { leg: leg.id, reason: String(e?.name || e).slice(0, 80) });
+    }
+    if (res.ok) {
+      if (breakers[leg.id]) { delete breakers[leg.id]; dirty = true; }
+      if (dirty) await saveSchedBreakers(env, breakers);
+      log("sched_ok", { leg: leg.id });
+      return { ok: true, postId: res.postId || null, leg: leg.id };
+    }
+    // Error 368: global pause — try NO other leg.
+    if (res.isBlock) return { ok: false, isBlock: true, code: res.code, detail: res.detail };
+    if (res.code === "missing_page_binding") {
+      log("sched_skip", { leg: leg.id, reason: "missing page binding" });
+      continue;
+    }
+    // Queue full: skip this leg for THIS post only — do not OPEN
+    // the breaker, do not count a failure (it drains as posts publish).
+    if (res.queueFull) {
+      log("sched_queue_full", { leg: leg.id, reason: "queue full — this post only" });
+      continue;
+    }
+    // Failure: record it, open the breaker per the rule, move on.
+    const prev = breakers[leg.id] || { failures: 0, openUntil: 0 };
+    const failures = prev.failures + 1;
+    let openUntil = 0;
+    if (res.authFailed) {
+      // 401/403: key expired/revoked — human step needed; probe hourly.
+      openUntil = Date.now() + SCHED_AUTH_OPEN_MS;
+      log("sched_auth_expired", { leg: leg.id, reason: "key expired — human step needed" });
+    } else if (res.dailyExhausted) {
+      openUntil = res.resetAt || Date.now() + SCHED_BREAKER_OPEN_MS;
+    } else if (failures >= 3) {
+      const waitMs = res.retryAfter ? res.retryAfter * 1000 : 0;
+      openUntil = Date.now() + Math.max(SCHED_BREAKER_OPEN_MS, waitMs);
+    }
+    breakers[leg.id] = { failures, openUntil };
+    dirty = true;
+    log("sched_fail", { leg: leg.id, status: res.status || 0, failures, openUntil });
+  }
+  if (dirty) await saveSchedBreakers(env, breakers);
+  return { ok: false, reason: "all scheduler legs failed or skipped" };
+}
+
+// Buffer Free (rank 1): GraphQL, single endpoint, always POST,
+// Bearer personal API key. createPost with dueAt +
+// schedulingType "scheduled". Errors arrive inside HTTP 200 as an
+// errors array AND as typed mutation errors (LimitReachedError =
+// queue full, 10/channel) — handle both shapes. A 429 carries
+// Retry-After + a named window (RATE_LIMIT_EXCEEDED, window
+// "15m"/"1day"/"30days"); a 429 does NOT consume quota. Buffer's
+// own retry guidance: MAX_ATTEMPTS 3, MAX_WAIT 900 s (a 30d
+// Retry-After can be weeks away — honour it, never retry into a
+// monthly window). VERIFY the exact mutation shape against
+// developers.buffer.com at deploy (the shape below follows the
+// documented createPost + dueAt + schedulingType fields).
+async function callBuffer(env, page, message, dueAtMs) {
+  const key = env.BUFFER_API_KEY;
+  const channelId = env["BUFFER_CHANNEL_ID_" + page.toUpperCase()];
+  if (!key || !channelId) return { ok: false, code: "not_configured" };
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
+  try {
+    const res = await fetch("https://api.buffer.com", {
+      method: "POST",
+      signal: ctrl.signal,
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` },
+      body: JSON.stringify({
+        query: "mutation($input: CreatePostInput!) { createPost(input: $input) { id } }",
+        variables: { input: { channelId, text: message, dueAt: new Date(dueAtMs).toISOString(), schedulingType: "scheduled" } },
+      }),
+    });
+    const j = await res.json().catch(() => null);
+    const errText = JSON.stringify(j?.errors || j?.error || "");
+    if (!res.ok) {
+      if (res.status === 401 || res.status === 403) return { ok: false, status: res.status, authFailed: true };
+      if (res.status === 429) {
+        const retryAfter = parseRetryAfter(res.headers.get("retry-after"));
+        return { ok: false, status: 429, retryAfter, dailyExhausted: /30days|1day/.test(errText), resetAt: retryAfter ? Date.now() + retryAfter * 1000 : 0 };
+      }
+      return { ok: false, status: res.status };
+    }
+    if (j?.errors?.length) {
+      if (/LimitReachedError/.test(errText)) return { ok: false, code: "queue_full", queueFull: true };
+      if (/RATE_LIMIT_EXCEEDED/.test(errText)) {
+        const retryAfter = parseRetryAfter(res.headers.get("retry-after"));
+        return { ok: false, status: 429, retryAfter, dailyExhausted: /30days|1day/.test(errText), resetAt: retryAfter ? Date.now() + retryAfter * 1000 : 0 };
+      }
+      return { ok: false, status: 200, detail: String(j.errors[0]?.message || "buffer error").slice(0, 200) };
+    }
+    const id = j?.data?.createPost?.id;
+    if (!id) return { ok: false, status: 200, detail: "buffer: no post id returned" };
+    return { ok: true, postId: String(id) };
+  } catch (e) {
+    return { ok: false, code: "network", detail: String(e?.name || e).slice(0, 80) };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Voholabs Studio (rank 2, TEST-FIRST — gated by
+// VOHO_TEST_ENABLED="false" by default; see schedulerLegs).
+// PROVISIONAL call shape: the live test records the real API base
+// URL, the exact create/list endpoints and the error shapes —
+// VOHO_API_BASE is empty until then, so this function is never
+// reached before the test passes. Do NOT flip the flag until the
+// test's §7 checklist is fully ticked.
+async function callVoholabs(env, page, message, dueAtMs) {
+  const base = (env.VOHO_API_BASE || "").replace(/\/$/, "");
+  const key = env.VOHO_API_KEY;
+  if (!base || !key) return { ok: false, code: "not_configured" };
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
+  try {
+    const res = await fetch(base + "/posts", {
+      method: "POST",
+      signal: ctrl.signal,
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` },
+      body: JSON.stringify({ text: message, scheduledAt: new Date(dueAtMs).toISOString(), page }),
+    });
+    const j = await res.json().catch(() => null);
+    if (!res.ok) {
+      if (res.status === 401 || res.status === 403) return { ok: false, status: res.status, authFailed: true };
+      if (res.status === 429) {
+        const retryAfter = parseRetryAfter(res.headers.get("retry-after"));
+        return { ok: false, status: 429, retryAfter, dailyExhausted: false, resetAt: retryAfter ? Date.now() + retryAfter * 1000 : 0 };
+      }
+      return { ok: false, status: res.status };
+    }
+    const id = j?.id || j?.data?.id || null;
+    return { ok: true, postId: id ? String(id) : null };
+  } catch (e) {
+    return { ok: false, code: "network", detail: String(e?.name || e).slice(0, 80) };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Flow legs (Activepieces rank 3, Make rank 4, Zapier rank 7):
+// one generic webhook POST. The flow runs at call time and
+// publishes immediately — there is no queue inside these legs.
+// Payload carries the story_hash so the flow (or the Worker sweep)
+// can dedup. A 2xx means the flow accepted the post (the flow's
+// own publish result is not visible here — the sweep verifies the
+// Page feed by story_hash).
+async function callSchedulerWebhook(env, url, page, message, storyHash) {
+  if (!url) return { ok: false, code: "not_configured" };
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
+  try {
+    const res = await fetch(url, {
+      method: "POST",
+      signal: ctrl.signal,
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ page, message, story_hash: storyHash }),
+    });
+    if (!res.ok) {
+      if (res.status === 401 || res.status === 403) return { ok: false, status: res.status, authFailed: true };
+      if (res.status === 429) {
+        const retryAfter = parseRetryAfter(res.headers.get("retry-after"));
+        return { ok: false, status: 429, retryAfter, dailyExhausted: false, resetAt: retryAfter ? Date.now() + retryAfter * 1000 : 0 };
+      }
+      return { ok: false, status: res.status };
+    }
+    const j = await res.json().catch(() => null);
+    const id = j?.id || j?.post_id || null;
+    return { ok: true, postId: id ? String(id) : null };
+  } catch (e) {
+    return { ok: false, code: "network", detail: String(e?.name || e).slice(0, 80) };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Status 200 Uploads (rank 5, emergency): REST API on Free, 30
+// successful posts/mo. Idempotency-Key = the story_hash (a retry
+// of the same post is a no-op server-side). 429 monthly_limit_reached
+// carries error.resets_at = 1st of next month — honour it.
+// Endpoint is a var (STATUS200_ENDPOINT, empty = skipped) — verify
+// the exact path at deploy.
+async function callStatus200(env, page, message, storyHash, dueAtMs) {
+  const endpoint = env.STATUS200_ENDPOINT || "";
+  const key = env.STATUS200_API_KEY;
+  if (!endpoint || !key) return { ok: false, code: "not_configured" };
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
+  try {
+    const res = await fetch(endpoint, {
+      method: "POST",
+      signal: ctrl.signal,
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}`, "Idempotency-Key": storyHash },
+      body: JSON.stringify({ text: message, scheduledAt: new Date(dueAtMs).toISOString(), profile: page }),
+    });
+    const j = await res.json().catch(() => null);
+    if (!res.ok) {
+      if (res.status === 401 || res.status === 403) return { ok: false, status: res.status, authFailed: true };
+      if (res.status === 429) {
+        const resetsAt = j?.error?.resets_at ? Date.parse(j.error.resets_at) : 0;
+        const retryAfter = parseRetryAfter(res.headers.get("retry-after"));
+        return { ok: false, status: 429, retryAfter, dailyExhausted: true, resetAt: Number.isFinite(resetsAt) && resetsAt > 0 ? resetsAt : (retryAfter ? Date.now() + retryAfter * 1000 : 0) };
+      }
+      return { ok: false, status: res.status };
+    }
+    const id = j?.id || j?.data?.id || null;
+    return { ok: true, postId: id ? String(id) : null };
+  } catch (e) {
+    return { ok: false, code: "network", detail: String(e?.name || e).slice(0, 80) };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Ampli (rank 6, emergency): free $0, 2 channels, 30 published
+// posts/mo, public API on every plan (1 API key on Free). Only 2 of
+// the 3 Pages. Endpoint is a var (AMPLI_ENDPOINT, empty = skipped)
+// — verify the exact path at deploy.
+async function callAmpli(env, page, message, storyHash, dueAtMs) {
+  const endpoint = env.AMPLI_ENDPOINT || "";
+  const key = env.AMPLI_API_KEY;
+  if (!endpoint || !key) return { ok: false, code: "not_configured" };
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
+  try {
+    const res = await fetch(endpoint, {
+      method: "POST",
+      signal: ctrl.signal,
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` },
+      body: JSON.stringify({ text: message, scheduledAt: new Date(dueAtMs).toISOString(), channel: page }),
+    });
+    const j = await res.json().catch(() => null);
+    if (!res.ok) {
+      if (res.status === 401 || res.status === 403) return { ok: false, status: res.status, authFailed: true };
+      if (res.status === 429) {
+        const retryAfter = parseRetryAfter(res.headers.get("retry-after"));
+        return { ok: false, status: 429, retryAfter, dailyExhausted: false, resetAt: retryAfter ? Date.now() + retryAfter * 1000 : 0 };
+      }
+      return { ok: false, status: res.status };
+    }
+    const id = j?.id || j?.data?.id || null;
+    return { ok: true, postId: id ? String(id) : null };
+  } catch (e) {
+    return { ok: false, code: "network", detail: String(e?.name || e).slice(0, 80) };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Check whether a story is already on the Page's feed — the sweep's
+// story_hash check (research report §5.3 rule 4). The KV record
+// holds the story_hash + story_title; the Page feed holds the post
+// messages (the title is embedded in every Worker-built message).
+// A match means the post DID publish (via a scheduler leg that never
+// marked KV) — the sweep must NOT re-create it. A feed-fetch
+// failure FAILS OPEN (recovery proceeds; the Worker's claim/seen
+// dedup still protects against a Worker double-post). The needle is
+// the first 80 characters of the title (distinctive, robust to
+// message truncation).
+async function pageFeedHasStory(env, category, storyTitle) {
+  const meta = CATEGORY_META[category];
+  const pageId = env[meta.pageIdVar];
+  const token = env[meta.tokenVar];
+  if (!pageId || !token || !storyTitle) return false;
+  const needle = String(storyTitle).slice(0, 80);
+  if (needle.length < 10) return false;
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
+    try {
+      const res = await fetch(`https://graph.facebook.com/${env.FB_API_VERSION || "v26.0"}/${pageId}/posts?fields=message&limit=25&access_token=${encodeURIComponent(token)}`, { signal: ctrl.signal });
+      if (!res.ok) return false;
+      const j = await res.json().catch(() => null);
+      const posts = j?.data || [];
+      return posts.some((p) => typeof p.message === "string" && p.message.includes(needle));
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch { return false; }
+}
+
+// ------------------------------------------------------------------
+// Shared publish core — used by BOTH the slot path (runSlot) and the
+// capacity path (runBurst, POST /burst). One implementation, two
+// callers: a fix here fixes both legs.
+// ------------------------------------------------------------------
+
+// Kill switches shared by every publishing path: KV binding, the
+// WORKER_ENABLED var, the operator off flag, the Facebook 368 block.
+// Returns {ok:true} or {ok:false, reason}. NEVER posts when false.
+// (runSlot keeps its own inline steps 0–2 verbatim so its verified
+// behavior does not change; runBurst uses this helper.)
+async function checkKillSwitches(env) {
+  const now = Date.now();
+  if (!env.KAHWA_STATE) return { ok: false, reason: "no KV binding" };
+  if ((env.WORKER_ENABLED || "true") !== "true") return { ok: false, reason: "worker disabled" };
+  const off = await env.KAHWA_STATE.get("kahwa:off").catch(() => null);
+  if (off === "1") return { ok: false, reason: "operator off flag" };
+  const fbBlock = await env.KAHWA_STATE.get("kahwa:fb_block", "json").catch(() => null);
+  if (fbBlock && fbBlock.until > now) return { ok: false, reason: "facebook blocked" };
+  return { ok: true };
+}
+
+// Pick the next fresh, clean story for a page: fetch both feeds,
+// corroborate, skip seen/banned items. Returns {picked, seen,
+// feedsChecked} or {picked: null, reason, seen, feedsChecked}.
+// `seen` is the day's seen-hash set (shared across slot and burst
+// posts for the page — a story is posted at most once per day,
+// whichever leg posts it). `extraSeen` holds hashes posted by the
+// current invocation but not yet written to KV (burst batching —
+// see runBurst); they are skipped exactly like seen ones.
+async function pickFreshItem(env, page, date, extraSeen = new Set()) {
+  const category = pageToCategory(page);
+  const feeds = FEEDS[category] || [];
+  let candidates = [];
+  for (let fi = 0; fi < feeds.length; fi++) {
+    const items = await fetchFeed(feeds[fi]);
+    if (items.length === 0) continue;
+    if (fi === 0) {
+      candidates = items.map((it) => ({ ...it, sourceName: feeds[fi].name }));
+    } else {
+      // Second feed: prefer a story that matches a first-feed story.
+      for (const it of items) {
+        const match = candidates.find((c) => tokenOverlap(c.title, it.title) >= 0.6);
+        if (match) { match.corroborated = true; }
+      }
+      if (candidates.length === 0) candidates = items.map((it) => ({ ...it, sourceName: feeds[fi].name }));
+    }
+    if (candidates.length > 0 && fi === 0) {
+      // Feed 1 gave candidates; still fetch feed 2 once to corroborate.
+      continue;
+    }
+    if (candidates.length > 0) break;
+  }
+  const seenRaw = await env.KAHWA_STATE.get(seenKey(date)).catch(() => null);
+  const seen = new Set(seenRaw ? JSON.parse(seenRaw) : []);
+  const sorted = [...candidates].sort((a, b) => (b.corroborated ? 1 : 0) - (a.corroborated ? 1 : 0));
+  for (const it of sorted) {
+    const hash = fnv1a((it.guid || it.link || it.title).trim());
+    if (seen.has(hash) || extraSeen.has(hash)) continue;    // already posted today
+    if (containsBanned(it.title + " " + it.description)) continue; // HANDOVER §3
+    return { picked: { ...it, hash, corroborated: !!it.corroborated }, seen, feedsChecked: feeds.length };
+  }
+  return { picked: null, reason: "no fresh clean item", seen, feedsChecked: feeds.length };
+}
+
+// Build the text for a picked item and publish it (or dry-run it),
+// recording the outcome under recordKey (a slot key or a burst key).
+// Claim-before-post + fail-closed on claim failure, exactly like
+// runSlot always did. Returns {ok, reason, postId?, message?, llm?}.
+// `opts.batchSeen` (burst path only): skip the seen-list KV write
+// here — the caller writes it once at the end of the call (KV write
+// budget: 1,000/day — per-post writes would break it at 300/day).
+// The hash is still added to `seen` in memory.
+async function postPickedItem(env, page, date, picked, seen, recordKey, base, attempt, opts = {}) {
+  const now = Date.now();
+  const category = pageToCategory(page);
+  const meta = CATEGORY_META[category];
+  const live = isLive(env);
+
+  // Text: LLM first, template fallback. Never fail the post.
+  const llmText = await callLLM(env, picked);
+  const body = llmText || templateText(picked);
+  const message = buildMessage(category, picked.title, body, picked.sourceName);
+  if (containsBanned(message)) {
+    // Defence in depth: even a filtered item + LLM text is re-checked.
+    await env.KAHWA_STATE.put(recordKey, JSON.stringify({ page, status: "failed", leg: "worker", attempts: attempt, updated_utc: now }), { expirationTtl: KV_TTL_SLOT_S }).catch(() => {});
+    log("slot_failed", { ...base, reason: "built message tripped content filter" });
+    return { ok: false, reason: "content filter" };
+  }
+
+  // Kill switch: publishing OFF (default) or DRY_RUN -> log only.
+  const publishing = (env.PUBLISHING_ENABLED || "false") === "true";
+  const dryRun = (env.DRY_RUN || "true") === "true";
+  if (!publishing || dryRun) {
+    // Deliberately do NOT write a claim or a seen-hash in dry-run:
+    // nothing was posted, so the real run must still be able to
+    // pick this story.
+    await env.KAHWA_STATE.put(recordKey, JSON.stringify({ page, status: "dry-run-done", leg: "worker", attempts: attempt, story_hash: picked.hash, updated_utc: now }), { expirationTtl: KV_TTL_SLOT_S }).catch(() => {});
+    log("dry_run_post", { ...base, pageIdVar: meta.pageIdVar, corroborated: picked.corroborated, llm: !!llmText, message });
+    return { ok: true, reason: "dry-run", message, llm: !!llmText };
+  }
+
+  // Live: claim BEFORE posting (so a concurrent leg sees it),
+  // then post, then mark done + record the story as seen.
+  // If the claim write fails, FAIL CLOSED: post nothing.
+  const claim = { page, status: "claimed", leg: "worker", story_hash: picked.hash, story_title: picked.title, attempts: attempt, updated_utc: now };
+  try {
+    await env.KAHWA_STATE.put(recordKey, JSON.stringify(claim), { expirationTtl: KV_TTL_SLOT_S });
+  } catch {
+    log("slot_abort", { ...base, reason: "KV claim write failed, failing closed" });
+    return { ok: false, reason: "KV claim failed" };
+  }
+  // Publish via the ordered scheduler chain (rank 0 = Graph API
+  // direct — identical to the old direct call when it works; on
+  // failure the dispatcher walks Buffer → Voholabs (gated) →
+  // Activepieces → Make → Status200 → Ampli → Zapier → Metricool
+  // (manual) → manual). Ranks 8–9 have no call shape — they are the
+  // human last resort if all automated legs fail; the slot is marked
+  // failed and the T+90 sweep retries it automatically.
+  // Error 368 stops the walk (global pause, no other leg is tried).
+  const fb = await publishViaScheduler(env, page, category, message, picked.hash);
+  if (!fb.ok) {
+    if (fb.isBlock) {
+      await env.KAHWA_STATE.put("kahwa:fb_block", JSON.stringify({ reason: "error 368", until: now + KV_TTL_FB_BLOCK_S * 1000 }), { expirationTtl: KV_TTL_FB_BLOCK_S }).catch(() => {});
+      log("fb_block_set", { ...base, code: fb.code });
+    }
+    await env.KAHWA_STATE.put(recordKey, JSON.stringify({ page, status: "failed", leg: "worker", attempts: attempt, story_hash: picked.hash, story_title: picked.title, updated_utc: now }), { expirationTtl: KV_TTL_SLOT_S }).catch(() => {});
+    log("slot_failed", { ...base, attempts: attempt, code: fb.code || fb.reason, detail: fb.detail });
+    return { ok: false, reason: "facebook error " + (fb.code || fb.reason) };
+  }
+  seen.add(picked.hash);
+  // Slot path: write the seen list immediately (24 posts/day — cheap,
+  // and a crash loses nothing). Burst path: batched by the caller.
+  if (!opts.batchSeen) {
+    await env.KAHWA_STATE.put(seenKey(date), JSON.stringify([...seen]), { expirationTtl: KV_TTL_SEEN_S }).catch(() => {});
+  }
+  await env.KAHWA_STATE.put(recordKey, JSON.stringify({ page, status: "done", leg: "worker", sched_leg: fb.leg, post_id: fb.postId, story_hash: picked.hash, story_title: picked.title, attempts: attempt, corroborated: picked.corroborated, updated_utc: now }), { expirationTtl: KV_TTL_SLOT_S }).catch(() => {});
+  log("slot_posted", { ...base, postId: fb.postId, schedLeg: fb.leg, llm: !!llmText, corroborated: picked.corroborated });
+  return { ok: true, reason: "posted", postId: fb.postId, llm: !!llmText };
+}
+
+// ------------------------------------------------------------------
+// CAPACITY leg — POST /burst (see the CAPACITY note at the entry
+// points). The scheduled rate is 8 slots/day per page via CircleCI;
+// this leg is the HEADROOM: it can post text far beyond that, up to
+// the daily cap, when the owner raises it. Capacity is NOT the
+// schedule — the cap defaults to the safe scheduled rate.
+// ------------------------------------------------------------------
+
+// Daily text-post counter per page (KV, plain integer string).
+// NOT atomic (KV has no increment): two concurrent bursts can read
+// the same value and both post, overshooting the cap by a couple.
+// The cap is a guardrail, not a hard limit — overshoot of 1–2 posts
+// is accepted and logged; the hard protections are the seen-list
+// dedup and the Facebook 368 block flag.
+const countKey = (page, date) => `kahwa:count:${page}:${date}`;
+const burstKey = (page, date, n) => `burst:${page}:${date}:${n}`;
+
+function dailyTextCap(env) {
+  const v = parseInt(env.DAILY_TEXT_CAP_PER_PAGE || "8", 10);
+  return Number.isFinite(v) && v >= 0 ? v : 8;
+}
+
+function burstMaxPerCall(env) {
+  // CPU bound: one post costs ~2–4 ms of the 10 ms cap, so a single
+  // invocation can safely do ~2 posts. More per call would 1102.
+  // Scale comes from FREQUENCY (more calls), not from bigger calls.
+  const v = parseInt(env.BURST_MAX_PER_CALL || "2", 10);
+  return Number.isFinite(v) && v >= 1 && v <= 2 ? v : 2;
+}
+
+async function getDailyTextCount(env, page, date) {
+  const raw = await env.KAHWA_STATE.get(countKey(page, date)).catch(() => null);
+  const n = parseInt(raw || "0", 10);
+  return Number.isFinite(n) && n >= 0 ? n : 0;
+}
+
+async function runBurst(env, page, date, planned) {
+  // Runs AFTER the /burst response (ctx.waitUntil). Posts up to
+  // `planned` fresh text posts for the page, then STOPS at the first
+  // failure (backoff — never hammer a failing leg), the first empty
+  // pick (no more fresh stories), or a dry-run (nothing to post).
+  // Haya is check-only: the burst refuses to post for it, same as
+  // runSlot (GLUE.md §1.2).
+  //
+  // KV WRITE BUDGET (see the CAPACITY note above): free KV allows
+  // 1,000 writes/day. Per-post writes would break it at 300 posts/
+  // day, so this function batches state: the seen-list and the daily
+  // counter are written ONCE at the end, merged with concurrent
+  // updates (union / max). Only the claim + done record are written
+  // per post (2 writes/post — the dedup evidence must not be
+  // batched). At 300 posts/day via ~150 calls: ~600 claim+record
+  // writes + ~300 batched writes ≈ 900/day — inside the cap, with
+  // the slot path's ~72 writes/day on top. If a burst invocation
+  // dies before the end-writes, its seen hashes are lost and a story
+  // may repeat once — accepted: a duplicate is better than a lost
+  // day, and the burst keys still dedup by sequence number.
+  const base = { page, date, attempt: "burst" };
+  const live = isLive(env);
+  const kill = await checkKillSwitches(env);
+  if (!kill.ok) { log("burst_abort", { ...base, reason: kill.reason }); return { posted: 0, reason: kill.reason }; }
+  if (page === "haya" && (env.HAYA_POST_ENABLED || "false") !== "true") {
+    log("burst_skip", { ...base, reason: "haya-no-publish (check-only)" });
+    return { posted: 0, reason: "haya-no-publish" };
+  }
+  const cap = dailyTextCap(env);
+  const startCount = await getDailyTextCount(env, page, date);
+  const postedHashes = new Set(); // hashes posted by THIS call (not yet in KV)
+  let posted = 0;
+  for (let i = 0; i < planned; i++) {
+    // Cap check against the LOCAL count (startCount + posted): the
+    // KV counter is written once at the end, so a re-read here would
+    // be stale anyway. A concurrent burst can still overshoot the
+    // cap by a couple — accepted and logged (same as the counter
+    // note above).
+    if (startCount + posted >= cap) { log("burst_cap", { ...base, posted, cap }); break; }
+    const { picked } = await pickFreshItem(env, page, date, postedHashes);
+    if (!picked) { log("burst_empty", { ...base, posted }); break; }
+    const seq = startCount + posted + 1;
+    const r = await postPickedItem(env, page, date, picked, postedHashes, burstKey(page, date, seq), { ...base, slot: "burst" }, seq, { batchSeen: true });
+    if (r.reason === "dry-run") { log("burst_dry_run", { ...base, posted }); break; }
+    if (!r.ok) { log("burst_stop", { ...base, posted, reason: r.reason }); break; } // backoff: stop at first failure
+    if (r.reason === "posted") posted++;
+    if (!live) break; // publishing off: postPickedItem dry-ran, stop
+  }
+  if (posted > 0) {
+    // Batched end-writes (see the KV WRITE BUDGET note above):
+    // union the seen hashes with whatever KV has now, and take the
+    // max of the KV counter and our local count — so a concurrent
+    // burst's posts are never lost by our write.
+    const cur = await env.KAHWA_STATE.get(seenKey(date)).catch(() => null);
+    const merged = new Set(cur ? JSON.parse(cur) : []);
+    for (const h of postedHashes) merged.add(h);
+    await env.KAHWA_STATE.put(seenKey(date), JSON.stringify([...merged]), { expirationTtl: KV_TTL_SEEN_S }).catch(() => {});
+    const fresh = await getDailyTextCount(env, page, date);
+    await env.KAHWA_STATE.put(countKey(page, date), String(Math.max(fresh, startCount + posted)), { expirationTtl: KV_TTL_SLOT_S }).catch(() => {});
+  }
+  log("burst_done", { ...base, posted, planned });
+  return { posted, reason: posted === planned ? "complete" : "stopped early" };
+}
+
+// ------------------------------------------------------------------
+// One slot — the whole pipeline. Idempotent: safe to run twice
+// (cron :30 + sweep T+90 + manual), KV decides what happens.
+// ------------------------------------------------------------------
+
+async function runSlot(env, page, slot, attempt, dateOverride) {
+  // page is the GLUE page name (news|sports|haya); category is the
+  // Worker's internal name for feeds/Facebook bindings ("tech" for
+  // Haya). The KV key and the KV value's page field use the GLUE
+  // name, so CircleCI and this Worker agree on the key.
+  const now = Date.now();
+  const date = dateOverride || algiersDate(new Date(now));
+  const category = pageToCategory(page);
+  const base = { slot, date, page, category, attempt };
+  const live = isLive(env);
+
+  // 0. Worker itself must exist and be enabled.
+  if (!env.KAHWA_STATE) { log("slot_abort", { ...base, reason: "no KV binding" }); return { ok: false, reason: "no KV binding" }; }
+  if ((env.WORKER_ENABLED || "true") !== "true") { log("slot_skip", { ...base, reason: "WORKER_ENABLED=false" }); return { ok: false, reason: "worker disabled" }; }
+
+  // 1. Operator kill flag (KV, no redeploy needed).
+  const off = await env.KAHWA_STATE.get("kahwa:off").catch(() => null);
+  if (off === "1") { log("slot_skip", { ...base, reason: "kahwa:off flag set" }); return { ok: false, reason: "operator off flag" }; }
+
+  // 2. Facebook-block flag (set on error 368, 48 h).
+  const fbBlock = await env.KAHWA_STATE.get("kahwa:fb_block", "json").catch(() => null);
+  if (fbBlock && fbBlock.until > now) { log("slot_skip", { ...base, reason: "fb_block active", until: fbBlock.until }); return { ok: false, reason: "facebook blocked" }; }
+
+  // 3. Dedup: has this slot been handled already?
+  let slotState = await env.KAHWA_STATE.get(slotKey(page, date, slot), "json").catch(() => null);
+  if (slotState?.status === "done") { log("slot_skip", { ...base, reason: "already done", leg: slotState.leg, postId: slotState.post_id }); return { ok: true, reason: "already done" }; }
+  // A "dry-run-done" record blocks only while publishing is OFF.
+  // Once publishing is on, a slot that was only dry-run may still post.
+  if (slotState?.status === "dry-run-done" && !live) { log("slot_skip", { ...base, reason: "dry-run-done, publishing off" }); return { ok: true, reason: "dry-run-done" }; }
+  if (slotState?.status === "claimed" && now - (slotState.updated_utc || 0) < CLAIM_STALE_MS) {
+    log("slot_skip", { ...base, reason: "fresh claim by " + (slotState.leg || "?") });
+    return { ok: true, reason: "claimed by other leg" };
+  }
+  if (slotState?.status === "failed" && (slotState.attempts || 0) >= 2) {
+    log("slot_skip", { ...base, reason: "failed twice, giving up for this slot" });
+    return { ok: false, reason: "failed twice" };
+  }
+  const attempts = (slotState?.attempts || 0) + 1;
+
+  // 3b. Haya (tech) slots are CHECK-ONLY for this Worker (GLUE.md
+  // §1.2): Haya Tech has no verified Facebook publish step, so the
+  // Worker must NOT post for it. Recovery of a missed Haya slot is
+  // the sweep re-firing CircleCI — never a Worker post. Flip
+  // HAYA_POST_ENABLED to "true" (wrangler.toml [vars]) only when a
+  // Haya publish step has been confirmed and the owner approves.
+  if (page === "haya" && (env.HAYA_POST_ENABLED || "false") !== "true") {
+    log("slot_skip", { ...base, reason: "haya-no-publish (check-only)" });
+    return { ok: false, reason: "haya-no-publish" };
+  }
+
+  // 4+5. Pick the next fresh, clean story (shared core — see
+  // pickFreshItem above; the burst leg uses the same function).
+  const { picked, seen, feedsChecked } = await pickFreshItem(env, page, date);
+  if (!picked) {
+    await env.KAHWA_STATE.put(slotKey(page, date, slot), JSON.stringify({ page, status: "empty", leg: "worker", attempts, updated_utc: now }), { expirationTtl: KV_TTL_SLOT_S }).catch(() => {});
+    log("slot_empty", { ...base, attempts, feedsChecked });
+    return { ok: false, reason: "no fresh clean item" };
+  }
+
+  // 6–8. Build the text and publish it (or dry-run it) — shared core.
+  const r = await postPickedItem(env, page, date, picked, seen, slotKey(page, date, slot), base, attempts);
+  return { ...r, slot, category };
+}
+
+// ------------------------------------------------------------------
+// Daily token-health check (05:30 UTC trigger). Log-only: verifies
+// each Page token still works and the LLM model is still served.
+// Never posts. A failure here is the early warning that the day's
+// slots will fail — check the logs every morning until the
+// Cloudflare watchdog / alerting exists.
+// ------------------------------------------------------------------
+
+async function healthCheck(env) {
+  const results = {};
+  for (const category of Object.keys(CATEGORY_META)) {
+    const meta = CATEGORY_META[category];
+    const pageId = env[meta.pageIdVar];
+    const token = env[meta.tokenVar];
+    if (!pageId || !token) { results[category] = "missing binding"; continue; }
+    try {
+      const res = await fetch(`https://graph.facebook.com/${env.FB_API_VERSION || "v26.0"}/${pageId}?fields=id,name&access_token=${encodeURIComponent(token)}`);
+      results[category] = res.ok ? "ok" : `http ${res.status}`;
+    } catch {
+      results[category] = "network error";
+    }
+  }
+  // LLM health: the FIRST CONFIGURED leg in the ordered chain
+  // (best→weakest — the leg that would actually run first), plus
+  // how many legs are configured at all. A leg counts as configured
+  // when its key secret is set (and, for test-first legs, its flag
+  // is on; for Workers AI, the AI binding exists). Known-dead legs
+  // count too: they are wired, they just fail fast when tried.
+  // Gemini Gemma 4 is the production primary (rank 0); Groq
+  // (ranks 7–9) is the aspirational #1, skipped while its signup
+  // is blocked. Z.ai is paper #1 / prototype-only and counts only behind
+  // ZAI_TEST_ENABLED="true". Mistral and the other old legs are
+  // restored last-resort legs — they count when configured.
+  let llm = "skipped (0 legs configured)";
+  const legs = llmLegs(env);
+  const configured = legs.filter((l) => {
+    if (l.kind === "none") return false;
+    if (l.testFlag && (env[l.testFlag] || "false") !== "true") return false;
+    if (l.kind === "workers-ai") return !!env.AI;
+    if (!l.key) return false;
+    if (l.kind === "openai" && (!l.endpoint || !l.model)) return false;
+    if (l.kind === "gemini" && !l.model) return false;
+    return true;
+  });
+  const first = configured[0];
+  if (first) {
+    // Model-list probe, OpenAI-compatible legs only. Gemini and
+    // Workers AI have no equivalent cheap probe — report "key set".
+    if (first.kind === "openai") {
+      const modelsUrl = first.endpoint.replace(/\/chat\/completions\/?$/, "/models");
+      try {
+        const res = await fetch(modelsUrl, { headers: { Authorization: `Bearer ${first.key}` } });
+        if (res.ok) {
+          const j = await res.json().catch(() => null);
+          const ids = (j?.data || []).map((m) => m.id);
+          llm = ids.includes(first.model)
+            ? `${first.id}: ok, model served (${configured.length} legs configured)`
+            : `${first.id}: key ok, MODEL NOT SERVED: ${first.model} (${configured.length} legs configured)`;
+        } else llm = `${first.id}: http ${res.status} (${configured.length} legs configured)`;
+      } catch { llm = `${first.id}: network error (${configured.length} legs configured)`; }
+    } else {
+      llm = `${first.id}: key set (${configured.length} legs configured)`;
+    }
+  }
+  try {
+    await env.KAHWA_STATE.put("kahwa:health:ping", String(Date.now()), { expirationTtl: 3600 });
+    await env.KAHWA_STATE.get("kahwa:health:ping");
+    results.kv = "ok";
+  } catch { results.kv = "error"; }
+  log("health_check", { pages: results, llm });
+  return { pages: results, llm };
+}
+
+// ------------------------------------------------------------------
+// Entry points.
+// scheduled(): routes ONLY on scheduledTime (UTC), minute 30:
+//   05:30          = daily token-health check (log-only)
+//   odd hour 7..21 = T+30 backup check for that slot, for EVERY page
+//   even hour 8..22 = T+90 retry sweep for that slot, for EVERY page
+// Routing on the clock, not on the cron string, so the wrangler.toml
+// patterns can change without touching this code. One cron invocation
+// covers all pages for its slot time (see the fan-out note in
+// scheduled() — typical cost is ~0.1 ms per page, dedup short-circuit).
+// fetch(): the GLUE.md §3.1 contract — all endpoints require the
+//   KAHWA_GLUE_TRIGGER_KEY Bearer secret, EXCEPT POST /run (which
+//   uses WORKER_ADMIN_KEY):
+//   GET  /health     — watchdog heartbeat (GLUE shape + diagnostics)
+//   GET  /slot-check — T+30 backup check (cron-job.org or self-cron)
+//   POST /mark-done  — CircleCI reports a finished slot (KV write)
+//   GET  /slot-state — read-only KV lookup (CircleCI slot gate)
+//   GET  /sweep      — retry + reconciliation pass
+//   POST /burst      — capacity leg: post up to BURST_MAX_PER_CALL
+//                      fresh text posts for one page, under the daily
+//                      cap DAILY_TEXT_CAP_PER_PAGE (see "Capacity" below)
+//   POST /run        — manual slot run (deploy test / recovery)
+// Every endpoint answers within 5 s; slow work (LLM, Facebook,
+// CircleCI re-fire) runs after the response via ctx.waitUntil().
+// ------------------------------------------------------------------
+//
+// CAPACITY vs SCHEDULE (read this before changing any number):
+//   SCHEDULE (what actually runs every day): 8 slots/day per page
+//   via CircleCI (24 full posts/day total, text + cards + reels).
+//   That is the credit-bound ceiling for FULL posts — more would
+//   need paid compute; no free way exists.
+//   CAPACITY (what the system is ABLE to do): the Worker text leg
+//   can post far more than 100 text posts/page/day (see POST /burst
+//   and the DAILY_TEXT_CAP_PER_PAGE var). Capacity is NOT the
+//   schedule: the cap defaults to the safe scheduled rate (8/page)
+//   and is raised only by the owner, deliberately, with measurement.
+//   Walls that bound real capacity (not code): the free LLM quota
+//   for 300 generations/day (UNVERIFIED — measure after deploy;
+//   template fallback needs no LLM at all), Facebook's tolerance
+//   for high-frequency posting (a restricted Page posts ZERO), and
+//   the supply of fresh distinct stories in the feeds.
+// ------------------------------------------------------------------
+
+// CircleCI API v2 trigger (used by the sweep to re-fire a missed
+// slot). Repo slug per page — the `gh/` form is the GitHub OAuth
+// integration form. D5 RESOLVED 2026-11-07: the org uses GitHub
+// OAuth (verified in the CircleCI UI), so the `gh/` slugs below
+// are correct; if the org ever moves to the GitHub App the slug
+// becomes `circleci/<org-uuid>/<project-uuid>` and re-fires 404.
+const CIRCLECI_PROJECT_SLUG = {
+  news: "gh/kahouanews/kahwa-news-publisher",
+  sports: "gh/kahouanews/kahwa-bulletin",
+  haya: "gh/kahouanews/haya-tech-agent",
+};
+const CIRCLECI_API = "https://circleci.com/api/v2/project";
+
+function glueAuth(request, env) {
+  // All glue endpoints share one trigger key (GLUE.md §3.1), stored
+  // as a Workers Secret named KAHWA_GLUE_TRIGGER_KEY. No key
+  // configured = the endpoint is not usable yet (503, diagnosable,
+  // not confused with a wrong key).
+  if (!env.KAHWA_GLUE_TRIGGER_KEY) return { ok: false, status: 503, error: "glue key not configured" };
+  const auth = request.headers.get("Authorization") || "";
+  if (auth !== `Bearer ${env.KAHWA_GLUE_TRIGGER_KEY}`) return { ok: false, status: 401, error: "unauthorized" };
+  return { ok: true };
+}
+
+function parseSlotParams(url) {
+  // date = Algiers date of the slot (GLUE.md §1.2), slot 1..SLOT_COUNT,
+  // page is REQUIRED and is the GLUE page name (news|sports|haya).
+  // Slots are per-page now: any page may use any slot number — there
+  // is no fixed page-per-slot table to validate against. The returned
+  // page is the GLUE name (callers that need the Worker's internal
+  // category use pageToCategory()).
+  const date = url.searchParams.get("date") || "";
+  const slot = Number(url.searchParams.get("slot"));
+  const page = (url.searchParams.get("page") || "").toLowerCase();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return { ok: false, error: "date must be YYYY-MM-DD" };
+  if (!Number.isInteger(slot) || slot < 1 || slot > SLOT_COUNT) return { ok: false, error: "slot must be 1.." + SLOT_COUNT };
+  if (!PAGES.includes(page)) return { ok: false, error: "page must be news|sports|haya" };
+  return { ok: true, date, slot, page };
+}
+
+function slotStartUtcMs(date, slot) {
+  // Slot N starts at 07:00 + (N-1)*2 UTC on the given (Algiers) date.
+  const [y, m, d] = date.split("-").map(Number);
+  return Date.UTC(y, m - 1, d, SLOT_START_HOUR + (slot - 1) * SLOT_INTERVAL_HOURS, 0, 0);
+}
+
+async function readSlotState(env, page, date, slot) {
+  return env.KAHWA_STATE.get(slotKey(page, date, slot), "json").catch(() => null);
+}
+
+async function reFireCircleCI(env, date, slot, page) {
+  // One CircleCI pipeline re-fire (sweep only). Returns true on 2xx.
+  // No token configured = cannot re-fire (caller falls back to the
+  // Worker backup). The token is never logged or returned.
+  const token = env.CIRCLECI_PERSONAL_TOKEN;
+  if (!token) { log("sweep_no_token", { date, slot, page }); return false; }
+  const slug = CIRCLECI_PROJECT_SLUG[page];
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
+    try {
+      const res = await fetch(`${CIRCLECI_API}/${slug}/pipeline`, {
+        method: "POST",
+        signal: ctrl.signal,
+        headers: { "Circle-Token": token, "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({
+          branch: "main",
+          parameters: { slot, page, run_date: date, trigger_source: "api" },
+        }),
+      });
+      log("sweep_refire", { date, slot, page, status: res.status });
+      return res.status >= 200 && res.status < 300;
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch (e) {
+    log("sweep_refire_error", { date, slot, page, reason: String(e?.name || e).slice(0, 80) });
+    return false;
+  }
+}
+
+async function sweepRecover(env, date, jobs) {
+  // Runs AFTER the /sweep response (ctx.waitUntil): CircleCI re-fire
+  // first, Worker text backup only if the re-fire fails. Never both
+  // for the same slot. Haya slots get the re-fire only — the Worker
+  // never posts for Haya (GLUE.md §1.2). jobs are {page, slot} pairs
+  // (page = GLUE name).
+  for (const { page, slot } of jobs) {
+    // Story-hash check FIRST: if the post is already on the Page
+    // (published by a scheduler leg that never marked KV), mark the
+    // slot done and re-create NOTHING — already-queued or
+    // already-published posts are NEVER moved (double-post risk).
+    const state = await readSlotState(env, page, date, slot);
+    if (state?.story_hash && state?.story_title) {
+      const category = pageToCategory(page);
+      if (await pageFeedHasStory(env, category, state.story_title)) {
+        await env.KAHWA_STATE.put(slotKey(page, date, slot), JSON.stringify({ ...state, status: "done", leg: "sweep-verified", updated_utc: Date.now() }), { expirationTtl: KV_TTL_SLOT_S }).catch(() => {});
+        log("sweep_found_on_page", { date, slot, page });
+        continue;
+      }
+    }
+    const refired = await reFireCircleCI(env, date, slot, page);
+    if (refired) continue;
+    if (page === "haya") { log("sweep_haya_no_backup", { date, slot }); continue; }
+    await runSlot(env, page, slot, "sweep", date);
+  }
+}
+
+export default {
+  async scheduled(controller, env, ctx) {
+    const t = new Date(controller.scheduledTime);
+    const hour = t.getUTCHours();
+    const minute = t.getUTCMinutes();
+    try {
+      if (minute === 30 && hour === 5) {
+        await healthCheck(env);
+      } else if (minute === 30 && hour >= 7 && hour <= 21 && hour % 2 === 1) {
+        // T+30 check for this slot, for EVERY page (each page has its
+        // own slots — one cron invocation covers all pages for the
+        // slot time). NOTE: one invocation now runs up to 3 runSlots
+        // sequentially; the typical case is cheap (KV dedup
+        // short-circuit per page, ~0.1 ms each) — only pages CircleCI
+        // actually missed do the expensive feed+LLM+post path, and
+        // those are also covered individually by cron-job.org's
+        // per-page /slot-check jobs (each its own invocation/budget).
+        // If the slot count grows (100+/page/day under discussion),
+        // this per-invocation fan-out must be re-thought first.
+        const slot = slotForHour(hour);
+        for (const page of PAGES) await runSlot(env, page, slot, "cron");
+      } else if (minute === 30 && hour >= 8 && hour <= 22 && hour % 2 === 0) {
+        // T+90 sweep for this slot, for EVERY page (same fan-out
+        // note as the T+30 branch above).
+        const slot = slotForSweepHour(hour);
+        for (const page of PAGES) await runSlot(env, page, slot, "sweep");
+      } else {
+        log("scheduled_ignored", { cron: controller.cron, at: t.toISOString() });
+      }
+    } catch (e) {
+      // A cron invocation must never throw silently: log the error so
+      // the failure is visible in Workers Logs. The slot is simply
+      // retried by the T+90 sweep (idempotent via KV).
+      log("scheduled_error", { at: t.toISOString(), error: String(e?.message || e).slice(0, 200) });
+    }
+  },
+
+  async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+
+    // --- GET /health: watchdog heartbeat (GLUE.md §3.1) ---
+    if (request.method === "GET" && url.pathname === "/health") {
+      const auth = glueAuth(request, env);
+      if (!auth.ok) return Response.json({ ok: false, error: auth.error }, { status: auth.status });
+      if (!env.KAHWA_STATE) return Response.json({ ok: false, error: "no KV binding" }, { status: 503 });
+      const now = Date.now();
+      const date = algiersDate(new Date(now));
+      const fbBlock = await env.KAHWA_STATE.get("kahwa:fb_block", "json").catch(() => null);
+      // Read today's slot keys in one batch: one per (page, slot) —
+      // PAGES.length * SLOT_COUNT keys. Counts are parameterized,
+      // not hardcoded. Entries are ordered by slot time, then page.
+      const entries = [];
+      for (let slot = 1; slot <= SLOT_COUNT; slot++) {
+        for (const page of PAGES) entries.push({ page, slot });
+      }
+      const states = await Promise.all(
+        entries.map(({ page, slot }) => readSlotState(env, page, date, slot)),
+      );
+      // A slot is "expected" once its start + 30 min has passed.
+      const expected = entries.map(({ slot }) => now > slotStartUtcMs(date, slot) + 30 * 60 * 1000);
+      const done = states.map((s) => s?.status === "done" || s?.status === "dry-run-done");
+      const todayDone = done.filter(Boolean).length;
+      const missedSlots = entries
+        .filter((_, i) => expected[i] && !done[i] && states[i]?.status !== "claimed")
+        .map(({ page, slot }) => ({ page, slot }));
+      const lastDoneIdx = done.lastIndexOf(true);
+      const lastSlot = lastDoneIdx >= 0
+        ? { date, slot: entries[lastDoneIdx].slot, page: entries[lastDoneIdx].page, leg: states[lastDoneIdx]?.leg || null, at_utc: states[lastDoneIdx]?.updated_utc ? new Date(states[lastDoneIdx].updated_utc).toISOString() : null }
+        : null;
+      // ok=false only inside the day window (07:00–22:00 UTC): the
+      // 10-hour overnight gap (22:00 -> 08:00 CET) is expected, and
+      // must not page the owner every night (GLUE.md §5.1). Inside
+      // the window, more than 2 slot-times with no success (~4 h of
+      // silence) means the stream is dead — with one entry per page
+      // per slot time, that is PAGES.length * 2 expected entries
+      // since the last success.
+      const hourUtc = new Date(now).getUTCHours();
+      const inDayWindow = hourUtc >= 7 && hourUtc < 22;
+      const latestExpectedIdx = expected.lastIndexOf(true);
+      const gap = latestExpectedIdx >= 0 && lastDoneIdx >= 0 ? latestExpectedIdx - lastDoneIdx : (latestExpectedIdx >= 0 ? latestExpectedIdx + 1 : 0);
+      const ok = !inDayWindow || gap <= PAGES.length * 2;
+      return Response.json({
+        ok,
+        now_utc: new Date(now).toISOString(),
+        last_slot: lastSlot,
+        today_done: todayDone,
+        today_missed: missedSlots.length,
+        missed_slots: missedSlots,
+        worker: "up",
+        publishingEnabled: (env.PUBLISHING_ENABLED || "false") === "true",
+        dryRun: (env.DRY_RUN || "true") === "true",
+        fbBlocked: !!(fbBlock && fbBlock.until > now),
+      });
+    }
+
+    // --- GET /slot-check: T+30 backup check (GLUE.md §3.1) ---
+    if (request.method === "GET" && url.pathname === "/slot-check") {
+      const auth = glueAuth(request, env);
+      if (!auth.ok) return Response.json({ ok: false, error: auth.error }, { status: auth.status });
+      const p = parseSlotParams(url);
+      if (!p.ok) return Response.json({ ok: false, error: p.error }, { status: 400 });
+      const state = await readSlotState(env, p.page, p.date, p.slot);
+      const live = isLive(env);
+      if (state?.status === "done" || (state?.status === "dry-run-done" && !live)) {
+        return Response.json({ slot: p.slot, date: p.date, page: p.page, status: "already-done", leg: state.leg || null, post_id: state.post_id || null });
+      }
+      if (state?.status === "claimed" && Date.now() - (state.updated_utc || 0) < CLAIM_STALE_MS) {
+        // CircleCI is mid-run: the slot is being handled, do not post.
+        return Response.json({ slot: p.slot, date: p.date, page: p.page, status: "already-done", leg: state.leg || null, post_id: null });
+      }
+      if (p.page === "haya") {
+        // Haya: check-and-record only — never post (GLUE.md §1.2).
+        return Response.json({ slot: p.slot, date: p.date, page: p.page, status: "backup-skipped-haya-no-publish", leg: null, post_id: null });
+      }
+      // Slow work after the response (5-second rule): runSlot does
+      // the feeds + LLM + Facebook post in waitUntil.
+      ctx.waitUntil(runSlot(env, p.page, p.slot, "slot-check", p.date));
+      const status = live ? "backup-started" : "backup-skipped-dry-run";
+      return Response.json({ slot: p.slot, date: p.date, page: p.page, status, leg: "workers", post_id: null });
+    }
+
+    // --- POST /mark-done: CircleCI reports a finished slot ---
+    if (request.method === "POST" && url.pathname === "/mark-done") {
+      const auth = glueAuth(request, env);
+      if (!auth.ok) return Response.json({ ok: false, error: auth.error }, { status: auth.status });
+      const body = await request.json().catch(() => null);
+      if (!body || typeof body !== "object") return Response.json({ ok: false, error: "invalid JSON body" }, { status: 400 });
+      const date = typeof body.date === "string" ? body.date : "";
+      const slot = Number(body.slot);
+      const page = typeof body.page === "string" ? body.page.toLowerCase() : "";
+      const status = typeof body.status === "string" ? body.status : "";
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return Response.json({ ok: false, error: "date must be YYYY-MM-DD" }, { status: 400 });
+      if (!Number.isInteger(slot) || slot < 1 || slot > SLOT_COUNT) return Response.json({ ok: false, error: "slot must be 1.." + SLOT_COUNT }, { status: 400 });
+      if (!PAGES.includes(page)) return Response.json({ ok: false, error: "page must be news|sports|haya" }, { status: 400 });
+      if (!["done", "dry-run-done", "failed", "claimed"].includes(status)) return Response.json({ ok: false, error: "status must be done|dry-run-done|failed|claimed" }, { status: 400 });
+      const key = slotKey(page, date, slot);
+      // Never let a late "claimed" overwrite a finished slot.
+      const existing = await readSlotState(env, page, date, slot);
+      if (status === "claimed" && (existing?.status === "done" || existing?.status === "dry-run-done")) {
+        return Response.json({ recorded: false, key, reason: "slot already done" });
+      }
+      const value = {
+        page, status,
+        leg: typeof body.leg === "string" ? body.leg : "circleci",
+        post_id: typeof body.post_id === "string" ? body.post_id : null,
+        story_hash: typeof body.story_hash === "string" ? body.story_hash : null,
+        story_title: typeof body.story_title === "string" ? body.story_title : null,
+        pipeline_id: typeof body.pipeline_id === "string" ? body.pipeline_id : null,
+        updated_utc: Date.now(),
+      };
+      await env.KAHWA_STATE.put(key, JSON.stringify(value), { expirationTtl: KV_TTL_SLOT_S });
+      return Response.json({ recorded: true, key });
+    }
+
+    // --- GET /slot-state: read-only KV lookup (CircleCI slot gate) ---
+    if (request.method === "GET" && url.pathname === "/slot-state") {
+      const auth = glueAuth(request, env);
+      if (!auth.ok) return Response.json({ ok: false, error: auth.error }, { status: auth.status });
+      const p = parseSlotParams(url);
+      if (!p.ok) return Response.json({ ok: false, error: p.error }, { status: 400 });
+      const state = await readSlotState(env, p.page, p.date, p.slot);
+      if (!state) return Response.json({ slot: p.slot, date: p.date, page: p.page, status: "missing", leg: null, post_id: null, story_hash: null });
+      return Response.json({ slot: p.slot, date: p.date, page: p.page, status: state.status, leg: state.leg || null, post_id: state.post_id || null, story_hash: state.story_hash || null, updated_utc: state.updated_utc || null });
+    }
+
+    // --- GET /sweep: retry + reconciliation pass (GLUE.md §3.1) ---
+    if (request.method === "GET" && url.pathname === "/sweep") {
+      const auth = glueAuth(request, env);
+      if (!auth.ok) return Response.json({ ok: false, error: auth.error }, { status: auth.status });
+      const date = url.searchParams.get("date") || algiersDate(new Date());
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return Response.json({ ok: false, error: "date must be YYYY-MM-DD" }, { status: 400 });
+      const now = Date.now();
+      const states = await Promise.all(
+        PAGES.flatMap((page) =>
+          Array.from({ length: SLOT_COUNT }, (_, i) => readSlotState(env, page, date, i + 1).then((s) => ({ page, slot: i + 1, s }))),
+        ),
+      );
+      const toRecover = states
+        .filter(({ s, slot }) => {
+          if (s?.status === "done" || s?.status === "dry-run-done") return false;
+          if (s?.status === "claimed" && now - (s.updated_utc || 0) < CLAIM_STALE_MS) return false;
+          // Only slots more than 90 minutes past their start.
+          return now > slotStartUtcMs(date, slot) + 90 * 60 * 1000;
+        })
+        .map(({ page, slot }) => ({ page, slot }));
+      // Recovery runs after the response (5-second rule); outcomes
+      // land in KV and are visible via /health. "still_missed" here
+      // = slots still missed at response time.
+      if (toRecover.length > 0) ctx.waitUntil(sweepRecover(env, date, toRecover));
+      return Response.json({ date, checked: PAGES.length * SLOT_COUNT, recovery_started: toRecover.length, still_missed: toRecover });
+    }
+
+    // --- POST /burst: capacity leg (GLUE.md §3.1) ---
+    // Posts up to BURST_MAX_PER_CALL fresh text posts for one page,
+    // under the daily cap DAILY_TEXT_CAP_PER_PAGE. This is the
+    // HEADROOM above the scheduled 8 slots/day per page: the cap
+    // defaults to 8 (the safe scheduled rate) and is raised only by
+    // the owner, deliberately, with measurement. Scale comes from
+    // FREQUENCY (cron-job.org firing this endpoint often), not from
+    // bigger calls (CPU: ~2–4 ms per post of a 10 ms cap).
+    // Answers fast; the posts run after the response via waitUntil.
+    // Outcomes land in KV (burst: keys + kahwa:count:) and are
+    // visible via /health. Backoff: runBurst stops at the first
+    // failure, the first empty pick, or the cap — it never hammers
+    // a failing leg.
+    if (request.method === "POST" && url.pathname === "/burst") {
+      const auth = glueAuth(request, env);
+      if (!auth.ok) return Response.json({ ok: false, error: auth.error }, { status: auth.status });
+      const body = await request.json().catch(() => null);
+      if (!body || typeof body !== "object") return Response.json({ ok: false, error: "invalid JSON body" }, { status: 400 });
+      const page = typeof body.page === "string" ? body.page.toLowerCase() : "";
+      const date = typeof body.date === "string" ? body.date : algiersDate(new Date());
+      const wanted = Number(body.count);
+      if (!PAGES.includes(page)) return Response.json({ ok: false, error: "page must be news|sports|haya" }, { status: 400 });
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return Response.json({ ok: false, error: "date must be YYYY-MM-DD" }, { status: 400 });
+      if (!Number.isInteger(wanted) || wanted < 1) return Response.json({ ok: false, error: "count must be a positive integer" }, { status: 400 });
+      const cap = dailyTextCap(env);
+      const count = await getDailyTextCount(env, page, date);
+      const remaining = Math.max(0, cap - count);
+      const planned = Math.min(wanted, burstMaxPerCall(env), remaining);
+      if (planned <= 0) {
+        return Response.json({ page, date, status: "cap-reached", cap, posted_today: count, requested: wanted, planned: 0 });
+      }
+      ctx.waitUntil(runBurst(env, page, date, planned));
+      return Response.json({ page, date, status: "burst-started", cap, posted_today: count, requested: wanted, planned });
+    }
+
+    if (request.method === "POST" && url.pathname === "/run") {
+      // Manual run (deploy test / recovery). Protected by a secret
+      // that is never in code: wrangler secret put WORKER_ADMIN_KEY.
+      const auth = request.headers.get("Authorization") || "";
+      if (!env.WORKER_ADMIN_KEY || auth !== `Bearer ${env.WORKER_ADMIN_KEY}`) {
+        return Response.json({ ok: false, error: "unauthorized" }, { status: 401 });
+      }
+      const body = await request.json().catch(() => ({}));
+      const slot = Number(body.slot);
+      const page = typeof body.page === "string" ? body.page.toLowerCase() : "news";
+      if (!Number.isInteger(slot) || slot < 1 || slot > SLOT_COUNT) {
+        return Response.json({ ok: false, error: "slot must be 1.." + SLOT_COUNT }, { status: 400 });
+      }
+      if (!PAGES.includes(page)) return Response.json({ ok: false, error: "page must be news|sports|haya" }, { status: 400 });
+      const dryRun = body.dryRun === true ? true : undefined;
+      if (dryRun !== undefined) {
+        // One-off override for this call only (does not change env).
+        const env2 = { ...env, DRY_RUN: "true" };
+        const r = await runSlot(env2, page, slot, "manual");
+        return Response.json({ ok: r.ok, ...r });
+      }
+      const r = await runSlot(env, page, slot, "manual");
+      return Response.json({ ok: r.ok, ...r });
+    }
+    return Response.json({ ok: false, error: "not found" }, { status: 404 });
+  },
+};
