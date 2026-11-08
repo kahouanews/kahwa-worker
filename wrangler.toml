@@ -1,4 +1,5 @@
 # Kahwa — Cloudflare Worker: TEXT-ONLY backup publishing leg.
+# Deployed via Git: connected to Cloudflare Workers Builds (repo kahouanews/kahwa-worker, branch main) — 2026-11-08.
 # Part 4 of the Kahwa FINAL CHAIN (2026-11-07).
 #
 # Deploy:  npx wrangler deploy
