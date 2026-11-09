@@ -639,6 +639,15 @@ function llmLegs(env) {
     // deleted as knowledge.
     { id: "gemini-flashlite", rank: 1, status: "proven", kind: "gemini",
       model: v("LLM_GEMINI_FLASHLITE_MODEL", "gemini-3.5-flash-lite"), key: env.GEMINI_API_KEY },
+    // Fanar (QCRI/HBKU) — TOP Arabic leg (Fanar-C-2-27B). GATED:
+    // test-first (FANAR_TEST_ENABLED; var absent = off). Keys
+    // deactivate after 90 days idle — keep-alive required.
+    // Base https://api.fanar.qa/v1. Secret FANAR_API_KEY.
+    // Endpoint/model are vars with hardcoded defaults (no new
+    // vars — Workers Free 64-var cap).
+    { id: "fanar", rank: 2, status: "test-first", kind: "openai", testFlag: "FANAR_TEST_ENABLED",
+      endpoint: v("LLM_FANAR_ENDPOINT", "https://api.fanar.qa/v1/chat/completions"),
+      model: v("LLM_FANAR_MODEL", "Fanar-C-2-27B"), key: env.FANAR_API_KEY },
     // EXISTING connected leg (not a candidate): secret NVIDIA_API_KEY
     // already in all 3 repos; lane wired in lane_proxy.py
     // (nvidia-ds, nvidia-mistral, nvidia-glm, nvidia-kimi). IMMEDIATE
@@ -654,27 +663,27 @@ function llmLegs(env) {
     // nvidia-kimi DEAD. Fix nvidia-glm to glm-5.3-flash and drop /
     // re-point nvidia-kimi in lane_proxy.py — the Worker leg calls
     // V4.1 Flash directly and is unaffected.
-    { id: "nim", rank: 2, status: "proven", kind: "openai",
+    { id: "nim", rank: 3, status: "proven", kind: "openai",
       endpoint: v("LLM_NIM_ENDPOINT", "https://integrate.api.nvidia.com/v1/chat/completions"),
       model: v("LLM_NIM_MODEL", "deepseek-ai/deepseek-v4.1-flash"), key: env.NIM_API_KEY },
-    { id: "zai", rank: 3, status: "test-first", kind: "openai", testFlag: "ZAI_TEST_ENABLED",
+    { id: "zai", rank: 4, status: "test-first", kind: "openai", testFlag: "ZAI_TEST_ENABLED",
       endpoint: v("LLM_ZAI_ENDPOINT", "https://api.z.ai/api/paas/v4/chat/completions"),
       model: v("LLM_ZAI_MODEL", "glm-4.7-flash"), key: env.ZAI_API_KEY },
     // Workers AI: gpt-oss-120b fits (~4,841 neurons/day of the
     // 10,000/day pool); alternates GLM-4.7-Flash / Gemma-4-26b
     // (~1,700/day). Qwen3.8-27B does NOT fit (~13,541/day) —
     // NEVER use it here.
-    { id: "workers-ai", rank: 4, status: "proven", kind: "workers-ai",
+    { id: "workers-ai", rank: 5, status: "proven", kind: "workers-ai",
       model: v("LLM_WORKERS_AI_MODEL", "@cf/openai/gpt-oss-120b"), key: null },
     // BRIDGE ONLY — free promotion ENDS 2026-11-24 00:00 PT.
     // Qwen3.8-27B, 30M tokens/month, 160,000 TPM, 128K context.
     // Endpoint unverified — verify the base URL + model id at
     // deploy; empty endpoint = leg skipped.
-    { id: "iteracompute", rank: 5, status: "candidate", kind: "openai",
+    { id: "iteracompute", rank: 6, status: "candidate", kind: "openai",
       endpoint: v("LLM_ITERACOMPUTE_ENDPOINT", ""),
       model: v("LLM_ITERACOMPUTE_MODEL", "qwen/qwen3.8-27b"), key: env.ITERACOMPUTE_API_KEY },
     // LAST RESORT ONLY — production forbidden (experimental).
-    { id: "hetzner", rank: 6, status: "candidate", kind: "openai",
+    { id: "hetzner", rank: 7, status: "candidate", kind: "openai",
       endpoint: v("LLM_HETZNER_ENDPOINT", ""),
       model: v("LLM_HETZNER_MODEL", "qwen3.8-27b"), key: env.HETZNER_API_KEY },
     // Groq — IF signup ever unblocks. Still the best published
@@ -682,59 +691,62 @@ function llmLegs(env) {
     // #1 the day a signup succeeds. Signup BLOCKED (signup_blocked,
     // 4 attempts) — at deploy the chain skips ranks 7–9 (no key).
     // Only documented route: support@groq.com / console.groq.com/support.
-    { id: "groq-120b", rank: 7, status: "proven", kind: "openai",
+    { id: "groq-120b", rank: 8, status: "proven", kind: "openai",
       endpoint: v("LLM_GROQ_ENDPOINT", "https://api.groq.com/openai/v1/chat/completions"),
       model: "openai/gpt-oss-120b", key: env.GROQ_API_KEY },
     // PREVIEW — Groq: "evaluation purposes only, should not be used
     // in production" (research 2026-11-08). Best Arabic, so it stays
     // as the second Groq leg (used after gpt-oss-120b), never the
     // production default.
-    { id: "groq-qwen", rank: 8, status: "proven", kind: "openai",
+    { id: "groq-qwen", rank: 9, status: "proven", kind: "openai",
       endpoint: v("LLM_GROQ_ENDPOINT", "https://api.groq.com/openai/v1/chat/completions"),
       model: v("LLM_GROQ_MODEL", "qwen/qwen3.8-27b"), key: env.GROQ_API_KEY },
-    { id: "groq-20b", rank: 9, status: "proven", kind: "openai",
+    { id: "groq-20b", rank: 10, status: "proven", kind: "openai",
       endpoint: v("LLM_GROQ_ENDPOINT", "https://api.groq.com/openai/v1/chat/completions"),
       model: "openai/gpt-oss-20b", key: env.GROQ_API_KEY },
+    { id: "ovh", rank: 11, status: "test-first", kind: "openai", testFlag: "OVH_TEST_ENABLED",
+      endpoint: v("LLM_OVH_ENDPOINT", "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1/chat/completions"),
+      model: v("LLM_OVH_MODEL", "Qwen3.5-397B-A17B"), key: env.OVH_API_KEY || "" },
     // --- OLD legs (legacy last-resort) ---
-    { id: "mistral", rank: 10, status: "legacy", kind: "openai",
+    { id: "mistral", rank: 12, status: "legacy", kind: "openai",
       endpoint: v("LLM_MISTRAL_ENDPOINT", "https://api.mistral.ai/v1/chat/completions"),
       model: v("LLM_MISTRAL_MODEL", "ministral-8b-latest"), key: env.MISTRAL_API_KEY },
-    { id: "llm7", rank: 11, status: "legacy", kind: "openai",
+    { id: "llm7", rank: 13, status: "legacy", kind: "openai",
       endpoint: v("LLM_LLM7_ENDPOINT", "https://api.llm7.io/v1/chat/completions"),
       model: v("LLM_LLM7_MODEL", ""), key: env.LLM7_API_KEY },
-    { id: "dahl", rank: 12, status: "legacy", kind: "openai",
+    { id: "dahl", rank: 14, status: "legacy", kind: "openai",
       endpoint: v("LLM_DAHL_ENDPOINT", ""),
       model: v("LLM_DAHL_MODEL", ""), key: env.DAHL_API_KEY },
-    { id: "inferx", rank: 13, status: "legacy", kind: "openai",
+    { id: "inferx", rank: 15, status: "legacy", kind: "openai",
       endpoint: v("LLM_INFERX_ENDPOINT", ""),
       model: v("LLM_INFERX_MODEL", ""), key: env.INFERX_API_KEY },
-    { id: "zro", rank: 14, status: "legacy", kind: "openai",
+    { id: "zro", rank: 16, status: "legacy", kind: "openai",
       endpoint: v("LLM_ZRO_ENDPOINT", ""),
       model: v("LLM_ZRO_MODEL", ""), key: env.ZRO_API_KEY },
-    { id: "openrouter", rank: 15, status: "legacy", kind: "openai",
+    { id: "openrouter", rank: 17, status: "legacy", kind: "openai",
       endpoint: v("LLM_OPENROUTER_ENDPOINT", "https://openrouter.ai/api/v1/chat/completions"),
       model: v("LLM_OPENROUTER_MODEL", ""), key: env.OPENROUTER_API_KEY },
     // EVAL/BACKUP A/B ONLY (DeepSeek-V3.1): 20/day cap vs 300 needed,
     // and the free tier for NEW accounts is disputed — kept as
     // known-dead last-resort. Verify the model id at deploy.
-    { id: "sambanova", rank: 16, status: "known-dead", kind: "openai", dead: true,
+    { id: "sambanova", rank: 18, status: "known-dead", kind: "openai", dead: true,
       endpoint: v("LLM_SAMBANOVA_ENDPOINT", "https://api.sambanova.ai/v1/chat/completions"),
       model: v("LLM_SAMBANOVA_MODEL", "DeepSeek-V3.1"), key: env.SAMBANOVA_API_KEY },
-    { id: "cohere", rank: 17, status: "legacy", kind: "openai",
+    { id: "cohere", rank: 19, status: "legacy", kind: "openai",
       endpoint: v("LLM_COHERE_ENDPOINT", "https://api.cohere.com/compatibility/v1/chat/completions"),
       model: v("LLM_COHERE_MODEL", "command-r7b"), key: env.COHERE_API_KEY },
-    { id: "beatapi", rank: 18, status: "legacy", kind: "openai",
+    { id: "beatapi", rank: 20, status: "legacy", kind: "openai",
       endpoint: v("LLM_BEATAPI_ENDPOINT", ""),
       model: v("LLM_BEATAPI_MODEL", ""), key: env.BEATAPI_API_KEY },
-    { id: "ionet", rank: 19, status: "legacy", kind: "openai",
+    { id: "ionet", rank: 21, status: "legacy", kind: "openai",
       endpoint: v("LLM_IONET_ENDPOINT", ""),
       model: v("LLM_IONET_MODEL", ""), key: env.IONET_API_KEY },
-    { id: "manus", rank: 20, status: "legacy", kind: "none" },
+    { id: "manus", rank: 22, status: "legacy", kind: "none" },
     // --- KNOWN-DEAD (kept, fail fast) ---
-    { id: "hf", rank: 21, status: "known-dead", kind: "openai", dead: true,
+    { id: "hf", rank: 23, status: "known-dead", kind: "openai", dead: true,
       endpoint: v("LLM_HF_ENDPOINT", "https://router.huggingface.co/v1/chat/completions"),
       model: v("LLM_HF_MODEL", ""), key: env.HF_API_KEY },
-    { id: "github-models", rank: 22, status: "known-dead", kind: "openai", dead: true,
+    { id: "github-models", rank: 24, status: "known-dead", kind: "openai", dead: true,
       endpoint: v("LLM_GITHUB_ENDPOINT", "https://models.github.ai/inference/chat/completions"),
       model: v("LLM_GITHUB_MODEL", ""), key: env.GITHUB_MODELS_TOKEN },
   ];
@@ -891,10 +903,11 @@ async function callOpenAIChat(env, endpoint, apiKey, model, item) {
     const res = await fetch(endpoint, {
       method: "POST",
       signal: ctrl.signal,
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${apiKey}`,
-      },
+      headers: (() => {
+        const h = { "Content-Type": "application/json" };
+        if (apiKey) h.Authorization = `Bearer ${apiKey}`;
+        return h;
+      })(),
       body: JSON.stringify({
         model,
         messages: [
