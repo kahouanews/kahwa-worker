@@ -1067,9 +1067,9 @@ async function postToFacebook(env, category, message) {
 // it has no key/endpoint/webhook configured, or its breaker is OPEN.
 // Rank 0 is the Graph API direct post (postToFacebook above — the
 // Worker already posts this way; scheduled posts live on Facebook's
-// own servers, so the buffer IS the first failover). Ranks 1–7 are
+// own servers, so the buffer IS the first failover). Ranks 1–8 are
 // the scheduler tools that hold/queue a post for a future time.
-// Ranks 8–9 are manual-only LAST-RESORT legs (no call shape — no
+// Ranks 9–10 are manual-only LAST-RESORT legs (no call shape — no
 // API on Free, so they cannot be automated; a human queues while
 // the Graph API buffer covers the outage). They are used ONLY if
 // all automated legs fail (owner decision 2026-11-08: if the manual
@@ -1082,8 +1082,14 @@ async function postToFacebook(env, category, message) {
 // that leg's responsibility; the sweep (GET /sweep) checks the Page
 // feed by story_hash and only re-creates posts that actually missed.
 // Do NOT change this order without re-reading the research report
-// (its RANKED LIST is authoritative: Voholabs → Activepieces →
-// Make → Status 200 → Ampli → Zapier → Metricool).
+// (its RANKED LIST is authoritative: Buffer → WoopSocial → Voholabs
+// → Activepieces → Make → Status 200 → Ampli → Zapier → Metricool).
+// WoopSocial (rank 2, added 2026-11-09) is the Buffer replacement:
+// free, unlimited Facebook posts, 2 social accounts on Free — only
+// the pages connected in WoopSocial are covered (currently Kahwa
+// sports only; connect a 2nd page in the WoopSocial dashboard to
+// cover it). Buffer's key expires 2026-11-27; WoopSocial takes over
+// as the effective rank-1 scheduler leg when Buffer is skipped.
 // ------------------------------------------------------------------
 
 // Ordered scheduler leg table — BEST → WEAKEST. Statuses:
@@ -1115,7 +1121,24 @@ function schedulerLegs(env) {
     // at a public, stable HTTPS URL.
     { id: "buffer", rank: 1, status: "proven", kind: "buffer",
       endpoint: "https://api.buffer.com", key: env.BUFFER_API_KEY },
-    // Rank 2 — Voholabs Studio — TEST-FIRST ONLY, never the default
+    // Rank 2 — WoopSocial — TEST-FIRST ONLY, never the default until
+    // a live API test passes. Free, unlimited Facebook posts, API +
+    // MCP on Free, 2 social accounts (only the pages connected in
+    // WoopSocial are covered — currently Kahwa sports only; connect
+    // a 2nd page in the dashboard to cover it). Secret
+    // WOOPSOCIAL_API_KEY, flag WOOP_TEST_ENABLED="true" REQUIRED —
+    // same pattern as VOHO_TEST_ENABLED. Per-page social account IDs
+    // are vars WOOPSOCIAL_ACCOUNT_ID_<PAGE> (sports:
+    // 193159089465851904, the WoopSocial social account ID for Kahwa
+    // sports). The Buffer replacement: when Buffer's key expires
+    // 2026-11-27, this leg becomes the effective rank-1 scheduler.
+    // Do NOT flip the flag until a live API test passes (a DRAFT post
+    // via the API, verified in the WoopSocial dashboard, then
+    // deleted — see callWoopSocial). API docs:
+    // https://docs.woopsocial.com/api-reference/posts/create-post
+    { id: "woopsocial", rank: 2, status: "test-first", kind: "woopsocial", testFlag: "WOOP_TEST_ENABLED",
+      endpoint: "https://api.woopsocial.com/v1", key: env.WOOPSOCIAL_API_KEY },
+    // Rank 3 — Voholabs Studio — TEST-FIRST ONLY, never the default
     // until a live test passes. Free, unlimited channels + unlimited
     // scheduled posts + public API + MCP + 30 webhooks, no card, no
     // trial — THE single best replacement ON PAPER, but the claim is
@@ -1131,9 +1154,9 @@ function schedulerLegs(env) {
     // TEST — VOHO_API_BASE is empty until then, and an empty base
     // means the leg is skipped. Re-check Voholabs pricing in early
     // Dec 2026 (the free plan is the most likely to change).
-    { id: "voholabs", rank: 2, status: "test-first", kind: "voholabs", testFlag: "VOHO_TEST_ENABLED",
+    { id: "voholabs", rank: 3, status: "test-first", kind: "voholabs", testFlag: "VOHO_TEST_ENABLED",
       endpoint: (env.VOHO_API_BASE || "").replace(/\/$/, ""), key: env.VOHO_API_KEY },
-    // Rank 3 — Activepieces, the LIVE fallback (1,000 runs/mo free,
+    // Rank 4 — Activepieces, the LIVE fallback (1,000 runs/mo free,
     // no card; Facebook Pages piece verified, Nov 2026: Create Page
     // Post/Photo/Video, OAuth). Wired as 1 flow + router covering
     // all 3 Pages, so it works under either the "unlimited flows"
@@ -1141,15 +1164,15 @@ function schedulerLegs(env) {
     // runs at call time and publishes immediately — there is no
     // queue inside this leg, so failover is just "call the next
     // leg's webhook instead". Covers 139% of the 720/mo need.
-    { id: "activepieces", rank: 3, status: "proven", kind: "webhook",
+    { id: "activepieces", rank: 4, status: "proven", kind: "webhook",
       webhookUrl: env.ACTIVEPIECES_WEBHOOK_URL || "" },
-    // Rank 4 — Make (1,000 credits/mo free, no card; Facebook Pages
+    // Rank 5 — Make (1,000 credits/mo free, no card; Facebook Pages
     // module exists; native scheduling UNVERIFIED — the schedule
     // trigger publishes at slot time instead). 2 active scenarios,
     // 15-min minimum interval. Covers 139% of the 720/mo need.
-    { id: "make", rank: 4, status: "proven", kind: "webhook",
+    { id: "make", rank: 5, status: "proven", kind: "webhook",
       webhookUrl: env.MAKE_WEBHOOK_URL || "" },
-    // Rank 5 — Status 200 Uploads (NEW, Oct 2026; emergency only):
+    // Rank 6 — Status 200 Uploads (NEW, Oct 2026; emergency only):
     // free forever, no card, REST API on Free with unlimited keys
     // and NO monthly request cap, 30 successful posts/mo (all
     // networks combined; failed posts don't count). Scheduling via
@@ -1159,30 +1182,30 @@ function schedulerLegs(env) {
     // Free = 1 Facebook Page only. Endpoint is a var
     // (STATUS200_ENDPOINT, empty = skipped) — verify the exact
     // path at deploy.
-    { id: "status200", rank: 5, status: "proven", kind: "status200",
+    { id: "status200", rank: 6, status: "proven", kind: "status200",
       endpoint: env.STATUS200_ENDPOINT || "", key: env.STATUS200_API_KEY },
-    // Rank 6 — Ampli (emergency only): free $0, 2 channels, 30
+    // Rank 7 — Ampli (emergency only): free $0, 2 channels, 30
     // published posts/mo, MCP + public API on every plan (1 API key
     // on Free). Only 2 of the 3 Pages. Endpoint is a var
     // (AMPLI_ENDPOINT, empty = skipped) — verify the exact path at
     // deploy.
-    { id: "ampli", rank: 6, status: "proven", kind: "ampli",
+    { id: "ampli", rank: 7, status: "proven", kind: "ampli",
       endpoint: env.AMPLI_ENDPOINT || "", key: env.AMPLI_API_KEY },
-    // Rank 7 — Zapier (100 tasks/mo free, no card; Facebook Pages
+    // Rank 8 — Zapier (100 tasks/mo free, no card; Facebook Pages
     // is a standard app). Micro-emergency only (~4 days at 24/day).
-    { id: "zapier", rank: 7, status: "proven", kind: "webhook",
+    { id: "zapier", rank: 8, status: "proven", kind: "webhook",
       webhookUrl: env.ZAPIER_WEBHOOK_URL || "" },
-    // Rank 8 — Metricool (manual-only): free, no card, 1 brand,
+    // Rank 9 — Metricool (manual-only): free, no card, 1 brand,
     // 20 posts/mo — but NO API on Free (API on Advanced/Custom
     // only). Dashboard only, so it cannot be automated. No call
     // shape — the dispatcher logs and skips it. LAST-RESORT ONLY:
     // used only if all automated legs fail.
-    { id: "metricool", rank: 8, status: "manual", kind: "none" },
-    // Rank 9 — Manual floor (Business Suite / Publer dashboard).
+    { id: "metricool", rank: 9, status: "manual", kind: "none" },
+    // Rank 10 — Manual floor (Business Suite / Publer dashboard).
     // No call shape — the dispatcher logs and skips it. The Graph
     // API buffer (≥24 h deep) covers the outage while a human
     // queues. LAST-RESORT ONLY: used only if all automated legs fail.
-    { id: "manual", rank: 9, status: "manual", kind: "none" },
+    { id: "manual", rank: 10, status: "manual", kind: "none" },
   ];
 }
 
@@ -1260,6 +1283,10 @@ async function publishViaScheduler(env, page, category, message, storyHash) {
       log("sched_skip", { leg: leg.id, reason: "no key/endpoint configured" });
       continue;
     }
+    if (leg.kind === "woopsocial" && (!leg.key || !env["WOOPSOCIAL_ACCOUNT_ID_" + page.toUpperCase()])) {
+      log("sched_skip", { leg: leg.id, reason: "no key/account configured" });
+      continue;
+    }
     if (leg.kind === "webhook" && !leg.webhookUrl) {
       log("sched_skip", { leg: leg.id, reason: "no webhook URL configured" });
       continue;
@@ -1279,6 +1306,7 @@ async function publishViaScheduler(env, page, category, message, storyHash) {
       if (leg.kind === "graph") res = await postToFacebook(env, category, message);
       else if (leg.kind === "buffer") res = await callBuffer(env, page, message, dueAtMs);
       else if (leg.kind === "voholabs") res = await callVoholabs(env, page, message, dueAtMs);
+      else if (leg.kind === "woopsocial") res = await callWoopSocial(env, page, message, dueAtMs);
       else if (leg.kind === "webhook") res = await callSchedulerWebhook(env, leg.webhookUrl, page, message, storyHash);
       else if (leg.kind === "status200") res = await callStatus200(env, page, message, storyHash, dueAtMs);
       else if (leg.kind === "ampli") res = await callAmpli(env, page, message, storyHash, dueAtMs);
@@ -1382,7 +1410,7 @@ async function callBuffer(env, page, message, dueAtMs) {
   }
 }
 
-// Voholabs Studio (rank 2, TEST-FIRST — gated by
+// Voholabs Studio (rank 3, TEST-FIRST — gated by
 // VOHO_TEST_ENABLED="false" by default; see schedulerLegs).
 // PROVISIONAL call shape: the live test records the real API base
 // URL, the exact create/list endpoints and the error shapes —
@@ -1420,7 +1448,55 @@ async function callVoholabs(env, page, message, dueAtMs) {
   }
 }
 
-// Flow legs (Activepieces rank 3, Make rank 4, Zapier rank 7):
+// WoopSocial (rank 2, TEST-FIRST — gated by WOOP_TEST_ENABLED="false"
+// by default; see schedulerLegs). Free, unlimited Facebook posts,
+// 2 social accounts on Free. API: POST
+// https://api.woopsocial.com/v1/posts, Bearer WOOPSOCIAL_API_KEY.
+// Text-only Facebook post: content [{text}], schedule
+// SCHEDULE_FOR_LATER + scheduledFor (ISO 8601 UTC, must be in the
+// future), socialAccounts [{platform: "FACEBOOK", socialAccountId,
+// postType: "TEXT_ONLY"}]. Per-page account IDs are vars
+// WOOPSOCIAL_ACCOUNT_ID_<PAGE> (sports: 193159089465851904).
+// Response: the created post object; its id is the parent post id.
+// Do NOT flip the flag until a live API test passes (a DRAFT post
+// via the API, verified in the WoopSocial dashboard, then deleted).
+async function callWoopSocial(env, page, message, dueAtMs) {
+  const key = env.WOOPSOCIAL_API_KEY;
+  const accountId = env["WOOPSOCIAL_ACCOUNT_ID_" + page.toUpperCase()];
+  if (!key || !accountId) return { ok: false, code: "not_configured" };
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
+  try {
+    const res = await fetch("https://api.woopsocial.com/v1/posts", {
+      method: "POST",
+      signal: ctrl.signal,
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` },
+      body: JSON.stringify({
+        content: [{ text: message }],
+        schedule: { type: "SCHEDULE_FOR_LATER", scheduledFor: new Date(dueAtMs).toISOString() },
+        socialAccounts: [{ platform: "FACEBOOK", socialAccountId: accountId, postType: "TEXT_ONLY" }],
+      }),
+    });
+    const j = await res.json().catch(() => null);
+    if (!res.ok) {
+      if (res.status === 401 || res.status === 403) return { ok: false, status: res.status, authFailed: true };
+      if (res.status === 429) {
+        const retryAfter = parseRetryAfter(res.headers.get("retry-after"));
+        return { ok: false, status: 429, retryAfter, dailyExhausted: false, resetAt: retryAfter ? Date.now() + retryAfter * 1000 : 0 };
+      }
+      return { ok: false, status: res.status };
+    }
+    const id = j?.id || null;
+    if (!id) return { ok: false, status: 200, detail: "woopsocial: no post id returned" };
+    return { ok: true, postId: String(id) };
+  } catch (e) {
+    return { ok: false, code: "network", detail: String(e?.name || e).slice(0, 80) };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Flow legs (Activepieces rank 4, Make rank 5, Zapier rank 8):
 // one generic webhook POST. The flow runs at call time and
 // publishes immediately — there is no queue inside these legs.
 // Payload carries the story_hash so the flow (or the Worker sweep)
@@ -1456,7 +1532,7 @@ async function callSchedulerWebhook(env, url, page, message, storyHash) {
   }
 }
 
-// Status 200 Uploads (rank 5, emergency): REST API on Free, 30
+// Status 200 Uploads (rank 6, emergency): REST API on Free, 30
 // successful posts/mo. Idempotency-Key = the story_hash (a retry
 // of the same post is a no-op server-side). 429 monthly_limit_reached
 // carries error.resets_at = 1st of next month — honour it.

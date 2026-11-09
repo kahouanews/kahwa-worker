@@ -67,10 +67,11 @@ ZAI_TEST_ENABLED = "false"
 LLM_ZAI_MODEL = "glm-4.7-flash"
 LLM_ZAI_ENDPOINT = "https://api.z.ai/api/paas/v4/chat/completions"
 # --- Scheduler legs (REVISED 2026-11-08, Buffer-alternative research) ---
-# Order: 0 Graph API direct → 1 Buffer Free → 2 Voholabs (TEST-FIRST)
-# → 3 Activepieces → 4 Make → 5 Status 200 → 6 Ampli → 7 Zapier →
-# 8 Metricool (manual-only) → 9 Manual (Business Suite/Publer).
-# NOTE: ranks 8–9 are manual-only LAST-RESORT legs (no API on Free,
+# Order: 0 Graph API direct → 1 Buffer Free → 2 WoopSocial (TEST-FIRST)
+# → 3 Voholabs (TEST-FIRST) → 4 Activepieces → 5 Make → 6 Status 200
+# → 7 Ampli → 8 Zapier → 9 Metricool (manual-only) → 10 Manual
+# (Business Suite/Publer).
+# NOTE: ranks 9–10 are manual-only LAST-RESORT legs (no API on Free,
 # so they cannot be automated — owner decision 2026-11-08: keep them
 # manual). They are used only if all automated legs fail; if all
 # automated legs fail the slot is also retried automatically by the
@@ -79,10 +80,17 @@ LLM_ZAI_ENDPOINT = "https://api.z.ai/api/paas/v4/chat/completions"
 # (same pattern as ZAI_TEST_ENABLED). VOHO_API_BASE is empty until the
 # live test records the real API base URL + endpoints. Buffer channel
 # IDs are vars (public IDs, not secrets) — set them at deploy.
+# WOOP_TEST_ENABLED stays "false" until the WoopSocial live API test
+# passes (same pattern). WoopSocial account IDs are vars (public IDs,
+# not secrets) — only the pages connected in WoopSocial are covered
+# (currently Kahwa sports only; connect a 2nd page in the WoopSocial
+# dashboard to cover it, then add its WOOPSOCIAL_ACCOUNT_ID_<PAGE>).
 # STATUS200_ENDPOINT / AMPLI_ENDPOINT are empty until their exact
 # API paths are verified at deploy (empty = leg skipped).
 VOHO_TEST_ENABLED = "false"
 VOHO_API_BASE = ""
+WOOP_TEST_ENABLED = "false"
+WOOPSOCIAL_ACCOUNT_ID_SPORTS = "193159089465851904"
 BUFFER_CHANNEL_ID_NEWS = ""
 BUFFER_CHANNEL_ID_SPORTS = ""
 BUFFER_CHANNEL_ID_HAYA = ""
@@ -226,16 +234,19 @@ FB_PAGE_ID_TECH = "REPLACE_WITH_TECH_PAGE_ID"
 #   GROQ_API_KEY         Groq API key (free tier) — ranks 7–9, only if signup ever unblocks (rank 7 = gpt-oss-120b)
 #   ZAI_API_KEY          Z.ai API key (free tier) — rank 3, TEST-FIRST ONLY
 #                        (used only when ZAI_TEST_ENABLED="true")
-#   VOHO_API_KEY         Voholabs API key — scheduler rank 2, TEST-FIRST ONLY
+#   VOHO_API_KEY         Voholabs API key — scheduler rank 3, TEST-FIRST ONLY
 #                        (used only when VOHO_TEST_ENABLED="true")
+#   WOOPSOCIAL_API_KEY   WoopSocial API key — scheduler rank 2, TEST-FIRST ONLY
+#                        (used only when WOOP_TEST_ENABLED="true"; the Buffer
+#                        replacement — free, unlimited Facebook posts)
 #   BUFFER_API_KEY       Buffer personal API key — scheduler rank 1 (expires
 #                        2026-11-27; regenerate 24–26 Nov with 1-YEAR expiry, human step)
-#   ACTIVEPIECES_WEBHOOK_URL  Activepieces flow webhook — scheduler rank 3
+#   ACTIVEPIECES_WEBHOOK_URL  Activepieces flow webhook — scheduler rank 4
 #                        (1 flow + router covering all 3 Pages)
-#   MAKE_WEBHOOK_URL     Make scenario webhook — scheduler rank 4
-#   ZAPIER_WEBHOOK_URL   Zapier webhook — scheduler rank 7, micro-emergency
-#   STATUS200_API_KEY    Status 200 Uploads API key — scheduler rank 5, emergency
-#   AMPLI_API_KEY        Ampli API key — scheduler rank 6, emergency
+#   MAKE_WEBHOOK_URL     Make scenario webhook — scheduler rank 5
+#   ZAPIER_WEBHOOK_URL   Zapier webhook — scheduler rank 8, micro-emergency
+#   STATUS200_API_KEY    Status 200 Uploads API key — scheduler rank 6, emergency
+#   AMPLI_API_KEY        Ampli API key — scheduler rank 7, emergency
 #   GEMINI_API_KEY       Google AI Studio key (free tier) — ranks 0–1, PRODUCTION PRIMARY
 #   ITERACOMPUTE_API_KEY IteraCompute key — rank 5, bridge only (free promotion ends 2026-11-24)
 #   HETZNER_API_KEY      Hetzner Inference API token — rank 6, last resort only
