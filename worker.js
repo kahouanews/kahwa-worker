@@ -1164,15 +1164,85 @@ function schedulerLegs(env) {
     // runs at call time and publishes immediately — there is no
     // queue inside this leg, so failover is just "call the next
     // leg's webhook instead". Covers 139% of the 720/mo need.
-    { id: "activepieces", rank: 4, status: "proven", kind: "webhook",
+    // Payload: legacy {page, message, story_hash} (the flow was
+    // built against the Worker's original webhook shape).
+    { id: "activepieces", rank: 4, status: "proven", kind: "webhook", payload: "legacy",
       webhookUrl: env.ACTIVEPIECES_WEBHOOK_URL || "" },
-    // Rank 5 — Make (1,000 credits/mo free, no card; Facebook Pages
+    // Rank 5 — OttoKit (added 2026-11-09): Free, 250 tasks/mo, 20
+    // workflows, native Facebook Pages (Create Post/Upload Photo/
+    // Video). Webhook trigger "Catch Webhook" on Free. KEY: the
+    // action supports a DYNAMIC page (Map switch) — ONE workflow
+    // covers all 3 pages (page_id from the payload). Payload:
+    // kahwa {text, page_id}. Webhook:
+    // https://webhook.ottokit.com/ottokit/bba519c7-e4fe-4b06-be7e-9752c3f744ae
+    // (stored as secret OTTOKIT_WEBHOOK_URL).
+    { id: "ottokit", rank: 5, status: "proven", kind: "webhook", payload: "kahwa",
+      webhookUrl: env.OTTOKIT_WEBHOOK_URL || "" },
+    // Rank 6 — Latenode (added 2026-11-09): Free, 10,000 CPU-sec/mo.
+    // Webhook trigger → Facebook Pages "Create Post". KEY: Page
+    // DYNAMIC from payload ({{1.body.page_id}}) — ONE scenario
+    // covers all 3 pages. Sal opted in to ALL current + future
+    // Pages/Businesses. Payload: kahwa {text, page_id}. No fixed
+    // fallback — a payload without page_id fails (the Worker always
+    // sends one). Webhook (prod):
+    // https://webhook.latenode.com/121736/prod/ca86cd01-3b7f-4803-a25c-d3744a253dbf
+    // (stored as secret LATENODE_WEBHOOK_URL).
+    { id: "latenode", rank: 6, status: "proven", kind: "webhook", payload: "kahwa",
+      webhookUrl: env.LATENODE_WEBHOOK_URL || "" },
+    // Rank 7 — FastHook (added 2026-11-09): Free, 5,000 credits/mo,
+    // 3 active workflows, webhook trigger on Free (0 credits).
+    // NO native Facebook Pages — the workflow calls the Graph API
+    // directly (POST /{page_id}/feed, message from payload text).
+    // Page DYNAMIC from payload page_id. Payload: kahwa
+    // {text, page_id}. Webhook stored as secret FASTHOOK_WEBHOOK_URL.
+    { id: "fasthook", rank: 7, status: "proven", kind: "webhook", payload: "kahwa",
+      webhookUrl: env.FASTHOOK_WEBHOOK_URL || "" },
+    // Rank 8 — Albato (added 2026-11-09): Free, 100 transactions/mo,
+    // 5 active automations, 2 steps/automation. Webhook trigger →
+    // Facebook Pages "Create publication". LIMIT: the action does
+    // NOT support a dynamic page — ONE automation per page (3
+    // automations, within the 5-automation Free limit). So the
+    // webhook URL is PER PAGE: ALBATO_WEBHOOK_URL_NEWS/SPORTS/HAYA.
+    // Payload: kahwa {text, page_id} (page_id is declared but the
+    // action ignores it — the page is fixed per automation).
+    // Trial auto-applied at signup, ends 2026-11-16 → reverts to Free.
+    { id: "albato", rank: 8, status: "proven", kind: "webhook", payload: "kahwa",
+      webhookUrlByPage: {
+        news: env.ALBATO_WEBHOOK_URL_NEWS || "",
+        sports: env.ALBATO_WEBHOOK_URL_SPORTS || "",
+        haya: env.ALBATO_WEBHOOK_URL_HAYA || "",
+      } },
+    // Rank 9 — Pipedream (added 2026-11-09): Free, 100 credits/mo.
+    // HTTP trigger → Facebook Pages "Create Post". Page DYNAMIC
+    // from payload (fallback Kahwa News). Payload: kahwa
+    // {text, page_id}. RISK: Pipedream banner says "Workflows and
+    // String are shutting down on March 31, 2027" — this leg dies
+    // then; ranked low on purpose. Webhook:
+    // https://eo8cnz1kto5ieud.m.pipedream.net
+    // (stored as secret PIPEDREAM_WEBHOOK_URL).
+    { id: "pipedream", rank: 9, status: "proven", kind: "webhook", payload: "kahwa",
+      webhookUrl: env.PIPEDREAM_WEBHOOK_URL || "" },
+    // Rank 10 — IFTTT (added 2026-11-09): Free, 1,000 credits/mo.
+    // Webhooks event "kahwa_publish" → Facebook Pages "Create a
+    // status message". Filter code parses JSON → post text = the
+    // "text" field. LIMITS: (1) Page FIXED to Kahwa News (dynamic
+    // page NOT supported) — only the news page has a URL, so this
+    // leg is skipped for sports/haya. (2) COST: 90 credits/run
+    // (trigger 20 + filter 30 + action 40) = ~11 posts/month —
+    // EMERGENCY leg only, very low volume. Payload: kahwa
+    // {text, page_id}. Webhook stored as secret IFTTT_WEBHOOK_URL.
+    { id: "ifttt", rank: 10, status: "proven", kind: "webhook", payload: "kahwa",
+      webhookUrlByPage: { news: env.IFTTT_WEBHOOK_URL || "" } },
+    // Rank 11 — Make (1,000 credits/mo free, no card; Facebook Pages
     // module exists; native scheduling UNVERIFIED — the schedule
     // trigger publishes at slot time instead). 2 active scenarios,
     // 15-min minimum interval. Covers 139% of the 720/mo need.
-    { id: "make", rank: 5, status: "proven", kind: "webhook",
+    // LAST RESORT by owner decision (2026-11-09): Make is the last
+    // option — every other leg is tried first. Payload: legacy
+    // {page, message, story_hash}.
+    { id: "make", rank: 11, status: "proven", kind: "webhook", payload: "legacy",
       webhookUrl: env.MAKE_WEBHOOK_URL || "" },
-    // Rank 6 — Status 200 Uploads (NEW, Oct 2026; emergency only):
+    // Rank 12 — Status 200 Uploads (NEW, Oct 2026; emergency only):
     // free forever, no card, REST API on Free with unlimited keys
     // and NO monthly request cap, 30 successful posts/mo (all
     // networks combined; failed posts don't count). Scheduling via
@@ -1182,30 +1252,30 @@ function schedulerLegs(env) {
     // Free = 1 Facebook Page only. Endpoint is a var
     // (STATUS200_ENDPOINT, empty = skipped) — verify the exact
     // path at deploy.
-    { id: "status200", rank: 6, status: "proven", kind: "status200",
+    { id: "status200", rank: 12, status: "proven", kind: "status200",
       endpoint: env.STATUS200_ENDPOINT || "", key: env.STATUS200_API_KEY },
-    // Rank 7 — Ampli (emergency only): free $0, 2 channels, 30
+    // Rank 13 — Ampli (emergency only): free $0, 2 channels, 30
     // published posts/mo, MCP + public API on every plan (1 API key
     // on Free). Only 2 of the 3 Pages. Endpoint is a var
     // (AMPLI_ENDPOINT, empty = skipped) — verify the exact path at
     // deploy.
-    { id: "ampli", rank: 7, status: "proven", kind: "ampli",
+    { id: "ampli", rank: 13, status: "proven", kind: "ampli",
       endpoint: env.AMPLI_ENDPOINT || "", key: env.AMPLI_API_KEY },
-    // Rank 8 — Zapier (100 tasks/mo free, no card; Facebook Pages
+    // Rank 14 — Zapier (100 tasks/mo free, no card; Facebook Pages
     // is a standard app). Micro-emergency only (~4 days at 24/day).
-    { id: "zapier", rank: 8, status: "proven", kind: "webhook",
+    { id: "zapier", rank: 14, status: "proven", kind: "webhook", payload: "legacy",
       webhookUrl: env.ZAPIER_WEBHOOK_URL || "" },
-    // Rank 9 — Metricool (manual-only): free, no card, 1 brand,
+    // Rank 15 — Metricool (manual-only): free, no card, 1 brand,
     // 20 posts/mo — but NO API on Free (API on Advanced/Custom
     // only). Dashboard only, so it cannot be automated. No call
     // shape — the dispatcher logs and skips it. LAST-RESORT ONLY:
     // used only if all automated legs fail.
-    { id: "metricool", rank: 9, status: "manual", kind: "none" },
-    // Rank 10 — Manual floor (Business Suite / Publer dashboard).
+    { id: "metricool", rank: 15, status: "manual", kind: "none" },
+    // Rank 16 — Manual floor (Business Suite / Publer dashboard).
     // No call shape — the dispatcher logs and skips it. The Graph
     // API buffer (≥24 h deep) covers the outage while a human
     // queues. LAST-RESORT ONLY: used only if all automated legs fail.
-    { id: "manual", rank: 10, status: "manual", kind: "none" },
+    { id: "manual", rank: 16, status: "manual", kind: "none" },
   ];
 }
 
@@ -1287,9 +1357,18 @@ async function publishViaScheduler(env, page, category, message, storyHash) {
       log("sched_skip", { leg: leg.id, reason: "no key/account configured" });
       continue;
     }
-    if (leg.kind === "webhook" && !leg.webhookUrl) {
-      log("sched_skip", { leg: leg.id, reason: "no webhook URL configured" });
-      continue;
+    // Webhook legs: resolve the URL. A leg may carry a single
+    // webhookUrl (dynamic-page legs: OttoKit, Latenode, FastHook,
+    // Pipedream, Activepieces, Make, Zapier) or a per-page map
+    // webhookUrlByPage (fixed-page legs: Albato has one automation
+    // per page; IFTTT is News-only). No URL for this page = skip.
+    let webhookUrl = "";
+    if (leg.kind === "webhook") {
+      webhookUrl = leg.webhookUrlByPage ? (leg.webhookUrlByPage[page] || "") : (leg.webhookUrl || "");
+      if (!webhookUrl) {
+        log("sched_skip", { leg: leg.id, reason: "no webhook URL configured for page " + page });
+        continue;
+      }
     }
     if ((leg.kind === "status200" || leg.kind === "ampli") && (!leg.key || !leg.endpoint)) {
       log("sched_skip", { leg: leg.id, reason: "no key/endpoint configured" });
@@ -1307,7 +1386,7 @@ async function publishViaScheduler(env, page, category, message, storyHash) {
       else if (leg.kind === "buffer") res = await callBuffer(env, page, message, dueAtMs);
       else if (leg.kind === "voholabs") res = await callVoholabs(env, page, message, dueAtMs);
       else if (leg.kind === "woopsocial") res = await callWoopSocial(env, page, message, dueAtMs);
-      else if (leg.kind === "webhook") res = await callSchedulerWebhook(env, leg.webhookUrl, page, message, storyHash);
+      else if (leg.kind === "webhook") res = await callSchedulerWebhook(env, webhookUrl, page, category, message, storyHash, leg.payload || "legacy");
       else if (leg.kind === "status200") res = await callStatus200(env, page, message, storyHash, dueAtMs);
       else if (leg.kind === "ampli") res = await callAmpli(env, page, message, storyHash, dueAtMs);
     } catch (e) {
@@ -1503,8 +1582,25 @@ async function callWoopSocial(env, page, message, dueAtMs) {
 // can dedup. A 2xx means the flow accepted the post (the flow's
 // own publish result is not visible here — the sweep verifies the
 // Page feed by story_hash).
-async function callSchedulerWebhook(env, url, page, message, storyHash) {
+// Generic webhook leg (Activepieces, Make, Zapier, OttoKit,
+// Latenode, FastHook, Albato, Pipedream, IFTTT). Two payload
+// shapes: "legacy" {page, message, story_hash} (the Worker's
+// original shape — Activepieces, Make, Zapier were built against
+// it) and "kahwa" {text, page_id} (the standard shape the new
+// 2026-11-09 legs were built against — OttoKit, Latenode, FastHook,
+// Albato, Pipedream, IFTTT). For "kahwa" the Page ID comes from
+// CATEGORY_META[category] (env FB_PAGE_ID_NEWS/SPORTS/TECH).
+async function callSchedulerWebhook(env, url, page, category, message, storyHash, payload = "legacy") {
   if (!url) return { ok: false, code: "not_configured" };
+  let body;
+  if (payload === "kahwa") {
+    const meta = CATEGORY_META[category];
+    const pageId = meta ? env[meta.pageIdVar] : "";
+    if (!pageId) return { ok: false, code: "missing_page_binding", detail: meta ? meta.pageIdVar : "no category meta" };
+    body = JSON.stringify({ text: message, page_id: pageId });
+  } else {
+    body = JSON.stringify({ page, message, story_hash: storyHash });
+  }
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
   try {
@@ -1512,7 +1608,7 @@ async function callSchedulerWebhook(env, url, page, message, storyHash) {
       method: "POST",
       signal: ctrl.signal,
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ page, message, story_hash: storyHash }),
+      body,
     });
     if (!res.ok) {
       if (res.status === 401 || res.status === 403) return { ok: false, status: res.status, authFailed: true };
