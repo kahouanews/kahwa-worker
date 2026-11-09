@@ -1092,6 +1092,23 @@ async function postToFacebook(env, category, message) {
 // as the effective rank-1 scheduler leg when Buffer is skipped.
 // ------------------------------------------------------------------
 
+// Webhook URLs for the scheduler legs — stored as ONE secret
+// SCHED_WEBHOOKS (a JSON object) instead of one variable per leg.
+// Reason (2026-11-09): the Worker already has 61 variables and the
+// Free plan caps at 64 per Worker — 7 separate webhook secrets
+// would make 68 and Cloudflare refuses the deploy. One JSON secret
+// holds all 7 and costs a single slot (62/64). The JSON keys are:
+// ottokit, latenode, albato_news, albato_sports, albato_haya,
+// pipedream, ifttt. FastHook is deliberately NOT in the JSON (its
+// Page token is a placeholder and its workflow is a Draft — its leg
+// stays unwired until a real token exists). A malformed JSON parses
+// to {} (all 7 legs skipped, logged) — the other legs still work.
+// Individual env vars (e.g. OTTOKIT_WEBHOOK_URL) are still honoured
+// as a fallback if present.
+function schedWebhooks(env) {
+  try { return JSON.parse(env.SCHED_WEBHOOKS || "{}"); } catch { return {}; }
+}
+
 // Ordered scheduler leg table — BEST → WEAKEST. Statuses:
 // "proven" (verified free tier), "test-first" (unproven,
 // flag-gated — skipped until a live test passes), "manual" (no call
@@ -1099,6 +1116,7 @@ async function postToFacebook(env, category, message) {
 // endpoint/webhook) configured are skipped with a log — an
 // unconfigured leg costs nothing and breaks nothing.
 function schedulerLegs(env) {
+  const wh = schedWebhooks(env);
   return [
     // Rank 0 — PRIMARY: Facebook Graph API direct (postToFacebook).
     // Scheduled posts live on Facebook's own servers; the buffer IS
@@ -1177,7 +1195,7 @@ function schedulerLegs(env) {
     // https://webhook.ottokit.com/ottokit/bba519c7-e4fe-4b06-be7e-9752c3f744ae
     // (stored as secret OTTOKIT_WEBHOOK_URL).
     { id: "ottokit", rank: 5, status: "proven", kind: "webhook", payload: "kahwa",
-      webhookUrl: env.OTTOKIT_WEBHOOK_URL || "" },
+      webhookUrl: wh.ottokit || env.OTTOKIT_WEBHOOK_URL || "" },
     // Rank 6 — Latenode (added 2026-11-09): Free, 10,000 CPU-sec/mo.
     // Webhook trigger → Facebook Pages "Create Post". KEY: Page
     // DYNAMIC from payload ({{1.body.page_id}}) — ONE scenario
@@ -1188,7 +1206,7 @@ function schedulerLegs(env) {
     // https://webhook.latenode.com/121736/prod/ca86cd01-3b7f-4803-a25c-d3744a253dbf
     // (stored as secret LATENODE_WEBHOOK_URL).
     { id: "latenode", rank: 6, status: "proven", kind: "webhook", payload: "kahwa",
-      webhookUrl: env.LATENODE_WEBHOOK_URL || "" },
+      webhookUrl: wh.latenode || env.LATENODE_WEBHOOK_URL || "" },
     // Rank 7 — FastHook (added 2026-11-09): Free, 5,000 credits/mo,
     // 3 active workflows, webhook trigger on Free (0 credits).
     // NO native Facebook Pages — the workflow calls the Graph API
@@ -1208,9 +1226,9 @@ function schedulerLegs(env) {
     // Trial auto-applied at signup, ends 2026-11-16 → reverts to Free.
     { id: "albato", rank: 8, status: "proven", kind: "webhook", payload: "kahwa",
       webhookUrlByPage: {
-        news: env.ALBATO_WEBHOOK_URL_NEWS || "",
-        sports: env.ALBATO_WEBHOOK_URL_SPORTS || "",
-        haya: env.ALBATO_WEBHOOK_URL_HAYA || "",
+        news: wh.albato_news || env.ALBATO_WEBHOOK_URL_NEWS || "",
+        sports: wh.albato_sports || env.ALBATO_WEBHOOK_URL_SPORTS || "",
+        haya: wh.albato_haya || env.ALBATO_WEBHOOK_URL_HAYA || "",
       } },
     // Rank 9 — Pipedream (added 2026-11-09): Free, 100 credits/mo.
     // HTTP trigger → Facebook Pages "Create Post". Page DYNAMIC
@@ -1221,7 +1239,7 @@ function schedulerLegs(env) {
     // https://eo8cnz1kto5ieud.m.pipedream.net
     // (stored as secret PIPEDREAM_WEBHOOK_URL).
     { id: "pipedream", rank: 9, status: "proven", kind: "webhook", payload: "kahwa",
-      webhookUrl: env.PIPEDREAM_WEBHOOK_URL || "" },
+      webhookUrl: wh.pipedream || env.PIPEDREAM_WEBHOOK_URL || "" },
     // Rank 10 — IFTTT (added 2026-11-09): Free, 1,000 credits/mo.
     // Webhooks event "kahwa_publish" → Facebook Pages "Create a
     // status message". Filter code parses JSON → post text = the
@@ -1232,7 +1250,7 @@ function schedulerLegs(env) {
     // EMERGENCY leg only, very low volume. Payload: kahwa
     // {text, page_id}. Webhook stored as secret IFTTT_WEBHOOK_URL.
     { id: "ifttt", rank: 10, status: "proven", kind: "webhook", payload: "kahwa",
-      webhookUrlByPage: { news: env.IFTTT_WEBHOOK_URL || "" } },
+      webhookUrlByPage: { news: wh.ifttt || env.IFTTT_WEBHOOK_URL || "" } },
     // Rank 11 — Make (1,000 credits/mo free, no card; Facebook Pages
     // module exists; native scheduling UNVERIFIED — the schedule
     // trigger publishes at slot time instead). 2 active scenarios,
