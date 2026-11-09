@@ -80,17 +80,18 @@ LLM_ZAI_ENDPOINT = "https://api.z.ai/api/paas/v4/chat/completions"
 # (same pattern as ZAI_TEST_ENABLED). VOHO_API_BASE is empty until the
 # live test records the real API base URL + endpoints. Buffer channel
 # IDs are vars (public IDs, not secrets) — set them at deploy.
-# WOOP_TEST_ENABLED stays "false" until the WoopSocial live API test
-# passes (same pattern). WoopSocial account IDs are vars (public IDs,
-# not secrets) — only the pages connected in WoopSocial are covered
-# (currently Kahwa sports only; connect a 2nd page in the WoopSocial
-# dashboard to cover it, then add its WOOPSOCIAL_ACCOUNT_ID_<PAGE>).
+# WOOP_TEST_ENABLED is "true" — the live API DRAFT test passed
+# 2026-11-09, so the leg is active. WoopSocial account IDs are vars
+# (public IDs, not secrets) — the pages connected in WoopSocial are
+# covered (Kahwa sports + Kahwa news; Haya tech is NOT connected —
+# the free plan allows 2 accounts).
 # STATUS200_ENDPOINT / AMPLI_ENDPOINT are empty until their exact
 # API paths are verified at deploy (empty = leg skipped).
 VOHO_TEST_ENABLED = "false"
 VOHO_API_BASE = ""
 WOOP_TEST_ENABLED = "true"
 WOOPSOCIAL_ACCOUNT_ID_SPORTS = "193159089465851904"
+WOOPSOCIAL_ACCOUNT_ID_NEWS = "193290403296837632"
 BUFFER_CHANNEL_ID_NEWS = ""
 BUFFER_CHANNEL_ID_SPORTS = ""
 BUFFER_CHANNEL_ID_HAYA = ""
