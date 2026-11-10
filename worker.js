@@ -1280,21 +1280,30 @@ function schedulerLegs(env) {
     // API up to 365 days, dryRun mode, Idempotency-Key. 31st post
     // in a calendar month (UTC) → 429 monthly_limit_reached with
     // error.resets_at = 1st of next month. 1 profile per network on
-    // Free = 1 Facebook Page only. Endpoint is a var
-    // (STATUS200_ENDPOINT, empty = skipped) — verify the exact
-    // path at deploy.
+    // Free = 1 Facebook Page only (Kahwa news — see the News-only
+    // guard in publishViaScheduler). Endpoint is a var
+    // (STATUS200_ENDPOINT). Shape verified 2026-11-10 from the
+    // OpenAPI spec (status200uploads.com/openapi.yaml): POST
+    // /api/v2/posts, Bearer <rl_key>, body {post:{accountId:
+    // "@salsalo", platform:"facebook", content:{text}, scheduledFor?}}.
     { id: "status200", rank: 12, status: "proven", kind: "status200",
       endpoint: env.STATUS200_ENDPOINT || "", key: env.STATUS200_API_KEY },
     // Rank 13 — Ampli (emergency only): free $0, 2 channels, 30
     // published posts/mo, MCP + public API on every plan (1 API key
-    // on Free). Only 2 of the 3 Pages. Endpoint is a var
-    // (AMPLI_ENDPOINT, empty = skipped) — verify the exact path at
-    // deploy.
+    // on Free). Only 2 of the 3 Pages (news 1986, sports 1987;
+    // Haya is not connected — see the guard in publishViaScheduler).
+    // Endpoint is a var (AMPLI_ENDPOINT). Shape verified 2026-11-10
+    // from useampli.com/docs: POST /api/v1/posts, Bearer <vf_key>,
+    // body {socialAccountIds:[id], caption, publishNow:true}.
     { id: "ampli", rank: 13, status: "proven", kind: "ampli",
       endpoint: env.AMPLI_ENDPOINT || "", key: env.AMPLI_API_KEY },
     // Rank 14 — Zapier (100 tasks/mo free, no card; Facebook Pages
     // is a standard app). Micro-emergency only (~4 days at 24/day).
-    { id: "zapier", rank: 14, status: "proven", kind: "webhook", payload: "legacy",
+    // NOTE: Webhooks by Zapier is a Premium app — the Zap runs on
+    // the 14-day Pro trial that came free with sign-up (ends ~24 Nov
+    // 2026); after the trial it may stop on the Free plan unless
+    // upgraded. Payload "zapier" {page_id, message} matches the Zap.
+    { id: "zapier", rank: 14, status: "proven", kind: "webhook", payload: "zapier",
       webhookUrl: env.ZAPIER_WEBHOOK_URL || "" },
     // Rank 15 — Metricool (manual-only): free, no card, 1 brand,
     // 20 posts/mo — but NO API on Free (API on Advanced/Custom
@@ -1403,6 +1412,19 @@ async function publishViaScheduler(env, page, category, message, storyHash) {
     }
     if ((leg.kind === "status200" || leg.kind === "ampli") && (!leg.key || !leg.endpoint)) {
       log("sched_skip", { leg: leg.id, reason: "no key/endpoint configured" });
+      continue;
+    }
+    // Page coverage (verified 2026-11-10): Status 200 Free = 1 profile,
+    // so it can only post to Kahwa news. Ampli Free = 2 accounts
+    // (news 1986, sports 1987); Haya tech is not connected. A leg
+    // that cannot serve this page is SKIPPED, never a failure — the
+    // breaker must not open for a page the leg never served.
+    if (leg.kind === "status200" && page !== "news") {
+      log("sched_skip", { leg: leg.id, reason: "Status200 is News-only on Free (1 profile)" });
+      continue;
+    }
+    if (leg.kind === "ampli" && !AMPLI_ACCOUNT_BY_PAGE[page]) {
+      log("sched_skip", { leg: leg.id, reason: "no Ampli account for page " + page });
       continue;
     }
     const br = breakers[leg.id];
@@ -1614,13 +1636,16 @@ async function callWoopSocial(env, page, message, dueAtMs) {
 // own publish result is not visible here — the sweep verifies the
 // Page feed by story_hash).
 // Generic webhook leg (Activepieces, Make, Zapier, OttoKit,
-// Latenode, FastHook, Albato, Pipedream, IFTTT). Two payload
+// Latenode, FastHook, Albato, Pipedream, IFTTT). Three payload
 // shapes: "legacy" {page, message, story_hash} (the Worker's
-// original shape — Activepieces, Make, Zapier were built against
-// it) and "kahwa" {text, page_id} (the standard shape the new
-// 2026-11-09 legs were built against — OttoKit, Latenode, FastHook,
-// Albato, Pipedream, IFTTT). For "kahwa" the Page ID comes from
-// CATEGORY_META[category] (env FB_PAGE_ID_NEWS/SPORTS/TECH).
+// original shape — Activepieces, Make were built against it),
+// "kahwa" {text, page_id} (the standard shape the new 2026-11-09
+// legs were built against — OttoKit, Latenode, FastHook, Albato,
+// Pipedream, IFTTT), and "zapier" {page_id, message, story_hash}
+// (the Zapier Zap built 2026-11-10 maps Page <- page_id and
+// Message <- message — it needs both). For "kahwa" and "zapier"
+// the Page ID comes from CATEGORY_META[category] (env
+// FB_PAGE_ID_NEWS/SPORTS/TECH).
 async function callSchedulerWebhook(env, url, page, category, message, storyHash, payload = "legacy") {
   if (!url) return { ok: false, code: "not_configured" };
   let body;
@@ -1629,6 +1654,14 @@ async function callSchedulerWebhook(env, url, page, category, message, storyHash
     const pageId = meta ? env[meta.pageIdVar] : "";
     if (!pageId) return { ok: false, code: "missing_page_binding", detail: meta ? meta.pageIdVar : "no category meta" };
     body = JSON.stringify({ text: message, page_id: pageId });
+  } else if (payload === "zapier") {
+    // The Zap (built 2026-11-10) maps Page <- page_id (numeric) and
+    // Message <- message. It needs BOTH: "legacy" has message but no
+    // page_id, "kahwa" has page_id but calls the text "text".
+    const meta = CATEGORY_META[category];
+    const pageId = meta ? env[meta.pageIdVar] : "";
+    if (!pageId) return { ok: false, code: "missing_page_binding", detail: meta ? meta.pageIdVar : "no category meta" };
+    body = JSON.stringify({ page_id: pageId, message, story_hash: storyHash });
   } else {
     body = JSON.stringify({ page, message, story_hash: storyHash });
   }
@@ -1676,7 +1709,13 @@ async function callStatus200(env, page, message, storyHash, dueAtMs) {
       method: "POST",
       signal: ctrl.signal,
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}`, "Idempotency-Key": storyHash },
-      body: JSON.stringify({ text: message, scheduledAt: new Date(dueAtMs).toISOString(), profile: page }),
+      // Real API shape (verified 2026-11-10 from the OpenAPI spec
+      // status200uploads.com/openapi.yaml): POST /api/v2/posts with
+      // body {post:{accountId, platform, content:{text}, scheduledFor?}}.
+      // accountId "@salsalo" is the profile handle (Free = 1 profile =
+      // Kahwa news only). Media is not required for a Facebook text
+      // post. scheduledFor = dueAt (now+5m) schedules it for 5 min out.
+      body: JSON.stringify({ post: { accountId: "@salsalo", platform: "facebook", content: { text: message }, scheduledFor: new Date(dueAtMs).toISOString() } }),
     });
     const j = await res.json().catch(() => null);
     if (!res.ok) {
@@ -1701,6 +1740,12 @@ async function callStatus200(env, page, message, storyHash, dueAtMs) {
 // posts/mo, public API on every plan (1 API key on Free). Only 2 of
 // the 3 Pages. Endpoint is a var (AMPLI_ENDPOINT, empty = skipped)
 // — verify the exact path at deploy.
+// Ampli social account ids (GET /api/v1/accounts, 2026-11-10):
+// Kahwa news = 1986, Kahwa sports = 1987. Haya tech is NOT
+// connected (Free plan allows 2 connected accounts). A page with
+// no id here is skipped by the dispatcher (see the ampli guard
+// in publishViaScheduler) — it is never a leg failure.
+const AMPLI_ACCOUNT_BY_PAGE = { news: "1986", sports: "1987" };
 async function callAmpli(env, page, message, storyHash, dueAtMs) {
   const endpoint = env.AMPLI_ENDPOINT || "";
   const key = env.AMPLI_API_KEY;
@@ -1712,7 +1757,11 @@ async function callAmpli(env, page, message, storyHash, dueAtMs) {
       method: "POST",
       signal: ctrl.signal,
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` },
-      body: JSON.stringify({ text: message, scheduledAt: new Date(dueAtMs).toISOString(), channel: page }),
+      // Real API shape (verified 2026-11-10 from useampli.com/docs):
+      // POST /api/v1/posts with body {socialAccountIds:[id], caption,
+      // publishNow:true}. socialAccountIds are Ampli's own ids (GET
+      // /accounts), NOT the Facebook Page id. publishNow posts at once.
+      body: JSON.stringify({ socialAccountIds: [AMPLI_ACCOUNT_BY_PAGE[page]], caption: message, publishNow: true, timezone: "Africa/Algiers" }),
     });
     const j = await res.json().catch(() => null);
     if (!res.ok) {

@@ -85,8 +85,9 @@ LLM_ZAI_ENDPOINT = "https://api.z.ai/api/paas/v4/chat/completions"
 # (public IDs, not secrets) — the pages connected in WoopSocial are
 # covered (Kahwa sports + Kahwa news; Haya tech is NOT connected —
 # the free plan allows 2 accounts).
-# STATUS200_ENDPOINT / AMPLI_ENDPOINT are empty until their exact
-# API paths are verified at deploy (empty = leg skipped).
+# STATUS200_ENDPOINT / AMPLI_ENDPOINT — verified 2026-11-10 from
+# the live API docs (Status 200 OpenAPI spec, Ampli docs). The legs
+# are wired (see worker.js callStatus200/callAmpli + the page guards).
 VOHO_TEST_ENABLED = "false"
 VOHO_API_BASE = ""
 WOOP_TEST_ENABLED = "true"
@@ -95,8 +96,8 @@ WOOPSOCIAL_ACCOUNT_ID_NEWS = "193290403296837632"
 BUFFER_CHANNEL_ID_NEWS = ""
 BUFFER_CHANNEL_ID_SPORTS = ""
 BUFFER_CHANNEL_ID_HAYA = ""
-STATUS200_ENDPOINT = ""
-AMPLI_ENDPOINT = ""
+STATUS200_ENDPOINT = "https://status200uploads.com/api/v2/posts"
+AMPLI_ENDPOINT = "https://www.useampli.com/api/v1/posts"
 # Workers AI (rank 4): gpt-oss-120b "@cf/openai/gpt-oss-120b"
 # (~4,841 neurons/day of the 10,000/day free pool — fits).
 # Alternates (set the var, no code change):
@@ -194,9 +195,10 @@ LLM_OPENROUTER_MODEL = ""
 # (community check says dead since Aug/Sep 2026). KNOWN-DEAD FOR
 # NEW ACCOUNTS (console demands a payment method; $5 one-time
 # trial only). Kept per the never-delete rule; fails fast.
-# Verify the model id at deploy.
-LLM_SAMBANOVA_ENDPOINT = "https://api.sambanova.ai/v1/chat/completions"
-LLM_SAMBANOVA_MODEL = "DeepSeek-V3.1"
+# Vars REMOVED 2026-11-10 to free Workers Free binding slots
+# (64-var cap): the leg code is untouched and falls back to its
+# hardcoded default endpoint via v(), then skips as known-dead
+# (no API key). Do not re-add the vars without freeing a slot.
 # Cohere (rank 17): 1,000 calls/month, EVAL-ONLY, barred from
 # production use; endpoint shape UNVERIFIED (OpenAI compatibility
 # endpoint — verify at deploy).
@@ -210,10 +212,10 @@ LLM_IONET_ENDPOINT = ""
 LLM_IONET_MODEL = ""
 # KNOWN-DEAD (kept, fail fast — ranks 21–22): HF Inference (free
 # credit $0 since 7 Oct 2026); GitHub Models (retired 30 Jul 2026).
-LLM_HF_ENDPOINT = "https://router.huggingface.co/v1/chat/completions"
-LLM_HF_MODEL = ""
-LLM_GITHUB_ENDPOINT = "https://models.github.ai/inference/chat/completions"
-LLM_GITHUB_MODEL = ""
+# Vars REMOVED 2026-11-10 to free Workers Free binding slots
+# (64-var cap): the leg code is untouched and falls back to its
+# hardcoded default endpoints via v(), then skips as dead.
+# (No API keys for either leg.)
 
 # DeepSeek OWN API: NO free tier (prepaid + phone) — NOT a leg.
 # Only a possible PAID fallback (~$1.60/month at this volume) if
