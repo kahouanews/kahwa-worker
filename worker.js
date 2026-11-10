@@ -749,6 +749,17 @@ function llmLegs(env) {
     { id: "github-models", rank: 24, status: "known-dead", kind: "openai", dead: true,
       endpoint: v("LLM_GITHUB_ENDPOINT", "https://models.github.ai/inference/chat/completions"),
       model: v("LLM_GITHUB_MODEL", ""), key: env.GITHUB_MODELS_TOKEN },
+    // BazaarLink (rank 25, last resort): free $0, OpenAI-compatible
+    // (api.bazaarlink.ai/v1/chat/completions), model qwen/qwen3.7-flash.
+    // Test call 2026-11-10 returned HTTP 200 with a correct Arabic
+    // answer, cost $0. Free quota is small (10 RPM / ~60 req/day per
+    // the docs) so it sits last — an emergency leg only. Endpoint +
+    // model are hardcoded defaults (no new vars — Workers Free
+    // 64-var cap). Secret BAZAARLINK_API_KEY (set after the key is
+    // created; leg is skipped while the key is absent).
+    { id: "bazaarlink", rank: 25, status: "proven", kind: "openai",
+      endpoint: v("LLM_BAZAARLINK_ENDPOINT", "https://api.bazaarlink.ai/v1/chat/completions"),
+      model: v("LLM_BAZAARLINK_MODEL", "qwen/qwen3.7-flash"), key: env.BAZAARLINK_API_KEY },
   ];
 }
 
