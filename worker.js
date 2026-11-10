@@ -704,9 +704,18 @@ function llmLegs(env) {
     { id: "groq-20b", rank: 10, status: "proven", kind: "openai",
       endpoint: v("LLM_GROQ_ENDPOINT", "https://api.groq.com/openai/v1/chat/completions"),
       model: "openai/gpt-oss-20b", key: env.GROQ_API_KEY },
-    { id: "ovh", rank: 11, status: "test-first", kind: "openai", testFlag: "OVH_TEST_ENABLED",
+    // KEYLESS (v3): the OVH endpoint is anonymous (2 RPM, no key
+    // needed — verified live 2026-11-10: empty-Bearer accepted,
+    // Qwen3.8-27B answered in 1.7 s). `noKey: true` exempts this
+    // leg from the "no key secret configured" skip in both walkers
+    // and in the health check — a dummy OVH_API_KEY secret is NOT
+    // possible (Worker is at 64/64 bindings, zero spare slots).
+    // Model default is Qwen3.8-27B (the deployed var agrees); the
+    // old default Qwen3.5-397B-A17B is a reasoning model that returns
+    // no content within the 30 s per-leg timeout — never use it here.
+    { id: "ovh", rank: 11, status: "test-first", kind: "openai", testFlag: "OVH_TEST_ENABLED", noKey: true,
       endpoint: v("LLM_OVH_ENDPOINT", "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1/chat/completions"),
-      model: v("LLM_OVH_MODEL", "Qwen3.5-397B-A17B"), key: env.OVH_API_KEY || "" },
+      model: v("LLM_OVH_MODEL", "Qwen3.8-27B"), key: env.OVH_API_KEY || "" },
     // --- OLD legs (legacy last-resort) ---
     { id: "mistral", rank: 12, status: "legacy", kind: "openai",
       endpoint: v("LLM_MISTRAL_ENDPOINT", "https://api.mistral.ai/v1/chat/completions"),
@@ -853,7 +862,7 @@ async function callLLM(env, item) {
       // Workers AI needs the AI binding, not a key secret.
       if (!env.AI) { log("llm_skip", { leg: leg.id, reason: "no AI binding" }); continue; }
     } else {
-      if (!leg.key) { log("llm_skip", { leg: leg.id, reason: "no key secret configured" }); continue; }
+      if (!leg.key && !leg.noKey) { log("llm_skip", { leg: leg.id, reason: "no key secret configured" }); continue; }
       if (leg.kind === "openai" && (!leg.endpoint || !leg.model)) {
         log("llm_skip", { leg: leg.id, reason: "endpoint/model not configured" });
         continue;
@@ -996,6 +1005,19 @@ async function callGemini(env, apiKey, model, item) {
   }
 }
 
+// Workers AI text extraction (v3 — verified live via the REST API
+// 2026-11-10): gpt-oss-120b returns an OpenAI envelope — the answer
+// is in out.choices[0].message.content, while out.response is null.
+// The old code read only out.response, so the leg ALWAYS failed with
+// "empty/invalid response" even when the model answered (the 22:11
+// /chat tests: test 1 skipped past it to Dahl, test 2 recorded it as
+// FAIL status 200). The legacy { response } shape stays as fallback.
+function workersAIText(out) {
+  const c = out?.choices?.[0]?.message?.content;
+  if (typeof c === "string" && c.trim()) return c.trim();
+  return typeof out?.response === "string" ? out.response.trim() : "";
+}
+
 // Workers AI branch (env.AI binding). Returns the same result
 // shape as callOpenAIChat. Exhaustion surfaces as error 3036 /
 // HTTP 429 "Account limited" — daily exhaustion, reset 00:00 UTC.
@@ -1008,7 +1030,7 @@ async function callWorkersAI(env, model, item) {
       ],
       max_tokens: 150,
     });
-    const text = typeof out?.response === "string" ? out.response.trim() : "";
+    const text = workersAIText(out);
     return validLlmText(text)
       ? { ok: true, text }
       : { ok: false, status: 200, invalidText: true };
@@ -1118,10 +1140,15 @@ async function callWorkersAIRaw(env, model, messages, maxTokens, temperature) {
   const timer = setTimeout(() => ctrl.abort(), LLM_CHAT_TIMEOUT_MS);
   try {
     const out = await Promise.race([
-      env.AI.run(model, { messages, max_tokens: maxTokens, temperature }),
+      // reasoning_effort "low" (v3): gpt-oss-120b is a reasoning
+      // model; low effort leaves more of the token budget for the
+      // actual answer — the brain's replies are thousands of tokens
+      // of JSON. Verified live via REST 2026-11-10 (reasoning low +
+      // max_tokens 4000 returned a correct JSON answer).
+      env.AI.run(model, { messages, max_tokens: maxTokens, temperature, reasoning_effort: "low" }),
       new Promise((_, rej) => ctrl.signal.addEventListener("abort", () => rej(new Error("timeout")), { once: true })),
     ]);
-    const text = typeof out?.response === "string" ? out.response : "";
+    const text = workersAIText(out);
     return validChatText(text)
       ? { ok: true, text }
       : { ok: false, status: 200 };
@@ -1188,7 +1215,7 @@ async function callLLMChat(env, messages, opts) {
       // Workers AI needs the AI binding, not a key secret.
       if (!env.AI) { log("llm_chat_skip", { leg: leg.id, reason: "no AI binding" }); attempts.push({ id: leg.id, outcome: "skip", reason: "no AI binding" }); continue; }
     } else {
-      if (!leg.key) { log("llm_chat_skip", { leg: leg.id, reason: "no key secret configured" }); attempts.push({ id: leg.id, outcome: "skip", reason: "no key secret configured" }); continue; }
+      if (!leg.key && !leg.noKey) { log("llm_chat_skip", { leg: leg.id, reason: "no key secret configured" }); attempts.push({ id: leg.id, outcome: "skip", reason: "no key secret configured" }); continue; }
       if (leg.kind === "openai" && (!leg.endpoint || !leg.model)) {
         log("llm_chat_skip", { leg: leg.id, reason: "endpoint/model not configured" });
         attempts.push({ id: leg.id, outcome: "skip", reason: "endpoint/model not configured" });
@@ -2418,7 +2445,7 @@ async function healthCheck(env) {
     if (l.kind === "none") return false;
     if (l.testFlag && (env[l.testFlag] || "false") !== "true") return false;
     if (l.kind === "workers-ai") return !!env.AI;
-    if (!l.key) return false;
+    if (!l.key && !l.noKey) return false;
     if (l.kind === "openai" && (!l.endpoint || !l.model)) return false;
     if (l.kind === "gemini" && !l.model) return false;
     return true;
