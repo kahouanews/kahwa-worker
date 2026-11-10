@@ -283,7 +283,7 @@ FB_PAGE_ID_TECH = "REPLACE_WITH_TECH_PAGE_ID"
 # Rotate any token the same way: `wrangler secret put <NAME>` then
 # `npx wrangler deploy` is NOT needed for secrets (they apply live).
 
-# --- Cron triggers (3 of the 5 free-tier max; 2 spare) -----------------
+# --- Cron triggers (1 of the 5 free-tier max) -------------------------
 # All times UTC. Slot N starts at 07:00 + (N-1)*2 h (S1 07:00 ...
 # S8 21:00) = 08:00–22:00 CET (GLUE.md §1.2). Slots are PER PAGE:
 # every page runs all 8 slots at the same times, so each trigger
@@ -305,17 +305,17 @@ FB_PAGE_ID_TECH = "REPLACE_WITH_TECH_PAGE_ID"
 #   T4/T5 (spare — unallocated; do not use without updating README.md)
 # worker.js routes on scheduledTime (minute 30), NOT on the cron
 # string, so these patterns can change without touching code.
-# NOTE on clocks: these self-triggers are the Worker's PRIMARY check
-# clock. cron-job.org ALSO has 24 /slot-check jobs at T+30 (GLUE.md
-# §3.3) as the redundant backup clock — both call the same
-# idempotent endpoint, so a double invocation is harmless. At deploy
-# time verify the Cloudflare account has >=3 free cron triggers;
-# if not, delete T1/T2 here and rely on cron-job.org only.
+# 2026-11-10: T1+T2+T3 merged into one trigger "30 * * * *" (goalbot
+# consolidated move, Option A — the tffh account is at its 5-cron
+# free-tier cap). worker.js scheduled() routes on scheduledTime
+# (minute 30 + hour parity), NOT on the cron string, so the single
+# trigger covers all three branches: 05:30 healthCheck, odd :30
+# T+30 runSlot, even :30 T+90 sweep; other :30s log
+# scheduled_ignored. Do NOT add a second trigger here without
+# checking the account-wide cron budget first (5 max on Free).
 [triggers]
 crons = [
-  "30 7,9,11,13,15,17,19,21 * * *",
-  "30 8,10,12,14,16,18,20,22 * * *",
-  "30 5 * * *",
+  "30 * * * *",
 ]
 
 # --- KV (dedup + state) -------------------------------------------------
