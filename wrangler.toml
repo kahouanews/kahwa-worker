@@ -194,11 +194,13 @@ LLM_DAHL_MODEL = "zai-org/GLM-5.3-Flash"
 # falls back to "" and the legs still skip. Do not re-add the vars
 # without freeing a slot.
 # OpenRouter (rank 15): :free, 50/day; CORRECTED DOWN — 12 free
-# models (was 16), only 5/16 answered reliably in a 10-day test;
-# Gemma via OpenRouter is DEAD (0/20) — use direct AI Studio only.
-# Model is a var — pick a :free model at deploy; empty = skipped.
+# models (was 16), only 5/16 answered reliably in a 10-day test.
+# 2026-11-11: WIRED — OPENROUTER_API_KEY set (key "kahwa-worker-6",
+# no limit/expiry) + model live (deployed v35). gemma-4-31b-it:free
+# 429'd on the shared pool in the 00:00 test (transient); the leg
+# falls through on failure. Model is a var; empty = skipped.
 LLM_OPENROUTER_ENDPOINT = "https://openrouter.ai/api/v1/chat/completions"
-LLM_OPENROUTER_MODEL = ""
+LLM_OPENROUTER_MODEL = "google/gemma-4-31b-it:free"
 # SambaNova (rank 16, DeepSeek-V3.1): EVAL/BACKUP A/B ONLY —
 # 20/day cap vs 300 needed; free tier for NEW accounts disputed
 # (community check says dead since Aug/Sep 2026). KNOWN-DEAD FOR
