@@ -1146,6 +1146,14 @@ async function callWorkersAIRaw(env, model, messages, maxTokens, temperature) {
 // prompt prepended (the brain's prompts are self-contained and demand
 // ONLY JSON), and log lines use the llm_chat_* prefix so the chat
 // walker is distinguishable from the text leg in Workers Logs.
+// Chat walker: mirrors callLLM exactly (same legs, same skip rules, same
+// breaker rules, same LLM_START_LEG support) with longer timeouts, no
+// system prompt, and llm_chat_* log lines. DIAGNOSABILITY (2026-11-10):
+// on total failure it returns { attempts } — one entry per visited leg
+// ({ id, outcome: "skip"|"fail"|"not tried", reason, status? }) — so the
+// /chat 502 response names every leg and why it did not answer. No secret
+// ever appears in a reason (only leg ids, HTTP statuses, short fixed
+// strings and a breaker timestamp, truncated to 120 chars).
 async function callLLMChat(env, messages, opts) {
   const maxTokens = opts?.maxTokens ?? LLM_CHAT_MAX_TOKENS_DEFAULT;
   const temperature = opts?.temperature ?? 0.4;
@@ -1155,38 +1163,47 @@ async function callLLMChat(env, messages, opts) {
   let dirty = false;
   const startId = (env.LLM_START_LEG || "").toLowerCase();
   const startIdx = startId ? Math.max(0, legs.findIndex((l) => l.id === startId)) : 0;
+  const attempts = [];
+  const why = (s) => String(s || "").slice(0, 120);
 
   for (let i = startIdx; i < legs.length; i++) {
     const leg = legs[i];
     if (Date.now() - t0 > LLM_CHAT_BUDGET_MS) {
       log("llm_chat_budget", { reason: "chain budget exceeded, all legs failed" });
+      attempts.push({ id: leg.id, outcome: "not tried", reason: "chain budget exceeded" });
+      for (let j = i + 1; j < legs.length; j++) attempts.push({ id: legs[j].id, outcome: "not tried", reason: "chain budget exceeded" });
       break;
     }
     if (leg.testFlag && (env[leg.testFlag] || "false") !== "true") {
       log("llm_chat_skip", { leg: leg.id, reason: "test-first flag off" });
+      attempts.push({ id: leg.id, outcome: "skip", reason: "test-first flag off" });
       continue;
     }
     if (leg.kind === "none") {
       log("llm_chat_skip", { leg: leg.id, reason: "no call shape (kept in order only)" });
+      attempts.push({ id: leg.id, outcome: "skip", reason: "no call shape" });
       continue;
     }
     if (leg.kind === "workers-ai") {
       // Workers AI needs the AI binding, not a key secret.
-      if (!env.AI) { log("llm_chat_skip", { leg: leg.id, reason: "no AI binding" }); continue; }
+      if (!env.AI) { log("llm_chat_skip", { leg: leg.id, reason: "no AI binding" }); attempts.push({ id: leg.id, outcome: "skip", reason: "no AI binding" }); continue; }
     } else {
-      if (!leg.key) { log("llm_chat_skip", { leg: leg.id, reason: "no key secret configured" }); continue; }
+      if (!leg.key) { log("llm_chat_skip", { leg: leg.id, reason: "no key secret configured" }); attempts.push({ id: leg.id, outcome: "skip", reason: "no key secret configured" }); continue; }
       if (leg.kind === "openai" && (!leg.endpoint || !leg.model)) {
         log("llm_chat_skip", { leg: leg.id, reason: "endpoint/model not configured" });
+        attempts.push({ id: leg.id, outcome: "skip", reason: "endpoint/model not configured" });
         continue;
       }
       if (leg.kind === "gemini" && !leg.model) {
         log("llm_chat_skip", { leg: leg.id, reason: "model not configured" });
+        attempts.push({ id: leg.id, outcome: "skip", reason: "model not configured" });
         continue;
       }
     }
     const br = breakers[leg.id];
     if (br && br.openUntil > Date.now()) {
       log("llm_chat_skip", { leg: leg.id, reason: "breaker OPEN", openUntil: br.openUntil });
+      attempts.push({ id: leg.id, outcome: "skip", reason: why("breaker OPEN until " + new Date(br.openUntil).toISOString()) });
       continue;
     }
 
@@ -1220,10 +1237,21 @@ async function callLLMChat(env, messages, opts) {
     breakers[leg.id] = { failures, openUntil };
     dirty = true;
     log("llm_chat_fail", { leg: leg.id, status: res.status || 0, failures, openUntil });
+    const reason = res.dailyExhausted
+      ? "http 429 daily quota exhausted"
+      : res.status === 0
+        ? "timeout/no response (30s)"
+        : res.status === 200
+          ? "empty/invalid response"
+          : res.status
+            ? "http " + res.status
+            : "invalid response text";
+    attempts.push({ id: leg.id, outcome: "fail", status: res.status || 0, reason: why(reason) });
   }
   if (dirty) await saveBreakers(env, breakers);
-  return null;
+  return { attempts };
 }
+
 
 function validLlmText(t) {
   // Short, real text, no banned words, no hallucinated link/CTA.
@@ -2848,7 +2876,7 @@ export default {
       let temperature = 0.4;
       if (typeof body.temperature === "number" && Number.isFinite(body.temperature)) temperature = Math.min(1, Math.max(0, body.temperature));
       const res = await callLLMChat(env, norm, { maxTokens, temperature });
-      if (!res) return Response.json({ ok: false, error: "all legs failed" }, { status: 502 });
+      if (!res || !res.text) return Response.json({ ok: false, error: "all legs failed", legs: (res && res.attempts) || [] }, { status: 502 });
       return Response.json({ ok: true, leg: res.leg, text: res.text });
     }
     return Response.json({ ok: false, error: "not found" }, { status: 404 });

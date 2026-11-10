@@ -63,9 +63,12 @@ LLM_GROQ_ENDPOINT = "https://api.groq.com/openai/v1/chat/completions"
 # Endpoint verified 2026-11-07: https://api.z.ai/api/paas/v4/
 # chat/completions, model "glm-4.7-flash". Third-party rate hints
 # (~1 QPS, ~1,000 calls/day) are UNOFFICIAL.
-ZAI_TEST_ENABLED = "false"
+ZAI_TEST_ENABLED = "true"  # UNGATED 2026-11-10 (LLM revive) — NOTE: ZAI_API_KEY is still NOT set as a Worker secret, so the leg still skips for "no key" until a Z.ai signup (browser task, parent) provides one. Z.ai account exists since 2026-11-08; key status unknown.
 LLM_ZAI_MODEL = "glm-4.7-flash"
 LLM_ZAI_ENDPOINT = "https://api.z.ai/api/paas/v4/chat/completions"
+# Fanar (rank 2, TEST-FIRST): Fanar-C-2-27B, 50 RPM; FANAR_API_KEY is set.
+# UNGATED 2026-11-10 (LLM revive). Key dies after 90 days idle — weekly ping needed.
+FANAR_TEST_ENABLED = "true"
 # --- Scheduler legs (REVISED 2026-11-08, Buffer-alternative research) ---
 # Order: 0 Graph API direct → 1 Buffer Free → 2 WoopSocial (TEST-FIRST)
 # → 3 Voholabs (TEST-FIRST) → 4 Activepieces → 5 Make → 6 Status 200
@@ -173,17 +176,24 @@ LLM_MISTRAL_MODEL = "ministral-8b-latest"
 # config at deploy; empty = leg skipped.
 LLM_LLM7_ENDPOINT = "https://api.llm7.io/v1/chat/completions"
 LLM_LLM7_MODEL = ""
+# OVH (rank 11, TEST-FIRST): keyless, 2 RPM anonymous. Model switched
+# 2026-11-10 (LLM revive): Qwen3.5-397B-A17B is a reasoning model that
+# returns no content within the 30 s per-leg timeout (verified live);
+# Qwen3.8-27B answers in ~1.7 s with real content (verified live).
+OVH_TEST_ENABLED = "true"
+LLM_OVH_MODEL = "Qwen3.8-27B"
 # Dahl (rank 12): 100M tokens ONCE per account, one-time trial.
 # InferX (rank 13): $0 models, cap unpublished. Zro (rank 14):
 # NEW 1 Nov 2026, free daily GLM-5.3 Flash, amount unpublished.
 # Endpoint/model are vars — set from the project's lane config at
 # deploy; empty = leg skipped.
-LLM_DAHL_ENDPOINT = ""
-LLM_DAHL_MODEL = ""
-LLM_INFERX_ENDPOINT = ""
-LLM_INFERX_MODEL = ""
-LLM_ZRO_ENDPOINT = ""
-LLM_ZRO_MODEL = ""
+LLM_DAHL_ENDPOINT = "https://inference.dahl.global/v1/chat/completions"
+LLM_DAHL_MODEL = "zai-org/GLM-5.3-Flash"
+# Vars REMOVED 2026-11-10 (LLM revive) to free Workers Free binding
+# slots (64-var cap): InferX (rank 15) + Zro (rank 16) — both legacy
+# dead legs, no key, empty endpoint/model. Leg code untouched; v()
+# falls back to "" and the legs still skip. Do not re-add the vars
+# without freeing a slot.
 # OpenRouter (rank 15): :free, 50/day; CORRECTED DOWN — 12 free
 # models (was 16), only 5/16 answered reliably in a 10-day test;
 # Gemma via OpenRouter is DEAD (0/20) — use direct AI Studio only.
@@ -206,8 +216,10 @@ LLM_COHERE_ENDPOINT = "https://api.cohere.com/compatibility/v1/chat/completions"
 LLM_COHERE_MODEL = "command-r7b"
 # BeatAPI (rank 18): limited-time, 1 RPM. IONET (rank 19): no
 # verified free tier. Endpoint/model are vars; empty = skipped.
-LLM_BEATAPI_ENDPOINT = ""
-LLM_BEATAPI_MODEL = ""
+# Vars REMOVED 2026-11-10 (LLM revive) to free Workers Free binding
+# slots (64-var cap): BeatAPI (rank 20) — legacy dead leg, no key,
+# empty endpoint/model, 1 RPM. Leg code untouched; v() falls back
+# to "" and the leg still skips. Do not re-add without freeing a slot.
 LLM_IONET_ENDPOINT = ""
 LLM_IONET_MODEL = ""
 # KNOWN-DEAD (kept, fail fast — ranks 21–22): HF Inference (free
@@ -342,5 +354,5 @@ preview_id = "a9a763a617024e37816560b52c31e12a"
 # (~1,100 posts/day on Gemma-4-26b). Leave commented out unless a
 # higher-ranked lane is dead — one LLM provider at a time keeps the
 # neuron budget clear.
-# [ai]
-# binding = "AI"
+[ai]
+binding = "AI"
