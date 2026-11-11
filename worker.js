@@ -494,22 +494,14 @@ async function fetchFeed(feed) {
 //   Gemma-4-26b "@cf/google/gemma-4-26b-a4b-it", ~1,700/day).
 //   Qwen3.8-27B does NOT fit (~13,541/day) — NEVER use it here.
 //   Enable by uncommenting the [ai] binding in wrangler.toml.
-//   Rank 5 — IteraCompute Qwen3.8-27B — BRIDGE ONLY: the free
-//   promotion ENDS 2026-11-24 00:00 PT. 30M tokens/month,
-//   160,000 TPM, 128K context, 8,192 max output; email/Google
-//   signup, no card, no automatic paid overage (429 at
-//   exhaustion); shared spare capacity, queues/slow responses
-//   possible, no SLA; operator identity undisclosed (domain
-//   registered Aug 2026). Endpoint/model are vars (verify at
-//   deploy; empty endpoint = leg skipped). Secret
-//   ITERACOMPUTE_API_KEY.
-//   Rank 6 — Hetzner Inference API (NEW candidate, community check
-//   2026-11-07): qwen3.8-27b, 10 req/60s, no daily cap published
-//   (theoretical 14,400/day), experimental, NO production use,
-//   no SLA, model list "will change"; minting a token needs a
-//   Hetzner account with payment verification that can include a
-//   card charge. Endpoint is a var (verify in Hetzner docs at
-//   deploy; empty = leg skipped). Secret HETZNER_API_KEY.
+//   Rank 5 — IteraCompute Qwen3.8-27B: REMOVED 2026-11-11
+//   (hopeless-legs PR) — 13-day bridge only, free promotion ends
+//   2026-11-24 00:00 PT; not a durable leg. Its vars were removed
+//   with the leg. Do not re-add without freeing a binding slot.
+//   Rank 6 — Hetzner Inference API: REMOVED 2026-11-11
+//   (hopeless-legs PR) — no new keys are issued, experiment ends
+//   8 Dec 2026. Its vars were removed with the leg. Do not re-add
+//   without freeing a binding slot.
 // Groq (ranks 7–9) — IF signup ever unblocks. Still the best
 //   published free tier (30 RPM / 1,000 RPD / 200k TPD per model
 //   confirmed, 100% uptime last 7 days, no outages in 90 days;
@@ -564,8 +556,11 @@ async function fetchFeed(feed) {
 //   COHERE_API_KEY.
 //   Rank 18 — BeatAPI (limited-time, 1 RPM; no community report).
 //   Endpoint/model are vars. Secret BEATAPI_API_KEY.
-//   Rank 19 — IONET (no verified free tier). Endpoint/model are
-//   vars. Secret IONET_API_KEY.
+//   Rank 19 — IONET: REMOVED 2026-11-11 (hopeless-legs PR) —
+//   no verified free tier (official page publishes no free
+//   amount; do NOT attach a payment method). Its vars were
+//   removed with the leg. Do not re-add without freeing a
+//   binding slot.
 //   Rank 20 — MANUS: NOT an LLM API (audit 2026-11-07). Kept at
 //   the very bottom per the owner rule; the dispatcher logs and
 //   skips it (no call shape, no key, no endpoint).
@@ -668,17 +663,13 @@ function llmLegs(env) {
     // NEVER use it here.
     { id: "workers-ai", rank: 5, status: "proven", kind: "workers-ai",
       model: v("LLM_WORKERS_AI_MODEL", "@cf/openai/gpt-oss-120b"), key: null },
-    // BRIDGE ONLY — free promotion ENDS 2026-11-24 00:00 PT.
-    // Qwen3.8-27B, 30M tokens/month, 160,000 TPM, 128K context.
-    // Endpoint unverified — verify the base URL + model id at
-    // deploy; empty endpoint = leg skipped.
-    { id: "iteracompute", rank: 6, status: "candidate", kind: "openai",
-      endpoint: v("LLM_ITERACOMPUTE_ENDPOINT", ""),
-      model: v("LLM_ITERACOMPUTE_MODEL", "qwen/qwen3.8-27b"), key: env.ITERACOMPUTE_API_KEY },
-    // LAST RESORT ONLY — production forbidden (experimental).
-    { id: "hetzner", rank: 7, status: "candidate", kind: "openai",
-      endpoint: v("LLM_HETZNER_ENDPOINT", ""),
-      model: v("LLM_HETZNER_MODEL", "qwen3.8-27b"), key: env.HETZNER_API_KEY },
+    // REMOVED 2026-11-11 (hopeless-legs PR): rank 6 IteraCompute —
+    // 13-day bridge only (free promotion ends 2026-11-24 00:00 PT),
+    // not a durable leg. Its vars were removed with the leg.
+    // Ranks are not renumbered.
+    // REMOVED 2026-11-11 (hopeless-legs PR): rank 7 Hetzner —
+    // no new keys issued, experiment ends 8 Dec 2026. Its vars
+    // were removed with the leg. Ranks are not renumbered.
     // Groq — IF signup ever unblocks. Still the best published
     // free tier (30 RPM / 1,000 RPD / 200k TPD per model); retakes
     // #1 the day a signup succeeds. Signup BLOCKED (signup_blocked,
@@ -737,9 +728,10 @@ function llmLegs(env) {
     { id: "beatapi", rank: 20, status: "legacy", kind: "openai",
       endpoint: v("LLM_BEATAPI_ENDPOINT", ""),
       model: v("LLM_BEATAPI_MODEL", ""), key: env.BEATAPI_API_KEY },
-    { id: "ionet", rank: 21, status: "legacy", kind: "openai",
-      endpoint: v("LLM_IONET_ENDPOINT", ""),
-      model: v("LLM_IONET_MODEL", ""), key: env.IONET_API_KEY },
+    // REMOVED 2026-11-11 (hopeless-legs PR): rank 21 io.net —
+    // no verified free tier (official page publishes no free
+    // amount; do NOT attach a payment method). Its vars were
+    // removed with the leg. Ranks are not renumbered.
     { id: "manus", rank: 22, status: "legacy", kind: "none" },
     // REMOVED 2026-11-11 (cleanup PR): ranks 23 HF Inference (free
     // credit $0 since 7 Oct 2026) and 24 GitHub Models (retired

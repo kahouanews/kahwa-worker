@@ -150,21 +150,14 @@ LLM_GEMINI_GEMMA_MODEL = "gemma-4-31b-it"
 # with HTTP 410. Verify the model id at deploy; empty = leg skipped.
 LLM_NIM_ENDPOINT = "https://integrate.api.nvidia.com/v1/chat/completions"
 LLM_NIM_MODEL = "deepseek-ai/deepseek-v4.1-flash"
-# IteraCompute (rank 5, BRIDGE ONLY): Qwen3.8-27B, 30M tokens/month,
-# 160,000 TPM, 128K context — but the free promotion ENDS
-# 2026-11-24 00:00 PT. Email/Google signup, no card, no automatic
-# paid overage (429 at exhaustion); shared spare capacity, queues
-# possible, no SLA. Endpoint is empty by default — VERIFY the base
-# URL + model id at deploy and fill it in; empty = leg skipped.
-LLM_ITERACOMPUTE_ENDPOINT = ""
-LLM_ITERACOMPUTE_MODEL = "qwen/qwen3.8-27b"
-# Hetzner (rank 6, LAST RESORT ONLY): qwen3.8-27b, 10 req/60s, no
-# daily cap published; EXPERIMENTAL, production forbidden, no SLA.
-# Endpoint is empty by default — VERIFY in Hetzner docs at deploy
-# and fill it in (likely https://inference.hetzner.cloud/v1/chat/completions);
-# empty = leg skipped. Token minting may need payment verification.
-LLM_HETZNER_ENDPOINT = ""
-LLM_HETZNER_MODEL = "qwen3.8-27b"
+# IteraCompute (rank 6): REMOVED 2026-11-11 (hopeless-legs PR) —
+# 13-day bridge only, free promotion ends 2026-11-24 00:00 PT.
+# Its vars were removed with the leg. Do not re-add without
+# freeing a binding slot first.
+# Hetzner (rank 7): REMOVED 2026-11-11 (hopeless-legs PR) —
+# no new keys issued, experiment ends 8 Dec 2026. Its vars
+# were removed with the leg. Do not re-add without freeing
+# a binding slot first.
 # OLD legs (legacy last-resort — kept per the never-delete rule).
 # Mistral (rank 10): phone/SMS verification CONFIRMED mandatory for
 # NEW accounts (community check 2026-11-07); limits unpublished
@@ -213,14 +206,16 @@ LLM_OPENROUTER_MODEL = "google/gemma-4-31b-it:free"
 # endpoint — verify at deploy).
 LLM_COHERE_ENDPOINT = "https://api.cohere.com/compatibility/v1/chat/completions"
 LLM_COHERE_MODEL = "command-r7b"
-# BeatAPI (rank 18): limited-time, 1 RPM. IONET (rank 19): no
-# verified free tier. Endpoint/model are vars; empty = skipped.
+# BeatAPI (rank 20): limited-time, 1 RPM. Endpoint/model are vars;
+# empty = skipped.
 # Vars REMOVED 2026-11-10 (LLM revive) to free Workers Free binding
 # slots (64-var cap): BeatAPI (rank 20) — legacy dead leg, no key,
 # empty endpoint/model, 1 RPM. Leg code untouched; v() falls back
 # to "" and the leg still skips. Do not re-add without freeing a slot.
-LLM_IONET_ENDPOINT = ""
-LLM_IONET_MODEL = ""
+# IONET (rank 21): REMOVED 2026-11-11 (hopeless-legs PR) — no
+# verified free tier (official page publishes no free amount; do
+# NOT attach a payment method). Its vars were removed with the
+# leg. Do not re-add without freeing a binding slot first.
 # KNOWN-DEAD — REMOVED 2026-11-11 (cleanup PR): HF Inference
 # (free credit $0 since 7 Oct 2026); GitHub Models (retired
 # 30 Jul 2026). Their vars were already removed 2026-11-10;
@@ -261,8 +256,8 @@ FB_PAGE_ID_TECH = "REPLACE_WITH_TECH_PAGE_ID"
 #   STATUS200_API_KEY    Status 200 Uploads API key — scheduler rank 6, emergency
 #   AMPLI_API_KEY        Ampli API key — scheduler rank 7, emergency
 #   GEMINI_API_KEY       Google AI Studio key (free tier) — ranks 0–1, PRODUCTION PRIMARY
-#   ITERACOMPUTE_API_KEY IteraCompute key — rank 5, bridge only (free promotion ends 2026-11-24)
-#   HETZNER_API_KEY      Hetzner Inference API token — rank 6, last resort only
+#   ITERACOMPUTE_API_KEY REMOVED 2026-11-11 (hopeless-legs PR) — rank 6, 13-day bridge only
+#   HETZNER_API_KEY      REMOVED 2026-11-11 (hopeless-legs PR) — rank 7, no new keys issued
 #   NIM_API_KEY          NVIDIA NIM key (build.nvidia.com) — rank 2, existing connected leg, immediate bridge/first failover (key validity unverified — verify at deploy; never the named production primary)
 #   MISTRAL_API_KEY      Mistral key — rank 10, legacy last-resort
 #   LLM7_API_KEY         LLM7 key — rank 11, legacy (expires 2026-12-01)
@@ -273,7 +268,7 @@ FB_PAGE_ID_TECH = "REPLACE_WITH_TECH_PAGE_ID"
 #   SAMBANOVA_API_KEY    SambaNova key — rank 16, DeepSeek-V3.1, eval/backup A/B only, known-dead for new accounts
 #   COHERE_API_KEY       Cohere trial key — rank 17, legacy, eval-only
 #   BEATAPI_API_KEY      BeatAPI key — rank 18, legacy
-#   IONET_API_KEY        IONET key — rank 19, legacy
+#   IONET_API_KEY        REMOVED 2026-11-11 (hopeless-legs PR) — rank 21, no verified free tier
 #   HF_API_KEY           Hugging Face token — rank 21, known-dead ($0 credit)
 #   GITHUB_MODELS_TOKEN  GitHub PAT — rank 22, known-dead (retired)
 #   FB_PAGE_TOKEN_NEWS   Long-lived Page access token, Kahwa News page
