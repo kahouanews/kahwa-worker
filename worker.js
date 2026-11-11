@@ -1464,8 +1464,9 @@ function schedulerLegs(env) {
     // passes: signup with no card/phone, a Page connects, a post is
     // scheduled via the public API, it publishes, the queue lists
     // via API, no cap, no fast-expiring credential. The API base
-    // URL + exact endpoints + error shapes are RECORDED BY THE LIVE
-    // TEST — VOHO_API_BASE is empty until then, and an empty base
+    // URL + exact call shape were RECORDED BY THE LIVE TEST on
+    // 2026-11-11 (see callVoholabs): auth has NO Bearer prefix, the
+    // channel ID comes from VOHO_CHANNEL_ID_<PAGE>. An empty base
     // means the leg is skipped. Re-check Voholabs pricing in early
     // Dec 2026 (the free plan is the most likely to change).
     { id: "voholabs", rank: 3, status: "test-first", kind: "voholabs", testFlag: "VOHO_TEST_ENABLED",
@@ -1827,23 +1828,46 @@ async function callBuffer(env, page, message, dueAtMs) {
 
 // Voholabs Studio (rank 3, TEST-FIRST — gated by
 // VOHO_TEST_ENABLED="false" by default; see schedulerLegs).
-// PROVISIONAL call shape: the live test records the real API base
-// URL, the exact create/list endpoints and the error shapes —
-// VOHO_API_BASE is empty until then, so this function is never
-// reached before the test passes. Do NOT flip the flag until the
-// test's §7 checklist is fully ticked.
+// Call shape VERIFIED 2026-11-11 from the live public API docs
+// (voholabs.com/docs/api) + the Studio live test (a [TEST — Kahwa]
+// post scheduled +5 min published on the Haya Tech page 01:37 CET):
+// auth is `Authorization: <key>` with NO Bearer prefix; POST
+// {base}/posts with {"type":"schedule","date": ISO-8601 UTC,
+// "shortLink": false, "tags": [], "posts": [{"integration": {"id":
+// CHANNEL_ID from GET /integrations}, "settings": {post_type:
+// "post", url: "", title: "", text_format_preset_id: ""}, "value":
+// [{"content": "<p dir=\"auto\">MESSAGE</p>", "image": []}]}]}.
+// Channel IDs are plain-text vars VOHO_CHANNEL_ID_<PAGE> (public
+// IDs, not secrets). Only Haya has a channel so far — News/Sports
+// return missing_page_binding and the scheduler tries the next leg.
+// Do NOT flip the flag until the Worker-leg live proof passes.
 async function callVoholabs(env, page, message, dueAtMs) {
   const base = (env.VOHO_API_BASE || "").replace(/\/$/, "");
   const key = env.VOHO_API_KEY;
   if (!base || !key) return { ok: false, code: "not_configured" };
+  const channelId = env["VOHO_CHANNEL_ID_" + page.toUpperCase()] || "";
+  if (!channelId) return { ok: false, code: "missing_page_binding" };
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
   try {
+    const safe = (message || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
     const res = await fetch(base + "/posts", {
       method: "POST",
       signal: ctrl.signal,
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` },
-      body: JSON.stringify({ text: message, scheduledAt: new Date(dueAtMs).toISOString(), page }),
+      headers: { "Content-Type": "application/json", Authorization: key },
+      body: JSON.stringify({
+        type: "schedule",
+        date: new Date(dueAtMs).toISOString(),
+        shortLink: false,
+        tags: [],
+        posts: [
+          {
+            integration: { id: channelId },
+            settings: { post_type: "post", url: "", title: "", text_format_preset_id: "" },
+            value: [{ content: `<p dir="auto">${safe}</p>`, image: [] }],
+          },
+        ],
+      }),
     });
     const j = await res.json().catch(() => null);
     if (!res.ok) {
