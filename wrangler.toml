@@ -79,9 +79,10 @@ FANAR_TEST_ENABLED = "true"
 # manual). They are used only if all automated legs fail; if all
 # automated legs fail the slot is also retried automatically by the
 # T+90 sweep.
-# VOHO_TEST_ENABLED stays "false" until the Voholabs live test passes
-# (same pattern as ZAI_TEST_ENABLED). VOHO_API_BASE is empty until the
-# live test records the real API base URL + endpoints. Buffer channel
+# VOHO_TEST_ENABLED stays "false" until the Worker-leg live proof
+# passes (same pattern as ZAI_TEST_ENABLED). VOHO_API_BASE is the
+# real base URL recorded by the live test 2026-11-11. Channel IDs
+# are vars (public IDs, not secrets) — only Haya has one so far. Buffer channel
 # IDs are vars (public IDs, not secrets) — set them at deploy.
 # WOOP_TEST_ENABLED is "true" — the live API DRAFT test passed
 # 2026-11-09, so the leg is active. WoopSocial account IDs are vars
@@ -91,7 +92,8 @@ FANAR_TEST_ENABLED = "true"
 # STATUS200_ENDPOINT / AMPLI_ENDPOINT — verified 2026-11-10 from
 # the live API docs (Status 200 OpenAPI spec, Ampli docs). The legs
 # are wired (see worker.js callStatus200/callAmpli + the page guards).
-VOHO_API_BASE = ""
+VOHO_API_BASE = "https://studio.voholabs.com/api/public/v1"
+VOHO_CHANNEL_ID_HAYA = "cmw73lbhw054eroivq6270uw0"
 WOOP_TEST_ENABLED = "true"
 WOOPSOCIAL_ACCOUNT_ID_SPORTS = "193159089465851904"
 WOOPSOCIAL_ACCOUNT_ID_NEWS = "193290403296837632"
