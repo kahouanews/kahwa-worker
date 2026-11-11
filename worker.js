@@ -555,13 +555,9 @@ async function fetchFeed(feed) {
 //   Gemma via OpenRouter is DEAD — use direct AI Studio only).
 //   Model is a var (pick a :free model at deploy). Secret
 //   OPENROUTER_API_KEY.
-//   Rank 16 — SambaNova (DeepSeek-V3.1): EVAL/BACKUP A/B ONLY —
-//   20/day cap vs 300 needed, and the free tier for NEW accounts
-//   is disputed (community check says dead since Aug/Sep 2026).
-//   KNOWN-DEAD FOR NEW ACCOUNTS (console demands a payment method;
-//   only a $5 one-time trial remains). Kept per the never-delete
-//   rule; fails fast, breaker opens it immediately. Verify the
-//   model id at deploy. Secret SAMBANOVA_API_KEY.
+//   Rank 16 — SambaNova (DeepSeek-V3.1): REMOVED 2026-11-11
+//   (cleanup PR) — known-dead (402 / free tier dead since
+//   Aug/Sep 2026); its vars were already removed 2026-11-10.
 //   Rank 17 — Cohere (1,000 calls/month, EVAL-ONLY, barred from
 //   production use; endpoint shape UNVERIFIED — the OpenAI
 //   compatibility endpoint is used, verify at deploy). Secret
@@ -573,13 +569,10 @@ async function fetchFeed(feed) {
 //   Rank 20 — MANUS: NOT an LLM API (audit 2026-11-07). Kept at
 //   the very bottom per the owner rule; the dispatcher logs and
 //   skips it (no call shape, no key, no endpoint).
-// KNOWN-DEAD — kept, fail fast (breaker opens after one failure).
-//   Rank 21 — Hugging Face Inference: free credit $0 since
-//   7 Oct 2026. Endpoint https://router.huggingface.co/v1/
-//   chat/completions. Secret HF_API_KEY.
-//   Rank 22 — GitHub Models: RETIRED 30 Jul 2026. Endpoint
-//   https://models.github.ai/inference/chat/completions. Secret
-//   GITHUB_MODELS_TOKEN.
+// KNOWN-DEAD — REMOVED 2026-11-11 (cleanup PR): Hugging Face
+//   Inference (free credit $0 since 7 Oct 2026) and GitHub Models
+//   (retired 30 Jul 2026) — both known-dead; their vars were
+//   already removed 2026-11-10.
 //   Rank 23 — template fallback (no LLM at all): pure feed data.
 //     Always works; shorter, plainer posts.
 //   DeepSeek OWN API: NO free tier (prepaid + phone) — NOT a leg.
@@ -735,12 +728,9 @@ function llmLegs(env) {
     { id: "openrouter", rank: 17, status: "legacy", kind: "openai",
       endpoint: v("LLM_OPENROUTER_ENDPOINT", "https://openrouter.ai/api/v1/chat/completions"),
       model: v("LLM_OPENROUTER_MODEL", ""), key: env.OPENROUTER_API_KEY },
-    // EVAL/BACKUP A/B ONLY (DeepSeek-V3.1): 20/day cap vs 300 needed,
-    // and the free tier for NEW accounts is disputed — kept as
-    // known-dead last-resort. Verify the model id at deploy.
-    { id: "sambanova", rank: 18, status: "known-dead", kind: "openai", dead: true,
-      endpoint: v("LLM_SAMBANOVA_ENDPOINT", "https://api.sambanova.ai/v1/chat/completions"),
-      model: v("LLM_SAMBANOVA_MODEL", "DeepSeek-V3.1"), key: env.SAMBANOVA_API_KEY },
+    // REMOVED 2026-11-11 (cleanup PR): rank 18 SambaNova — known-dead
+    // (402 / free tier dead since Aug/Sep 2026); its vars were already
+    // removed 2026-11-10. Ranks are not renumbered.
     { id: "cohere", rank: 19, status: "legacy", kind: "openai",
       endpoint: v("LLM_COHERE_ENDPOINT", "https://api.cohere.com/compatibility/v1/chat/completions"),
       model: v("LLM_COHERE_MODEL", "command-r7b"), key: env.COHERE_API_KEY },
@@ -751,13 +741,10 @@ function llmLegs(env) {
       endpoint: v("LLM_IONET_ENDPOINT", ""),
       model: v("LLM_IONET_MODEL", ""), key: env.IONET_API_KEY },
     { id: "manus", rank: 22, status: "legacy", kind: "none" },
-    // --- KNOWN-DEAD (kept, fail fast) ---
-    { id: "hf", rank: 23, status: "known-dead", kind: "openai", dead: true,
-      endpoint: v("LLM_HF_ENDPOINT", "https://router.huggingface.co/v1/chat/completions"),
-      model: v("LLM_HF_MODEL", ""), key: env.HF_API_KEY },
-    { id: "github-models", rank: 24, status: "known-dead", kind: "openai", dead: true,
-      endpoint: v("LLM_GITHUB_ENDPOINT", "https://models.github.ai/inference/chat/completions"),
-      model: v("LLM_GITHUB_MODEL", ""), key: env.GITHUB_MODELS_TOKEN },
+    // REMOVED 2026-11-11 (cleanup PR): ranks 23 HF Inference (free
+    // credit $0 since 7 Oct 2026) and 24 GitHub Models (retired
+    // 30 Jul 2026) — both known-dead; their vars were already
+    // removed 2026-11-10. Ranks are not renumbered.
     // BazaarLink (rank 25, last resort): free $0, OpenAI-compatible
     // (api.bazaarlink.ai/v1/chat/completions), model qwen/qwen3.7-flash.
     // Test call 2026-11-10 returned HTTP 200 with a correct Arabic

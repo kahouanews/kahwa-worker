@@ -203,15 +203,11 @@ LLM_DAHL_MODEL = "zai-org/GLM-5.3-Flash"
 # falls through on failure. Model is a var; empty = skipped.
 LLM_OPENROUTER_ENDPOINT = "https://openrouter.ai/api/v1/chat/completions"
 LLM_OPENROUTER_MODEL = "google/gemma-4-31b-it:free"
-# SambaNova (rank 16, DeepSeek-V3.1): EVAL/BACKUP A/B ONLY —
-# 20/day cap vs 300 needed; free tier for NEW accounts disputed
-# (community check says dead since Aug/Sep 2026). KNOWN-DEAD FOR
-# NEW ACCOUNTS (console demands a payment method; $5 one-time
-# trial only). Kept per the never-delete rule; fails fast.
-# Vars REMOVED 2026-11-10 to free Workers Free binding slots
-# (64-var cap): the leg code is untouched and falls back to its
-# hardcoded default endpoint via v(), then skips as known-dead
-# (no API key). Do not re-add the vars without freeing a slot.
+# SambaNova (rank 16, DeepSeek-V3.1): REMOVED 2026-11-11
+# (cleanup PR) — known-dead for new accounts (console demands a
+# payment method; free tier dead since Aug/Sep 2026). Its vars were
+# already removed 2026-11-10; the leg entry is now gone too.
+# Do not re-add the leg without freeing a binding slot first.
 # Cohere (rank 17): 1,000 calls/month, EVAL-ONLY, barred from
 # production use; endpoint shape UNVERIFIED (OpenAI compatibility
 # endpoint — verify at deploy).
@@ -225,12 +221,11 @@ LLM_COHERE_MODEL = "command-r7b"
 # to "" and the leg still skips. Do not re-add without freeing a slot.
 LLM_IONET_ENDPOINT = ""
 LLM_IONET_MODEL = ""
-# KNOWN-DEAD (kept, fail fast — ranks 21–22): HF Inference (free
-# credit $0 since 7 Oct 2026); GitHub Models (retired 30 Jul 2026).
-# Vars REMOVED 2026-11-10 to free Workers Free binding slots
-# (64-var cap): the leg code is untouched and falls back to its
-# hardcoded default endpoints via v(), then skips as dead.
-# (No API keys for either leg.)
+# KNOWN-DEAD — REMOVED 2026-11-11 (cleanup PR): HF Inference
+# (free credit $0 since 7 Oct 2026); GitHub Models (retired
+# 30 Jul 2026). Their vars were already removed 2026-11-10;
+# the leg entries are now gone too. Do not re-add either leg
+# without freeing a binding slot first.
 
 # DeepSeek OWN API: NO free tier (prepaid + phone) — NOT a leg.
 # Only a possible PAID fallback (~$1.60/month at this volume) if
