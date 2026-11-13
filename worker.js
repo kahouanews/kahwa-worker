@@ -1032,34 +1032,141 @@ async function callWorkersAI(env, model, item) {
 // messages. Timeout 30 s. Returns { ok: true, text } or
 // { ok: false, status, retryAfter, dailyExhausted, resetAt }.
 // Never throws past the caller.
+// Response-shape classifier for OpenAI-compatible chat completions.
+// Fanar's official schema (api.fanar.qa/openapi.json, read 2026-11-13):
+// ChatCompletionResponse { id, choices[], created, model },
+// ChatCompletionChoice { finish_reason: stop|length|tool_calls|
+// content_filter|function_call, message }, ChatCompletionChoiceMessage
+// { content: string | parts[] | null, role: "assistant" }.
+// The 2026-11-13 Path A probe proved the old code destroyed the
+// evidence: a 200 with an unusable body returned { ok:false,
+// status:200 } and the walker logged only that — choices length,
+// finish_reason, content type/length and any error object were all
+// discarded, so the next diagnosis had to guess between a short
+// reply, an empty body, a gateway shed and a content filter.
+// This classifier names the shape so the failure is diagnosable
+// from the log alone. It never touches the key and never logs
+// reply text (only lengths, types and short error codes).
+// Shapes:
+//   ok             — content is a string passing validChatText
+//   short_reply    — content is a string, 1..9 chars after trim
+//                    (e.g. a bare greeting "Hello!" to a greeting
+//                    prompt — the 19:37:09Z probe failure)
+//   empty_content  — content is "" or whitespace-only
+//   null_content   — content is null (spec-legal per Fanar's schema)
+//   content_parts  — content is an array of parts (spec-legal);
+//                    text parts are joined; an empty join is
+//                    empty_content, a short join is short_reply
+//   empty_choices  — choices missing or an empty array (the
+//                    shared-gateway shed pattern)
+//   no_message     — choices[0] has no message object
+//   error_payload  — HTTP 200 body carries { error: {...} } and no
+//                    usable choice (off-spec; a gateway shed)
+//   reasoning_only — message has reasoning_content but no usable
+//                    content. Fanar's enable_thinking defaults to
+//                    false, needs extra authorization, and the
+//                    field is not in the official response schema —
+//                    recorded if a gateway ever emits it. The
+//                    thinking text is NEVER used as the answer.
+//   bad_json       — body is not a JSON object, or content is a
+//                    non-string, non-array, non-null value
+function extractChatText(data) {
+  if (!data || typeof data !== "object" || Array.isArray(data)) {
+    return { shape: "bad_json", text: null, finishReason: null, choices: 0, contentLen: null };
+  }
+  if (data.error && typeof data.error === "object") {
+    return { shape: "error_payload", text: null, finishReason: null,
+      choices: Array.isArray(data.choices) ? data.choices.length : 0, contentLen: null,
+      errorCode: String(data.error.code || "").slice(0, 80) };
+  }
+  const choices = data.choices;
+  if (!Array.isArray(choices) || choices.length === 0) {
+    return { shape: "empty_choices", text: null, finishReason: null, choices: 0, contentLen: null };
+  }
+  const first = choices[0] || {};
+  const finishReason = typeof first.finish_reason === "string" ? first.finish_reason : null;
+  const msg = first.message;
+  if (!msg || typeof msg !== "object") {
+    return { shape: "no_message", text: null, finishReason, choices: choices.length, contentLen: null };
+  }
+  const hasReasoning = typeof msg.reasoning_content === "string" && msg.reasoning_content.trim() !== "";
+  const content = msg.content;
+  if (Array.isArray(content)) {
+    const joined = content.map((p) => (p && typeof p.text === "string" ? p.text : "")).join("");
+    if (validChatText(joined)) {
+      // Parts form accepted (spec-legal); a successful join is just ok.
+      return { shape: "ok", text: joined.trim(), finishReason, choices: choices.length, contentLen: joined.trim().length };
+    }
+    if (joined.trim() === "") {
+      return { shape: hasReasoning ? "reasoning_only" : "empty_content", text: null, finishReason, choices: choices.length, contentLen: 0 };
+    }
+    return { shape: "short_reply", text: null, finishReason, choices: choices.length, contentLen: joined.trim().length };
+  }
+  if (content === null || content === undefined) {
+    return { shape: hasReasoning ? "reasoning_only" : "null_content", text: null, finishReason, choices: choices.length, contentLen: 0 };
+  }
+  if (typeof content !== "string") {
+    return { shape: "bad_json", text: null, finishReason, choices: choices.length, contentLen: null };
+  }
+  const trimmed = content.trim();
+  if (validChatText(content)) {
+    return { shape: "ok", text: trimmed, finishReason, choices: choices.length, contentLen: trimmed.length };
+  }
+  if (trimmed === "") {
+    return { shape: "empty_content", text: null, finishReason, choices: choices.length, contentLen: 0 };
+  }
+  return { shape: "short_reply", text: null, finishReason, choices: choices.length, contentLen: trimmed.length };
+}
+
+// Transient gateway shapes worth exactly ONE immediate retry: a
+// shed/empty 200 usually succeeds on the next call (the same pattern
+// the empty-200 postmortems document for free shared endpoints).
+// Content shapes (short/empty/null) are NOT retried — the model
+// will answer the same way again.
+const CHAT_RAW_RETRY_SHAPES = new Set(["empty_choices", "error_payload"]);
+
 async function callOpenAIChatRaw(env, endpoint, apiKey, model, messages, maxTokens, temperature) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), LLM_CHAT_TIMEOUT_MS);
   try {
-    const res = await fetch(endpoint, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ model, messages, max_tokens: maxTokens, temperature }),
-      signal: ctrl.signal,
-    });
-    if (!res.ok) {
-      // Failure handling mirrors callOpenAIChat exactly (same headers,
-      // same daily-exhaustion rule, same reset computation).
-      const retryAfter = parseRetryAfter(res.headers.get("retry-after"));
-      const remainingReq = res.headers.get("x-ratelimit-remaining-requests");
-      const dailyExhausted = res.status === 429 && remainingReq !== null && remainingReq.trim() === "0";
-      const resetMs = parseGoDurationMs(res.headers.get("x-ratelimit-reset-requests"));
-      const resetAt = dailyExhausted
-        ? (resetMs > 0 ? Date.now() + resetMs : nextMidnightUtcMs(Date.now()))
-        : 0;
-      log("llm_chat_error", { status: res.status, dailyExhausted });
-      return { ok: false, status: res.status, retryAfter, dailyExhausted, resetAt };
+    // One bounded retry, only for transient gateway shapes: a shed
+    // 200 (empty choices / error payload) usually succeeds on the
+    // next call. HTTP errors (!res.ok) are NOT retried here — the
+    // walker's breaker owns those — and neither are content shapes.
+    let last = { ok: false, status: 200, badShape: "empty_choices" };
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const res = await fetch(endpoint, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ model, messages, max_tokens: maxTokens, temperature }),
+        signal: ctrl.signal,
+      });
+      if (!res.ok) {
+        // Failure handling mirrors callOpenAIChat exactly (same headers,
+        // same daily-exhaustion rule, same reset computation).
+        const retryAfter = parseRetryAfter(res.headers.get("retry-after"));
+        const remainingReq = res.headers.get("x-ratelimit-remaining-requests");
+        const dailyExhausted = res.status === 429 && remainingReq !== null && remainingReq.trim() === "0";
+        const resetMs = parseGoDurationMs(res.headers.get("x-ratelimit-reset-requests"));
+        const resetAt = dailyExhausted
+          ? (resetMs > 0 ? Date.now() + resetMs : nextMidnightUtcMs(Date.now()))
+          : 0;
+        log("llm_chat_error", { status: res.status, dailyExhausted });
+        return { ok: false, status: res.status, retryAfter, dailyExhausted, resetAt };
+      }
+      const data = await res.json();
+      const parsed = extractChatText(data);
+      if (parsed.shape === "ok") {
+        return { ok: true, text: parsed.text };
+      }
+      last = { ok: false, status: 200, badShape: parsed.shape,
+        finishReason: parsed.finishReason, choices: parsed.choices,
+        contentLen: parsed.contentLen,
+        ...(parsed.errorCode ? { errorCode: parsed.errorCode } : {}) };
+      if (attempt === 0 && CHAT_RAW_RETRY_SHAPES.has(parsed.shape)) continue;
+      return last;
     }
-    const data = await res.json();
-    const text = data?.choices?.[0]?.message?.content;
-    return validChatText(text)
-      ? { ok: true, text }
-      : { ok: false, status: 200 };
+    return last;
   } catch {
     return { ok: false, status: 0 };
   } finally {
@@ -1269,13 +1376,27 @@ async function callLLMChat(env, messages, opts) {
     }
     breakers[leg.id] = { failures, openUntil };
     dirty = true;
+    if (res.status === 200 && res.badShape) {
+      // DIAGNOSABILITY (2026-11-13, Fanar Path A probe): the old code
+      // logged only status 200 here, so a short reply, an empty body,
+      // a gateway shed and a content filter were indistinguishable in
+      // Workers Logs. The shape is logged (never reply text, never
+      // the key) and carried into the 502 legs array below, so the
+      // next probe names the failure instead of guessing it.
+      log("llm_chat_badshape", { leg: leg.id, shape: res.badShape,
+        finishReason: res.finishReason || null, choices: res.choices ?? null,
+        contentLen: res.contentLen ?? null,
+        ...(res.errorCode ? { errorCode: res.errorCode } : {}) });
+    }
     log("llm_chat_fail", { leg: leg.id, status: res.status || 0, failures, openUntil });
     const reason = res.dailyExhausted
       ? "http 429 daily quota exhausted"
       : res.status === 0
         ? "timeout/no response (30s)"
         : res.status === 200
-          ? "empty/invalid response"
+          ? (res.badShape
+            ? `badshape ${res.badShape}` + (res.contentLen !== undefined && res.contentLen !== null ? ` (len ${res.contentLen})` : "") + (res.finishReason ? ` (finish_reason ${res.finishReason})` : "") + (res.errorCode ? ` [${res.errorCode}]` : "")
+            : "empty/invalid response")
           : res.status
             ? "http " + res.status
             : "invalid response text";
