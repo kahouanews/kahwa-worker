@@ -2549,14 +2549,37 @@ function glueAuth(request, env) {
   return { ok: true };
 }
 
-function parseSlotParams(url) {
+function parseSlotParams(url, nowMs = Date.now()) {
   // date = Algiers date of the slot (GLUE.md §1.2), slot 1..SLOT_COUNT,
   // page is REQUIRED and is the GLUE page name (news|sports|haya).
   // Slots are per-page now: any page may use any slot number — there
   // is no fixed page-per-slot table to validate against. The returned
   // page is the GLUE name (callers that need the Worker's internal
   // category use pageToCategory()).
-  const date = url.searchParams.get("date") || "";
+  //
+  // Date resolution (cron-job.org offers NO date variable — only
+  // %cjo:unixtime% and %cjo:uuid4% — so the 24 check jobs cannot pass
+  // a hardcoded date; GLUE.md §3.3):
+  //   1. explicit `date=YYYY-MM-DD` wins when present and valid;
+  //   2. else `ts=<unix timestamp>` — seconds, as %cjo:unixtime%
+  //      emits (milliseconds accepted too) — converted to the
+  //      ALGIERS date of that instant;
+  //   3. else today's Algiers date (check jobs fire at slot time
+  //      +30 min, always for today's slot).
+  // A bad explicit date or a bad ts is still a 400 — a wrong date
+  // must fail loudly, never silently resolve to the wrong slot.
+  const rawDate = url.searchParams.get("date") || "";
+  const rawTs = url.searchParams.get("ts");
+  let date = rawDate;
+  if (!date && rawTs !== null && rawTs !== "") {
+    const ts = Number(rawTs);
+    if (!Number.isFinite(ts) || ts <= 0) return { ok: false, error: "ts must be a unix timestamp" };
+    // %cjo:unixtime% is seconds; accept milliseconds too (>= 1e12
+    // cannot be seconds before year 33658, so it must be ms).
+    const ms = ts >= 1e12 ? ts : ts * 1000;
+    date = algiersDate(new Date(ms));
+  }
+  if (!date) date = algiersDate(new Date(nowMs));
   const slot = Number(url.searchParams.get("slot"));
   const page = (url.searchParams.get("page") || "").toLowerCase();
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return { ok: false, error: "date must be YYYY-MM-DD" };
