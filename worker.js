@@ -447,14 +447,15 @@ async function fetchFeed(feed) {
 //   deploy — Google renames models; a 404 moves to the next leg).
 //   InfraOne (community check) logged 7,726 successes vs 5,366
 //   failures on Gemini (mostly 429/503) — the breaker matters.
-//   Rank 2 — NVIDIA NIM (EXISTING connected leg, NOT a candidate):
+//   Rank 26 (was 2) — NVIDIA NIM (EXISTING connected leg, NOT a candidate):
 //   secret NVIDIA_API_KEY already exists in ALL THREE repos and
 //   the NIM lane is wired into the project's lane_proxy.py
 //   (nvidia-ds, nvidia-mistral, nvidia-glm, nvidia-kimi; HANDOVER
 //   2026-11-05 + INFISICAL-SYNC-DESIGN.md). The account was opened
 //   with a phone (SMS) before, so the phone barrier is already
-//   passed. IMMEDIATE BRIDGE / FIRST FAILOVER — but NEVER the named
-//   production primary (Trial Terms ban production twice).
+//   passed. Was the IMMEDIATE BRIDGE / FIRST FAILOVER; DEMOTED 2026-11-13
+//   to rank 26 (last-resort, llm-chain audit) — Trial Terms ban production
+//   twice (§1.2/§1.4), so it fires only after every other leg fails.
 //   KEY VALIDITY UNVERIFIED — probe needs the key value (in GitHub
 //   secrets / vault; do NOT attempt to read it). Standing rule:
 //   the whole project must be on tffhjhfxdguu@gmail.com, so if the
@@ -550,8 +551,9 @@ async function fetchFeed(feed) {
 //   Rank 16 — SambaNova (DeepSeek-V3.1): REMOVED 2026-11-11
 //   (cleanup PR) — known-dead (402 / free tier dead since
 //   Aug/Sep 2026); its vars were already removed 2026-11-10.
-//   Rank 17 — Cohere (1,000 calls/month, EVAL-ONLY, barred from
-//   production use; endpoint shape UNVERIFIED — the OpenAI
+//   Rank 27 (was 17) — Cohere (1,000 calls/month, EVAL-ONLY, barred from
+//   production use — DEMOTED 2026-11-13 to last-resort, llm-chain audit;
+//   endpoint shape UNVERIFIED — the OpenAI
 //   compatibility endpoint is used, verify at deploy). Secret
 //   COHERE_API_KEY.
 //   Rank 18 — BeatAPI (limited-time, 1 RPM; no community report).
@@ -644,24 +646,8 @@ function llmLegs(env) {
     { id: "fanar", rank: 2, status: "test-first", kind: "openai", testFlag: "FANAR_TEST_ENABLED",
       endpoint: v("LLM_FANAR_ENDPOINT", "https://api.fanar.qa/v1/chat/completions"),
       model: v("LLM_FANAR_MODEL", "Fanar-C-2-27B"), key: env.FANAR_API_KEY, maxPromptChars: 4000 },
-    // EXISTING connected leg (not a candidate): secret NVIDIA_API_KEY
-    // already in all 3 repos; lane wired in lane_proxy.py
-    // (nvidia-ds, nvidia-mistral, nvidia-glm, nvidia-kimi). IMMEDIATE
-    // BRIDGE / FIRST FAILOVER — but NEVER the named production
-    // primary (Trial Terms ban production twice). KEY VALIDITY
-    // UNVERIFIED — probe needs the key value (in GitHub secrets /
-    // vault; do NOT attempt to read it). If the working key is
-    // momomani1995's, migrate it to tffhjhfxdguu@gmail.com (whole
-    // project must be on tffh). Reported ceiling 40 RPM / 10,000 RPD
-    // — NVIDIA publishes no limit table: a ceiling, not a guarantee.
-    // Lane health (research 2026-11-08): nvidia-ds alive, nvidia-glm
-    // alive ONLY on glm-5.3-flash, nvidia-mistral alive (Large 4),
-    // nvidia-kimi DEAD. Fix nvidia-glm to glm-5.3-flash and drop /
-    // re-point nvidia-kimi in lane_proxy.py — the Worker leg calls
-    // V4.1 Flash directly and is unaffected.
-    { id: "nim", rank: 3, status: "proven", kind: "openai",
-      endpoint: v("LLM_NIM_ENDPOINT", "https://integrate.api.nvidia.com/v1/chat/completions"),
-      model: v("LLM_NIM_MODEL", "deepseek-ai/deepseek-v4.1-flash"), key: env.NIM_API_KEY },
+    // Rank 3 (NIM) — DEMOTED 2026-11-13 to rank 26 (last-resort, llm-chain audit:
+    // NVIDIA API Trial Terms §1.2/§1.4 bar production use). Entry moved to the bottom.
     { id: "zai", rank: 4, status: "test-first", kind: "openai", testFlag: "ZAI_TEST_ENABLED",
       endpoint: v("LLM_ZAI_ENDPOINT", "https://api.z.ai/api/paas/v4/chat/completions"),
       model: v("LLM_ZAI_MODEL", "glm-4.7-flash"), key: env.ZAI_API_KEY },
@@ -730,9 +716,8 @@ function llmLegs(env) {
     // REMOVED 2026-11-11 (cleanup PR): rank 18 SambaNova — known-dead
     // (402 / free tier dead since Aug/Sep 2026); its vars were already
     // removed 2026-11-10. Ranks are not renumbered.
-    { id: "cohere", rank: 19, status: "legacy", kind: "openai",
-      endpoint: v("LLM_COHERE_ENDPOINT", "https://api.cohere.com/compatibility/v1/chat/completions"),
-      model: v("LLM_COHERE_MODEL", "command-r7b"), key: env.COHERE_API_KEY },
+    // Rank 19 (Cohere) — DEMOTED 2026-11-13 to rank 27 (last-resort, llm-chain audit:
+    // trial keys are evaluation-only, barred from production/commercial use). Entry moved below.
     { id: "beatapi", rank: 20, status: "legacy", kind: "openai",
       endpoint: v("LLM_BEATAPI_ENDPOINT", ""),
       model: v("LLM_BEATAPI_MODEL", ""), key: env.BEATAPI_API_KEY },
@@ -756,6 +741,36 @@ function llmLegs(env) {
     { id: "bazaarlink", rank: 25, status: "proven", kind: "openai",
       endpoint: v("LLM_BAZAARLINK_ENDPOINT", "https://api.bazaarlink.ai/v1/chat/completions"),
       model: v("LLM_BAZAARLINK_MODEL", "qwen/qwen3.7-flash"), key: env.BAZAARLINK_API_KEY },
+    // DEMOTED 2026-11-13 (llm-chain audit) to rank 26, last-resort: NVIDIA API Trial Terms
+    // §1.2/§1.4 bar production use ("for limited trial purposes only and without use of the
+    // API Service or Generated Content in production"). Fires only after every other leg fails.
+    // NIM_API_KEY is NOT set on the Worker today, so the leg skips until a key + slot exist.
+    // Keep/drop is an owner decision — kept per the never-delete rule. Rank 3 now vacant.
+    // EXISTING connected leg (not a candidate): secret NVIDIA_API_KEY
+    // already in all 3 repos; lane wired in lane_proxy.py
+    // (nvidia-ds, nvidia-mistral, nvidia-glm, nvidia-kimi). Was the IMMEDIATE
+    // BRIDGE / FIRST FAILOVER; DEMOTED 2026-11-13 to rank 26 (last-resort) —
+    // Trial Terms ban production twice. KEY VALIDITY
+    // UNVERIFIED — probe needs the key value (in GitHub secrets /
+    // vault; do NOT attempt to read it). If the working key is
+    // momomani1995's, migrate it to tffhjhfxdguu@gmail.com (whole
+    // project must be on tffh). Reported ceiling 40 RPM / 10,000 RPD
+    // — NVIDIA publishes no limit table: a ceiling, not a guarantee.
+    // Lane health (research 2026-11-08): nvidia-ds alive, nvidia-glm
+    // alive ONLY on glm-5.3-flash, nvidia-mistral alive (Large 4),
+    // nvidia-kimi DEAD. Fix nvidia-glm to glm-5.3-flash and drop /
+    // re-point nvidia-kimi in lane_proxy.py — the Worker leg calls
+    // V4.1 Flash directly and is unaffected.
+    { id: "nim", rank: 26, status: "legacy", kind: "openai",
+      endpoint: v("LLM_NIM_ENDPOINT", "https://integrate.api.nvidia.com/v1/chat/completions"),
+      model: v("LLM_NIM_MODEL", "deepseek-ai/deepseek-v4.1-flash"), key: env.NIM_API_KEY },
+    // DEMOTED 2026-11-13 (llm-chain audit) to rank 27, last-resort: Cohere trial keys
+    // (1,000 calls/month) are "not permitted to be used for production or commercial purposes"
+    // (evaluation only). Fires only after every other leg fails. COHERE_API_KEY is NOT set on
+    // the Worker today, so the leg skips. Keep/drop is an owner decision. Rank 19 now vacant.
+    { id: "cohere", rank: 27, status: "legacy", kind: "openai",
+      endpoint: v("LLM_COHERE_ENDPOINT", "https://api.cohere.com/compatibility/v1/chat/completions"),
+      model: v("LLM_COHERE_MODEL", "command-r7b"), key: env.COHERE_API_KEY },
   ];
 }
 
