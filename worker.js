@@ -633,9 +633,17 @@ function llmLegs(env) {
     // Base https://api.fanar.qa/v1. Secret FANAR_API_KEY.
     // Endpoint/model are vars with hardcoded defaults (no new
     // vars — Workers Free 64-var cap).
+    // maxPromptChars (2026-11-12, Sports pipeline #39): Fanar
+    // answered HTTP 413 to the morning-select /chat prompt
+    // (thousands of tokens). No published Fanar request-size limit
+    // was found, so the cap is conservative: slot prompts are
+    // < ~1,000 chars and Fanar takes those; above the cap the
+    // /chat walker SKIPS Fanar (never truncates — truncating a
+    // brain prompt that demands ONLY JSON would corrupt the
+    // reply) and the next leg serves the prompt.
     { id: "fanar", rank: 2, status: "test-first", kind: "openai", testFlag: "FANAR_TEST_ENABLED",
       endpoint: v("LLM_FANAR_ENDPOINT", "https://api.fanar.qa/v1/chat/completions"),
-      model: v("LLM_FANAR_MODEL", "Fanar-C-2-27B"), key: env.FANAR_API_KEY },
+      model: v("LLM_FANAR_MODEL", "Fanar-C-2-27B"), key: env.FANAR_API_KEY, maxPromptChars: 4000 },
     // EXISTING connected leg (not a candidate): secret NVIDIA_API_KEY
     // already in all 3 repos; lane wired in lane_proxy.py
     // (nvidia-ds, nvidia-mistral, nvidia-glm, nvidia-kimi). IMMEDIATE
@@ -1171,6 +1179,9 @@ async function callLLMChat(env, messages, opts) {
   const startIdx = startId ? Math.max(0, legs.findIndex((l) => l.id === startId)) : 0;
   const attempts = [];
   const why = (s) => String(s || "").slice(0, 120);
+  // Total caller-prompt size, once: legs with maxPromptChars
+  // (Fanar — 413 guard, see the leg entry) skip above their cap.
+  const promptChars = messages.reduce((n, m) => n + (m.content || "").length, 0);
 
   for (let i = startIdx; i < legs.length; i++) {
     const leg = legs[i];
@@ -1212,6 +1223,11 @@ async function callLLMChat(env, messages, opts) {
       attempts.push({ id: leg.id, outcome: "skip", reason: why("breaker OPEN until " + new Date(br.openUntil).toISOString()) });
       continue;
     }
+    if (leg.maxPromptChars && promptChars > leg.maxPromptChars) {
+      log("llm_chat_skip", { leg: leg.id, reason: "prompt too large", promptChars, maxPromptChars: leg.maxPromptChars });
+      attempts.push({ id: leg.id, outcome: "skip", reason: why(`prompt too large for ${leg.id} (${promptChars} chars > ${leg.maxPromptChars})`) });
+      continue;
+    }
 
     let res;
     try {
@@ -1227,6 +1243,17 @@ async function callLLMChat(env, messages, opts) {
       if (dirty) await saveBreakers(env, breakers);
       log("llm_chat_ok", { leg: leg.id });
       return { text: res.text, leg: leg.id };
+    }
+    if (res.status === 413) {
+      // 413 = THIS prompt is too large for this leg, not leg
+      // ill-health: it must not count toward the breaker, or a few
+      // large /chat prompts would disable the leg for the small slot
+      // prompts too (the breakers KV key is shared with callLLM).
+      // The prompt-size skip above should prevent this; a 413 that
+      // still arrives is reported distinctly in the 502 legs array.
+      log("llm_chat_fail", { leg: leg.id, status: 413 });
+      attempts.push({ id: leg.id, outcome: "fail", status: 413, reason: "http 413 prompt too large for leg" });
+      continue;
     }
     // Failure: record it, open the breaker per the rule, move on.
     const prev = breakers[leg.id] || { failures: 0, openUntil: 0 };
