@@ -34,11 +34,12 @@ WORKER_ENABLED = "true"        # "false" = Worker does nothing at all (second ki
 HAYA_POST_ENABLED = "true"    # "false" = Haya (tech) slots are CHECK-ONLY: the Worker never posts for Haya (GLUE.md §1.2 — no verified Haya publish step). Flip to "true" only when a Haya publish step is confirmed and the owner approves.
 
 # CAPACITY (vs schedule — see worker.js CAPACITY note):
-# The scheduled rate is 8 slots/day per page via CircleCI (24 full
-# posts/day). The Worker text leg can post far beyond that via
-# POST /burst — these two vars bound it. Defaults = the safe
-# scheduled rate; raise ONLY deliberately, with measurement.
-DAILY_TEXT_CAP_PER_PAGE = "8"   # max Worker text posts per page per day (all legs: slots + burst)
+# The scheduled rate is 12 slots/day per page (8 full posts via
+# CircleCI + 4 Worker-only text extras; 36 posts/day total). The
+# Worker text leg can post far beyond that via POST /burst — these
+# two vars bound it. Defaults = the scheduled rate; raise ONLY
+# deliberately, with measurement.
+DAILY_TEXT_CAP_PER_PAGE = "12"  # max Worker text posts per page per day (burst leg enforces it; slots are capped structurally at 12 by their KV keys)
 BURST_MAX_PER_CALL = "2"        # max posts per /burst call (CPU: ~2–4 ms per post of a 10 ms cap)
 
 # LLM legs — FIXED ordered chain in worker.js (llmLegs), BEST→WEAKEST,
@@ -312,19 +313,21 @@ FB_PAGE_ID_TECH = "REPLACE_WITH_TECH_PAGE_ID"
 # `npx wrangler deploy` is NOT needed for secrets (they apply live).
 
 # --- Cron triggers (1 of the 5 free-tier max) -------------------------
-# All times UTC. Slot N starts at 07:00 + (N-1)*2 h (S1 07:00 ...
-# S8 21:00) = 08:00–22:00 CET (GLUE.md §1.2). Slots are PER PAGE:
-# every page runs all 8 slots at the same times, so each trigger
-# covers all 3 pages for its slot time (worker.js scheduled() loops
-# PAGES). Typical cost per invocation is ~0.1 ms per page (KV dedup
-# short-circuit); only pages CircleCI actually missed do the
-# expensive feed+LLM+post path.
+# All times UTC. CircleCI slots S1–S8 start at 07:00 + (N-1)*2 h
+# (S1 07:00 ... S8 21:00) = 08:00–22:00 CET (GLUE.md §1.2).
+# Worker-only extra slots S9–S12 start at 08:00, 12:00, 16:00,
+# 20:00 UTC. Slots are PER PAGE: every page runs all 12 slots at
+# the same times, so each trigger covers all 3 pages for its slot
+# time (worker.js scheduled() loops PAGES). Typical cost per
+# invocation is ~0.1 ms per page (KV dedup short-circuit); only
+# pages CircleCI actually missed do the expensive feed+LLM+post
+# path.
 #   T1  "30 7,9,11,13,15,17,19,21 * * *"
-#                               T+30 backup check for each slot:
-#                               CircleCI claims at :00 and finishes
-#                               ~:05–:07, so at :30 the run is done
-#                               (or clearly missed) and KV has
-#                               propagated. Checking at :10 was a
+#                               T+30 backup check for each CircleCI
+#                               slot: CircleCI claims at :00 and
+#                               finishes ~:05–:07, so at :30 the run
+#                               is done (or clearly missed) and KV
+#                               has propagated. Checking at :10 was a
 #                               race (a healthy run is mid-flight).
 #   T2  "30 8,10,12,14,16,18,20,22 * * *"
 #                               T+90 retry sweep for each slot
@@ -336,9 +339,11 @@ FB_PAGE_ID_TECH = "REPLACE_WITH_TECH_PAGE_ID"
 # 2026-11-10: T1+T2+T3 merged into one trigger "30 * * * *" (goalbot
 # consolidated move, Option A — the tffh account is at its 5-cron
 # free-tier cap). worker.js scheduled() routes on scheduledTime
-# (minute 30 + hour parity), NOT on the cron string, so the single
-# trigger covers all three branches: 05:30 healthCheck, odd :30
-# T+30 runSlot, even :30 T+90 sweep; other :30s log
+# (minute 30), NOT on the cron string, so the single trigger covers
+# all branches: 05:30 healthCheck, and every :30 07:00–22:00 both
+# the T+30 check and the T+90 sweep (the old odd/even hour-parity
+# routing was removed 2026-11-14 when slots 9–12 made every hour
+# both a fresh hour and a sweep hour); other :30s log
 # scheduled_ignored. Do NOT add a second trigger here without
 # checking the account-wide cron budget first (5 max on Free).
 [triggers]
@@ -350,8 +355,8 @@ crons = [
 # Create first: npx wrangler kv namespace create KAHWA_STATE
 # Then paste the returned id below (and the preview_id for local dev).
 # Free tier (verify at deploy on the Cloudflare dashboard): 100,000
-# reads/day, 1,000 writes/day. This Worker does ~1,400 reads/day
-# (/health reads 24 slot keys every 30 min) and ~100 writes/day —
+# reads/day, 1,000 writes/day. This Worker does ~2,000 reads/day
+# (/health reads 36 slot keys every 30 min) and ~150 writes/day —
 # far inside the allowance. Burst traffic adds ~4 KV ops per post.
 # Slot keys use the GLUE contract format slot:<page>:<YYYY-MM-DD>:<N>
 # (e.g. slot:news:2026-11-08:3) — see worker.js / GLUE.md §4.1.
