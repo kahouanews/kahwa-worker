@@ -210,7 +210,7 @@ LLM_DAHL_MODEL = "zai-org/GLM-5.3-Flash"
 # 429'd on the shared pool in the 00:00 test (transient); the leg
 # falls through on failure. Model is a var; empty = skipped.
 LLM_OPENROUTER_ENDPOINT = "https://openrouter.ai/api/v1/chat/completions"
-LLM_OPENROUTER_MODEL = "google/gemma-4-31b-it:free"
+LLM_OPENROUTER_MODEL = "openrouter/free"
 # SambaNova (rank 16, DeepSeek-V3.1): REMOVED 2026-11-11
 # (cleanup PR) — known-dead for new accounts (console demands a
 # payment method; free tier dead since Aug/Sep 2026). Its vars were

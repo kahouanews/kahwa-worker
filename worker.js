@@ -802,9 +802,7 @@ function llmLegs(env) {
       endpoint: v("LLM_OVH_ENDPOINT", "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1/chat/completions"),
       model: v("LLM_OVH_MODEL", "Qwen3.8-27B"), key: env.OVH_API_KEY || "" },
     // --- OLD legs (legacy last-resort) ---
-    { id: "mistral", rank: 12, status: "legacy", kind: "openai",
-      endpoint: v("LLM_MISTRAL_ENDPOINT", "https://api.mistral.ai/v1/chat/completions"),
-      model: v("LLM_MISTRAL_MODEL", "ministral-8b-latest"), key: env.MISTRAL_API_KEY },
+    // REMOVED 2026-11-14 (dormant-legs package, approved by Momo): rank 12 Mistral — legacy last-resort leg, key expires 2026-12-01, no verified free tier path. Ranks are not renumbered.
     { id: "llm7", rank: 13, status: "legacy", kind: "openai",
       endpoint: v("LLM_LLM7_ENDPOINT", "https://api.llm7.io/v1/chat/completions"),
       model: v("LLM_LLM7_MODEL", ""), key: env.LLM7_API_KEY },
@@ -825,14 +823,12 @@ function llmLegs(env) {
     // removed 2026-11-10. Ranks are not renumbered.
     // Rank 19 (Cohere) — DEMOTED 2026-11-13 to rank 27 (last-resort, llm-chain audit:
     // trial keys are evaluation-only, barred from production/commercial use). Entry moved below.
-    { id: "beatapi", rank: 20, status: "legacy", kind: "openai",
-      endpoint: v("LLM_BEATAPI_ENDPOINT", ""),
-      model: v("LLM_BEATAPI_MODEL", ""), key: env.BEATAPI_API_KEY },
+    // REMOVED 2026-11-14 (dormant-legs package, approved by Momo): rank 20 BeatAPI — limited-time, 1 RPM, no key, empty endpoint/model. Ranks are not renumbered.
     // REMOVED 2026-11-11 (hopeless-legs PR): rank 21 io.net —
     // no verified free tier (official page publishes no free
     // amount; do NOT attach a payment method). Its vars were
     // removed with the leg. Ranks are not renumbered.
-    { id: "manus", rank: 22, status: "legacy", kind: "none" },
+    // REMOVED 2026-11-14 (dormant-legs package, approved by Momo): rank 22 Manus — kind "none", no call shape. Ranks are not renumbered.
     // REMOVED 2026-11-11 (cleanup PR): ranks 23 HF Inference (free
     // credit $0 since 7 Oct 2026) and 24 GitHub Models (retired
     // 30 Jul 2026) — both known-dead; their vars were already
@@ -871,13 +867,7 @@ function llmLegs(env) {
     { id: "nim", rank: 26, status: "legacy", kind: "openai",
       endpoint: v("LLM_NIM_ENDPOINT", "https://integrate.api.nvidia.com/v1/chat/completions"),
       model: v("LLM_NIM_MODEL", "deepseek-ai/deepseek-v4.1-flash"), key: env.NIM_API_KEY },
-    // DEMOTED 2026-11-13 (llm-chain audit) to rank 27, last-resort: Cohere trial keys
-    // (1,000 calls/month) are "not permitted to be used for production or commercial purposes"
-    // (evaluation only). Fires only after every other leg fails. COHERE_API_KEY is NOT set on
-    // the Worker today, so the leg skips. Keep/drop is an owner decision. Rank 19 now vacant.
-    { id: "cohere", rank: 27, status: "legacy", kind: "openai",
-      endpoint: v("LLM_COHERE_ENDPOINT", "https://api.cohere.com/compatibility/v1/chat/completions"),
-      model: v("LLM_COHERE_MODEL", "command-r7b"), key: env.COHERE_API_KEY },
+    // REMOVED 2026-11-14 (dormant-legs package, approved by Momo): rank 27 Cohere — trial terms bar production/commercial use; key kept in CircleCI/repos for evaluation only. Ranks are not renumbered.
   ];
 }
 
@@ -1642,12 +1632,12 @@ async function postToFacebook(env, category, message) {
 // Reason (2026-11-09): the Worker already has 61 variables and the
 // Free plan caps at 64 per Worker — 7 separate webhook secrets
 // would make 68 and Cloudflare refuses the deploy. One JSON secret
-// holds all 7 and costs a single slot (62/64). The JSON keys are:
-// ottokit, latenode, albato_news, albato_sports, albato_haya,
-// pipedream, ifttt. FastHook is deliberately NOT in the JSON (its
+// holds all 5 and costs a single slot (62/64). The JSON keys are:
+// latenode, albato_news, albato_sports, albato_haya, ifttt.
+// FastHook is deliberately NOT in the JSON (its
 // Page token is a placeholder and its workflow is a Draft — its leg
 // stays unwired until a real token exists). A malformed JSON parses
-// to {} (all 7 legs skipped, logged) — the other legs still work.
+// to {} (all 5 legs skipped, logged) — the other legs still work.
 // Individual env vars (e.g. OTTOKIT_WEBHOOK_URL) are still honoured
 // as a fallback if present.
 function schedWebhooks(env) {
@@ -1732,16 +1722,7 @@ function schedulerLegs(env) {
     // built against the Worker's original webhook shape).
     { id: "activepieces", rank: 4, status: "proven", kind: "webhook", payload: "legacy",
       webhookUrl: env.ACTIVEPIECES_WEBHOOK_URL || "" },
-    // Rank 5 — OttoKit (added 2026-11-09): Free, 250 tasks/mo, 20
-    // workflows, native Facebook Pages (Create Post/Upload Photo/
-    // Video). Webhook trigger "Catch Webhook" on Free. KEY: the
-    // action supports a DYNAMIC page (Map switch) — ONE workflow
-    // covers all 3 pages (page_id from the payload). Payload:
-    // kahwa {text, page_id}. Webhook:
-    // https://webhook.ottokit.com/ottokit/bba519c7-e4fe-4b06-be7e-9752c3f744ae
-    // (stored as secret OTTOKIT_WEBHOOK_URL).
-    { id: "ottokit", rank: 5, status: "proven", kind: "webhook", payload: "kahwa",
-      webhookUrl: wh.ottokit || env.OTTOKIT_WEBHOOK_URL || "" },
+    // REMOVED 2026-11-14 (dormant-legs package, approved by Momo): rank 5 OttoKit — Free is 250 tasks/mo, account never opened. Ranks are not renumbered.
     // Rank 6 — Latenode (added 2026-11-09): Free, 10,000 CPU-sec/mo.
     // Webhook trigger → Facebook Pages "Create Post". KEY: Page
     // DYNAMIC from payload ({{1.body.page_id}}) — ONE scenario
@@ -1776,16 +1757,7 @@ function schedulerLegs(env) {
         sports: wh.albato_sports || env.ALBATO_WEBHOOK_URL_SPORTS || "",
         haya: wh.albato_haya || env.ALBATO_WEBHOOK_URL_HAYA || "",
       } },
-    // Rank 9 — Pipedream (added 2026-11-09): Free, 100 credits/mo.
-    // HTTP trigger → Facebook Pages "Create Post". Page DYNAMIC
-    // from payload (fallback Kahwa News). Payload: kahwa
-    // {text, page_id}. RISK: Pipedream banner says "Workflows and
-    // String are shutting down on March 31, 2027" — this leg dies
-    // then; ranked low on purpose. Webhook:
-    // https://eo8cnz1kto5ieud.m.pipedream.net
-    // (stored as secret PIPEDREAM_WEBHOOK_URL).
-    { id: "pipedream", rank: 9, status: "proven", kind: "webhook", payload: "kahwa",
-      webhookUrl: wh.pipedream || env.PIPEDREAM_WEBHOOK_URL || "" },
+    // REMOVED 2026-11-14 (dormant-legs package, approved by Momo): rank 9 Pipedream — Workflows shut down 2027-03-31, no workflow ever created. Ranks are not renumbered.
     // Rank 10 — IFTTT (added 2026-11-09): Free, 1,000 credits/mo.
     // Webhooks event "kahwa_publish" → Facebook Pages "Create a
     // status message". Filter code parses JSON → post text = the
