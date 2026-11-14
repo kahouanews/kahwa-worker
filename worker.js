@@ -2816,12 +2816,14 @@ async function runSlot(env, page, slot, attempt, dateOverride) {
   }
   const attempts = (slotState?.attempts || 0) + 1;
 
-  // 3b. Haya (tech) slots are CHECK-ONLY for this Worker (GLUE.md
-  // §1.2): Haya Tech has no verified Facebook publish step, so the
-  // Worker must NOT post for it. Recovery of a missed Haya slot is
-  // the sweep re-firing CircleCI — never a Worker post. Flip
-  // HAYA_POST_ENABLED to "true" (wrangler.toml [vars]) only when a
-  // Haya publish step has been confirmed and the owner approves.
+  // 3b. Haya (tech) gate — the SINGLE gate for Haya posting
+  // (GLUE.md §1.2). HAYA_POST_ENABLED "false" = CHECK-ONLY: the
+  // Worker never posts for Haya (no verified Haya publish step).
+  // "true" = the Worker may post/dry-run Haya like any page. The
+  // recovery paths (/slot-check, sweepRecover) no longer duplicate
+  // this skip — they call runSlot and this check decides. Flip the
+  // flag back to "false" (wrangler.toml [vars]) to re-disable Haya
+  // posting everywhere at once.
   if (page === "haya" && (env.HAYA_POST_ENABLED || "false") !== "true") {
     log("slot_skip", { ...base, reason: "haya-no-publish (check-only)" });
     return { ok: false, reason: "haya-no-publish" };
@@ -3087,9 +3089,13 @@ async function reFireCircleCI(env, date, slot, page) {
 async function sweepRecover(env, date, jobs) {
   // Runs AFTER the /sweep response (ctx.waitUntil): CircleCI re-fire
   // first, Worker text backup only if the re-fire fails. Never both
-  // for the same slot. Haya slots get the re-fire only — the Worker
-  // never posts for Haya (GLUE.md §1.2). jobs are {page, slot} pairs
-  // (page = GLUE name).
+  // for the same slot. Haya slots fall through to the same Worker
+  // backup as any page — runSlot step 3b (HAYA_POST_ENABLED) is the
+  // SINGLE gate for Haya posting: "false" = check-only, no backup;
+  // "true" = backup runs. (Before this fix the sweep hardcoded a
+  // Haya skip here, so a missed Haya slot was unrecoverable even
+  // after the flag flipped to "true" — Haya 1-2, 2026-11-14.)
+  // jobs are {page, slot} pairs (page = GLUE name).
   for (const { page, slot } of jobs) {
     // Story-hash check FIRST: if the post is already on the Page
     // (published by a scheduler leg that never marked KV), mark the
@@ -3109,7 +3115,9 @@ async function sweepRecover(env, date, jobs) {
     // Go straight to the Worker backup for them.
     const refired = slot <= CIRCLECI_SLOT_COUNT ? await reFireCircleCI(env, date, slot, page) : false;
     if (refired) continue;
-    if (page === "haya") { log("sweep_haya_no_backup", { date, slot }); continue; }
+    // No per-page skip here: runSlot step 3b (HAYA_POST_ENABLED) is
+    // the single gate for Haya — "false" skips with no record,
+    // "true" runs the backup like any page.
     await runSlot(env, page, slot, "sweep", date);
   }
 }
@@ -3231,10 +3239,12 @@ export default {
         // CircleCI is mid-run: the slot is being handled, do not post.
         return Response.json({ slot: p.slot, date: p.date, page: p.page, status: "already-done", leg: state.leg || null, post_id: null });
       }
-      if (p.page === "haya") {
-        // Haya: check-and-record only — never post (GLUE.md §1.2).
-        return Response.json({ slot: p.slot, date: p.date, page: p.page, status: "backup-skipped-haya-no-publish", leg: null, post_id: null });
-      }
+      // No per-page skip here: runSlot step 3b (HAYA_POST_ENABLED)
+      // is the single gate for Haya — "false" returns haya-no-publish
+      // with no record, "true" runs the backup like any page.
+      // (Before this fix /slot-check hardcoded a Haya refusal, so the
+      // cron-job.org check jobs could never recover a missed Haya
+      // slot even after the flag flipped to "true".)
       // Slow work after the response (5-second rule): runSlot does
       // the feeds + LLM + Facebook post in waitUntil.
       ctx.waitUntil(runSlot(env, p.page, p.slot, "slot-check", p.date));
