@@ -96,6 +96,17 @@ FANAR_TEST_ENABLED = "true"
 # because this file had no such var — `wrangler deploy` deletes live
 # vars not listed here. See also keep_vars at the top of this file.
 VOHO_TEST_ENABLED = "true"
+# SHAPELESS_TEST_ENABLED / HERMOSO_TEST_ENABLED (added 2026-11-14,
+# legs Shapeless rank 5 + Hermoso rank 9, both TEST-FIRST ONLY):
+# "false" until the dry-run proof passes for that leg (far-future
+# 2027 post/draft created + read back + deleted — see
+# shapelessDryRunProbe / hermosoDryRunProbe in worker.js). The
+# connection/page IDs are NOT vars in this file on purpose: the
+# worker is at ~62/64 bindings (Free cap) — the verified IDs live in
+# code (SHAPELESS_CONN_BY_PAGE / HERMOSO_PAGE_BY_PAGE); env vars of
+# the same names override if an operator adds them later.
+SHAPELESS_TEST_ENABLED = "false"
+HERMOSO_TEST_ENABLED = "false"
 # VOHO_API_BASE is the real base URL recorded by the live test
 # 2026-11-11. Channel IDs
 # are vars (public IDs, not secrets) — only Haya has one so far. Buffer channel
@@ -267,6 +278,10 @@ FB_PAGE_ID_TECH = "REPLACE_WITH_TECH_PAGE_ID"
 #   ZAPIER_WEBHOOK_URL   Zapier webhook — scheduler rank 8, micro-emergency
 #   STATUS200_API_KEY    Status 200 Uploads API key — scheduler rank 6, emergency
 #   AMPLI_API_KEY        Ampli API key — scheduler rank 7, emergency
+#   SHAPELESS_KEY        Shapeless API key — scheduler rank 5, TEST-FIRST ONLY
+#                        (used only when SHAPELESS_TEST_ENABLED="true")
+#   HERMOSO_KEY          Hermoso API key — scheduler rank 9, TEST-FIRST ONLY
+#                        (used only when HERMOSO_TEST_ENABLED="true")
 #   GEMINI_API_KEY       Google AI Studio key (free tier) — ranks 0–1, PRODUCTION PRIMARY
 #   ITERACOMPUTE_API_KEY REMOVED 2026-11-11 (hopeless-legs PR) — rank 6, 13-day bridge only
 #   HETZNER_API_KEY      REMOVED 2026-11-11 (hopeless-legs PR) — rank 7, no new keys issued
