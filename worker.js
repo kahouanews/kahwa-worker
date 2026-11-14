@@ -23,6 +23,8 @@
  *      15 min are treated as stale (a leg that crashed mid-run).
  *   3. Fetch at most 2 RSS/JSON feeds for the slot's category
  *      (byte-capped, first fresh item wins; second feed corroborates).
+ *      Item images are extracted for the Voholabs photo path
+ *      (media:content/thumbnail, image enclosure, <img> fallback).
  *   4. Build the Arabic text: one small LLM call; on ANY LLM failure
  *      fall back to a template built from the feed item itself.
  *      Never fail the slot silently.
@@ -356,7 +358,99 @@ function tagContent(block, tag) {
   return m ? cleanText(m[1]) : "";
 }
 
-function parseRssItems(xml) {
+// ------------------------------------------------------------------
+// Feed image extraction — feeds the Voholabs photo path (PR #14).
+// fetchFeed used to extract NO images, so picked.image was always
+// undefined and the photo path never fired in slots. Each parsed
+// item now carries `image` ONLY when a usable image was found;
+// items without one have no `image` key at all, so text-only slots
+// behave exactly as before (postPickedItem forwards
+// picked.image || undefined).
+//
+// Priority, per item: (1) media:content / media:thumbnail with an
+// image type, (2) <enclosure> with an image type (RSS) or an Atom
+// <link rel="enclosure" type="image/...">, (3) the first <img> in
+// the item's description/content HTML as fallback. A candidate is
+// used only if it normalizes to an https URL (see below).
+//
+// Normalization: relative URLs resolve against the feed URL;
+// data: URIs and non-https schemes are dropped. The photo path
+// (callVoholabs) accepts https URLs of at most 2048 chars only —
+// an http URL handed to it would fail closed there AND count as a
+// leg failure toward the scheduler breaker, so it is dropped here
+// and the next candidate (or text-only) wins instead.
+// ------------------------------------------------------------------
+
+const IMAGE_EXT_RE = /\.(?:jpe?g|png|gif|webp|avif|svg)(?:[?#]|$)/i;
+
+function normalizeFeedImage(raw, feedUrl) {
+  if (typeof raw !== "string") return "";
+  const u = decodeEntities(raw.trim());
+  if (!u || u.length > 2048) return "";
+  if (/^data:/i.test(u)) return ""; // data: URIs are never a hosted image
+  let abs;
+  try {
+    abs = new URL(u, feedUrl || undefined).href;
+  } catch {
+    return "";
+  }
+  if (!/^https:\/\/[^/\s]+/i.test(abs) || abs.length > 2048) return "";
+  return abs;
+}
+
+// attr="..." inside one raw tag string, e.g. `<media:content ...>`.
+// The attribute must be preceded by whitespace so `data-type` never
+// matches a lookup for `type`.
+function attrFromTag(tagText, attr) {
+  const m = (tagText || "").match(new RegExp(`(?:^|\\s)${attr}\\s*=\\s*["']([^"']*)["']`, "i"));
+  return m ? m[1] : "";
+}
+
+function extractItemImage(block, feedUrl) {
+  // (1) media:content, then media:thumbnail — an explicit image type
+  // wins; with no type, an image extension (or medium="image") does.
+  // A video media:content is skipped, never taken.
+  for (const tag of ["media:content", "media:thumbnail"]) {
+    for (const m of block.matchAll(new RegExp(`<${tag}\\b[^>]*>`, "gi"))) {
+      const tagText = m[0];
+      const url = attrFromTag(tagText, "url");
+      if (!url) continue;
+      const type = attrFromTag(tagText, "type");
+      const medium = attrFromTag(tagText, "medium");
+      const looksImage = type
+        ? /^image\//i.test(type) || /^image$/i.test(medium)
+        : /^image$/i.test(medium) || IMAGE_EXT_RE.test(url) || tag === "media:thumbnail";
+      if (!looksImage) continue;
+      const img = normalizeFeedImage(url, feedUrl);
+      if (img) return img;
+    }
+  }
+  // (2) RSS <enclosure> with an image type; an Atom <link
+  // rel="enclosure" type="image/..."> carries the same meaning.
+  for (const m of block.matchAll(/<enclosure\b[^>]*>/gi)) {
+    if (!/^image\//i.test(attrFromTag(m[0], "type"))) continue;
+    const img = normalizeFeedImage(attrFromTag(m[0], "url"), feedUrl);
+    if (img) return img;
+  }
+  for (const m of block.matchAll(/<link\b[^>]*>/gi)) {
+    if (attrFromTag(m[0], "rel") !== "enclosure") continue;
+    if (!/^image\//i.test(attrFromTag(m[0], "type"))) continue;
+    const img = normalizeFeedImage(attrFromTag(m[0], "href"), feedUrl);
+    if (img) return img;
+  }
+  // (3) First <img> in the item HTML (usually inside description /
+  // content:encoded). Descriptions arrive CDATA-wrapped or
+  // entity-escaped, so search the decoded block: a literal <img>
+  // survives decoding unchanged, an escaped &lt;img&gt; becomes one.
+  const decoded = decodeEntities(block);
+  for (const m of decoded.matchAll(/<img\b[^>]*>/gi)) {
+    const img = normalizeFeedImage(attrFromTag(m[0], "src") || attrFromTag(m[0], "data-src"), feedUrl);
+    if (img) return img;
+  }
+  return "";
+}
+
+function parseRssItems(xml, feedUrl) {
   const items = [];
   // RSS <item> blocks first, then Atom <entry> blocks.
   const blocks = [...xml.matchAll(/<item>([\s\S]*?)<\/item>/gi)].map((m) => m[1]);
@@ -374,21 +468,34 @@ function parseRssItems(xml) {
     }
     const guid = tagContent(b, "guid") || link || title;
     const desc = tagContent(b, "description") || tagContent(b, "summary") || tagContent(b, "content:encoded") || tagContent(b, "content") || "";
-    items.push({ title, link, guid, description: desc });
+    const item = { title, link, guid, description: desc };
+    // Image, when the item carries a usable one — see
+    // extractItemImage. Items without one have NO `image` key, so
+    // picked.image stays undefined and text-only slots behave
+    // exactly as before.
+    const image = extractItemImage(b, feedUrl);
+    if (image) item.image = image;
+    items.push(item);
   }
   return items;
 }
 
-function parseJsonFeed(text) {
+function parseJsonFeed(text, feedUrl) {
   try {
     const j = JSON.parse(text);
     const arr = Array.isArray(j.items) ? j.items : [];
-    return arr.slice(0, MAX_ITEMS_PER_FEED).map((it) => ({
-      title: cleanText(it.title || ""),
-      link: it.url || it.external_url || "",
-      guid: it.id || it.url || it.title || "",
-      description: cleanText(it.content_text || it.summary || ""),
-    })).filter((it) => it.title);
+    return arr.slice(0, MAX_ITEMS_PER_FEED).map((it) => {
+      const item = {
+        title: cleanText(it.title || ""),
+        link: it.url || it.external_url || "",
+        guid: it.id || it.url || it.title || "",
+        description: cleanText(it.content_text || it.summary || ""),
+      };
+      // JSON Feed `image` / `banner_image`, same normalization as RSS.
+      const image = normalizeFeedImage(it.image || it.banner_image || "", feedUrl);
+      if (image) item.image = image;
+      return item;
+    }).filter((it) => it.title);
   } catch {
     return [];
   }
@@ -397,7 +504,7 @@ function parseJsonFeed(text) {
 async function fetchFeed(feed) {
   const text = await fetchCappedText(feed.url, MAX_FEED_BYTES, FETCH_TIMEOUT_MS);
   if (!text) return [];
-  return feed.type === "json" ? parseJsonFeed(text) : parseRssItems(text);
+  return feed.type === "json" ? parseJsonFeed(text, feed.url) : parseRssItems(text, feed.url);
 }
 
 // ------------------------------------------------------------------
@@ -2475,11 +2582,12 @@ async function postPickedItem(env, page, date, picked, seen, recordKey, base, at
   // failed and the T+90 sweep retries it automatically.
   // Error 368 stops the walk (global pause, no other leg is tried).
   // Photo hook: postPickedItem forwards picked.image when a feed item
-  // carries one. fetchFeed extracts NO images today, so picked.image is
-  // undefined and this passes undefined — behaviour unchanged. When feed
-  // image extraction lands, photo posts start flowing through the
-  // Voholabs leg with no further scheduler change (gated by
-  // VOHO_TEST_ENABLED + PUBLISHING_ENABLED + DRY_RUN as always).
+  // carries one (fetchFeed extracts item images since the
+  // fix/feed-image-extraction PR; items without an image have no
+  // `image` key, so this passes undefined and text-only slots behave
+  // exactly as before). Photo posts flow through the Voholabs leg
+  // with no further scheduler change (gated by VOHO_TEST_ENABLED +
+  // PUBLISHING_ENABLED + DRY_RUN as always).
   const fb = await publishViaScheduler(env, page, category, message, picked.hash, picked.image || undefined);
   if (!fb.ok) {
     if (fb.isBlock) {
