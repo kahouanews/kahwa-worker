@@ -101,8 +101,10 @@ test("probe success: upload + schedule + delete, marker set", async () => {
   const calls = installFetch((url, opts) => {
     if (url.endsWith("/upload-from-url"))
       return jsonRes(201, { id: "media-1", path: "/m/media-1.jpg", status: "ready" });
+    // Live /posts response shape: an ARRAY [{postId, integration}]
+    // (9-step test 2026-11-14 ~00:15 CET, step 5) — NOT {id}.
     if (url.endsWith("/posts") && (opts.method || "GET") === "POST")
-      return jsonRes(201, { id: "post-abc" });
+      return jsonRes(201, [{ postId: "post-abc", integration: "cmw73lbhw054eroivq6270uw0" }]);
     if (url.includes("/posts/post-abc") && opts.method === "DELETE")
       return jsonRes(200, { id: "post-abc", group: "g1" });
     return jsonRes(404, {});
@@ -173,4 +175,26 @@ test("probe with no postId: failed event, no delete, no marker", async () => {
     0,
   );
   assert.equal(kv.get("kahwa:voho_probe_done"), undefined);
+});
+
+test("probe success with object {id} shape still works", async () => {
+  // Regression guard: the old mock shape must keep working too.
+  const { env, kv, puts } = makeEnv();
+  const calls = installFetch((url, opts) => {
+    if (url.endsWith("/upload-from-url"))
+      return jsonRes(201, { id: "media-1", path: "/m/media-1.jpg", status: "ready" });
+    if (url.endsWith("/posts") && (opts.method || "GET") === "POST")
+      return jsonRes(201, { id: "post-xyz" });
+    if (url.includes("/posts/post-xyz") && opts.method === "DELETE")
+      return jsonRes(200, { id: "post-xyz", group: "g1" });
+    return jsonRes(404, {});
+  });
+  const lines = await runProbe(env, "haya", IMAGE);
+  const probe = events(lines, "voho_photo_probe");
+  assert.equal(probe.length, 1);
+  assert.equal(probe[0].postId, "post-xyz");
+  assert.equal(probe[0].deleted, true);
+  assert.equal(kv.get("kahwa:voho_probe_done"), "1");
+  assert.equal(puts.length, 1);
+  assert.equal(calls.length, 3);
 });
