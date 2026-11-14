@@ -16,6 +16,16 @@ name = "kahwa-worker"
 main = "worker.js"
 compatibility_date = "2026-11-07"
 
+# SAFETY NET (incident 2026-11-14): `wrangler deploy` REPLACES plain vars
+# by default — Wrangler deletes every live var not found in this file
+# (Cloudflare docs). That is how VOHO_TEST_ENABLED was silently dropped
+# live (62 -> 61 bindings) by PR #14's Workers Builds auto-deploy. With
+# keep_vars, a future live var forgotten in this file SURVIVES the next
+# deploy instead of being silently deleted. NOTE: this protects vars
+# only — whether it also protects KV/AI bindings is unverified (docs
+# silent); the drift guard still flags any binding mismatch.
+keep_vars = true
+
 # --- Plain-text config (NOT secrets) -----------------------------------
 [vars]
 PUBLISHING_ENABLED = "false"   # master kill switch: "true" only when the owner turns publishing on
@@ -79,9 +89,14 @@ FANAR_TEST_ENABLED = "true"
 # manual). They are used only if all automated legs fail; if all
 # automated legs fail the slot is also retried automatically by the
 # T+90 sweep.
-# VOHO_TEST_ENABLED stays "false" until the Worker-leg live proof
-# passes (same pattern as ZAI_TEST_ENABLED). VOHO_API_BASE is the
-# real base URL recorded by the live test 2026-11-11. Channel IDs
+# VOHO_TEST_ENABLED = "true" (live value, restored 2026-11-14): the
+# Worker-leg live proof passed and the leg is active. It MUST stay in
+# this file: PR #14's auto-deploy dropped it live (62 -> 61 bindings)
+# because this file had no such var — `wrangler deploy` deletes live
+# vars not listed here. See also keep_vars at the top of this file.
+VOHO_TEST_ENABLED = "true"
+# VOHO_API_BASE is the real base URL recorded by the live test
+# 2026-11-11. Channel IDs
 # are vars (public IDs, not secrets) — only Haya has one so far. Buffer channel
 # IDs are vars (public IDs, not secrets) — set them at deploy.
 # WOOP_TEST_ENABLED is "true" — the live API DRAFT test passed
@@ -285,6 +300,18 @@ FB_PAGE_ID_TECH = "REPLACE_WITH_TECH_PAGE_ID"
 #                        never returned by any endpoint. If unset, the
 #                        sweep skips the re-fire and goes straight to
 #                        the Worker backup.
+#   BAZAARLINK_API_KEY   Live secret present in Cloudflare settings but
+#                        previously undocumented in this list (added in
+#                        the 2026-11-14 drift audit). Set via
+#                        `wrangler secret put` — never put the value here.
+#   FANAR_API_KEY        Live secret (tffh production key, rank 2 leg) —
+#                        previously undocumented in this list (added in
+#                        the 2026-11-14 drift audit). Set via
+#                        `wrangler secret put` — never put the value here.
+#   SCHED_WEBHOOKS       Live secret present in Cloudflare settings but
+#                        previously undocumented in this list (added in
+#                        the 2026-11-14 drift audit). Set via
+#                        `wrangler secret put` — never put the value here.
 # Rotate any token the same way: `wrangler secret put <NAME>` then
 # `npx wrangler deploy` is NOT needed for secrets (they apply live).
 
