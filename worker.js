@@ -2159,6 +2159,65 @@ async function vohoUploadImage(base, key, url) {
 // ~2 × FETCH_TIMEOUT_MS (upload + post); the chain budget
 // (SCHED_CHAIN_BUDGET_MS) is checked between legs, so a slow photo
 // leg can only consume the remainder of the chain, never overrun it.
+// Delete a scheduled Voholabs post by id (DELETE {base}/posts/<id>).
+// Proven live 2026-11-14 (9-step API test): 200 {"id", "group"}.
+async function vohoDeletePost(base, key, postId) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
+  try {
+    const res = await fetch(base + "/posts/" + encodeURIComponent(postId), {
+      method: "DELETE",
+      signal: ctrl.signal,
+      headers: { Authorization: key },
+    });
+    return { ok: res.ok, status: res.status };
+  } catch (e) {
+    return { ok: false, code: "network", detail: String(e?.name || e).slice(0, 80) };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Dry-run photo probe: exercise the real Voholabs leg (upload + schedule)
+// once, on a far-future date, then delete the scheduled post immediately.
+// Proves the worker's callVoholabs end-to-end without publishing anything.
+// Runs at most once per 7 days (KV marker kahwa:voho_probe_done).
+// Fail-closed: any failure is logged and the marker is NOT set, so the
+// next photo slot retries. The uploaded media object is left in the
+// Voholabs library (one orphaned test image; the scheduled post — the
+// part that matters — is deleted). The image URL is never logged.
+const VOHO_PROBE_MARKER = "kahwa:voho_probe_done";
+const VOHO_PROBE_DATE_MS = Date.parse("2027-06-01T00:00:00Z");
+async function vohoDryRunPhotoProbe(env, page, imageUrl) {
+  let done = null;
+  try {
+    done = await env.KAHWA_STATE.get(VOHO_PROBE_MARKER);
+  } catch {
+    // KV read failed: probe anyway (the marker is set only on success).
+  }
+  if (done) return;
+  const channelId = env["VOHO_CHANNEL_ID_" + page.toUpperCase()] || "";
+  if (!channelId) {
+    log("voho_photo_probe_skip", { leg: "voholabs", reason: "no channel for page" });
+    return;
+  }
+  const res = await callVoholabs(env, page, "[TEST — Kahwa] photo probe (dry-run, to be deleted)", VOHO_PROBE_DATE_MS, imageUrl);
+  if (!res.ok) {
+    log("voho_photo_probe_failed", { leg: "voholabs", status: res.status || 0, code: res.code || "" });
+    return;
+  }
+  if (!res.postId) {
+    log("voho_photo_probe_failed", { leg: "voholabs", status: 200, code: "no_post_id" });
+    return;
+  }
+  const base = (env.VOHO_API_BASE || "").replace(/\/$/, "");
+  const del = await vohoDeletePost(base, env.VOHO_API_KEY, res.postId);
+  log("voho_photo_probe", { leg: "voholabs", postId: res.postId, deleted: !!del.ok, deleteStatus: del.status || 0 });
+  if (del.ok) {
+    await env.KAHWA_STATE.put(VOHO_PROBE_MARKER, "1", { expirationTtl: 7 * 24 * 3600 }).catch(() => {});
+  }
+}
+
 async function callVoholabs(env, page, message, dueAtMs, mediaUrl) {
   const base = (env.VOHO_API_BASE || "").replace(/\/$/, "");
   const key = env.VOHO_API_KEY;
@@ -2560,6 +2619,14 @@ async function postPickedItem(env, page, date, picked, seen, recordKey, base, at
     // pick this story.
     await env.KAHWA_STATE.put(recordKey, JSON.stringify({ page, status: "dry-run-done", leg: "worker", attempts: attempt, story_hash: picked.hash, updated_utc: now }), { expirationTtl: KV_TTL_SLOT_S }).catch(() => {});
     log("dry_run_post", { ...base, pageIdVar: meta.pageIdVar, corroborated: picked.corroborated, llm: !!llmText, message });
+    // Dry-run photo probe (Voholabs leg proof): a dry-run slot that picks
+    // an item WITH an image exercises the real callVoholabs once
+    // (far-future schedule, post deleted immediately) so the leg is
+    // proven without publishing anything. Runs at most once per 7 days
+    // (KV marker); never blocks the slot; the image URL is never logged.
+    if (picked.image && (env.VOHO_TEST_ENABLED || "false") === "true") {
+      await vohoDryRunPhotoProbe(env, page, picked.image).catch(() => {});
+    }
     return { ok: true, reason: "dry-run", message, llm: !!llmText };
   }
 
