@@ -102,9 +102,11 @@ VOHO_TEST_ENABLED = "true"
 # 2027 post/draft created + read back + deleted — see
 # shapelessDryRunProbe / hermosoDryRunProbe in worker.js). The
 # connection/page IDs are NOT vars in this file on purpose: the
-# worker is at ~62/64 bindings (Free cap) — the verified IDs live in
-# code (SHAPELESS_CONN_BY_PAGE / HERMOSO_PAGE_BY_PAGE); env vars of
-# the same names override if an operator adds them later.
+# worker is at the 64-binding Free cap once these two flags land
+# (62 before them) — the verified IDs live in code
+# (SHAPELESS_CONN_BY_PAGE / HERMOSO_PAGE_BY_PAGE); env vars of
+# the same names override if an operator adds them later (which
+# needs a binding freed first).
 SHAPELESS_TEST_ENABLED = "false"
 HERMOSO_TEST_ENABLED = "false"
 # VOHO_API_BASE is the real base URL recorded by the live test
