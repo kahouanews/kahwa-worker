@@ -9,8 +9,9 @@
  * the scalable TEXT capacity leg: it can post far more than
  * 100 text posts/page/day via POST /burst (see the CAPACITY note at
  * the entry points). Capacity is NOT the schedule — the scheduled
- * rate stays at 8 slots/day per page (24 full posts/day), and the
- * burst cap defaults to that safe rate.
+ * rate is 12 slots/day per page (8 full posts via CircleCI + 4
+ * Worker-only text extras; 36 posts/day total), and the burst cap
+ * defaults to that scheduled rate.
  * If CircleCI dies entirely, Worker text carries publishing; cards
  * and reels stop (there is no free, card-free way to render them —
  * see CPU-ESTIMATE.md; Workers + satori/resvg needs ~1.5 s CPU vs the
@@ -66,20 +67,34 @@
 // CONFIG — edit here, then redeploy. No secret VALUES in this file.
 // ------------------------------------------------------------------
 
-// Slots are PER PAGE, every 2 h, 07:00–21:00 UTC = 08:00–22:00 CET
-// (Africa/Algiers, UTC+1 year-round — the GLUE.md §1.2 slot table).
-// Slot N starts at hour 7 + (N-1)*2 UTC. EVERY page runs its OWN
-// slots (the old shared page-per-slot table S1 news, S2 sports, ...
-// is GONE — a slot is now identified by PAGE + slot number, and the
-// KV key carries the page: slot:<page>:<YYYY-MM-DD>:<N>.
-// SLOT_COUNT = the SCHEDULED slots per page (8 — the safe scheduled
-// rate, 24 full posts/day via CircleCI). It is NOT the capacity:
-// the Worker text leg can post far more via POST /burst (see the
-// CAPACITY note at the entry points) — capacity and schedule are
-// separate by design (2026-11-07 clarification).
+// Slots are PER PAGE. Slots 1-8 run every 2 h, 07:00–21:00 UTC =
+// 08:00–22:00 CET (Africa/Algiers, UTC+1 year-round — the GLUE.md
+// §1.2 slot table): slot N starts at hour 7 + (N-1)*2 UTC. These
+// are the CircleCI slots (full posts: text + cards + reels).
+// Slots 9-12 are WORKER-ONLY text extras at 08:00, 12:00, 16:00,
+// 20:00 UTC — CircleCI never claims them (CircleCI Free credits,
+// 30,000/month, cannot afford more than the 8 full-post runs/day);
+// the Worker posts them text-only at their T+30 check, with a T+90
+// sweep like any other slot. EVERY page runs its OWN slots (the old
+// shared page-per-slot table S1 news, S2 sports, ... is GONE — a
+// slot is now identified by PAGE + slot number, and the KV key
+// carries the page: slot:<page>:<YYYY-MM-DD>:<N>.
+// SLOT_COUNT = the SCHEDULED slots per page (12 — 8 CircleCI full
+// posts + 4 Worker text extras, 36 posts/day total). It is NOT the
+// capacity: the Worker text leg can post far more via POST /burst
+// (see the CAPACITY note at the entry points) — capacity and
+// schedule are separate by design (2026-11-07 clarification).
+// 16 slots/page/day is the documented next ceiling (Facebook-safe
+// rate) — it needs a leg that lifts the Activepieces 1,000/mo bind
+// (WoopSocial proven live, Buffer GraphQL, or Graph) plus a sweep
+// bound past hour 22; do NOT raise SLOT_COUNT to 16 on this code.
 const SLOT_START_HOUR = 7;          // first slot of the day (UTC)
-const SLOT_COUNT = 8;               // scheduled slots per day PER PAGE
-const SLOT_INTERVAL_HOURS = 2;
+const SLOT_COUNT = 12;              // scheduled slots per day PER PAGE
+const SLOT_INTERVAL_HOURS = 2;      // CircleCI slots 1-8 only
+const CIRCLECI_SLOT_COUNT = 8;      // slots 1-8: CircleCI full posts
+// Worker-only extra slots (text-only, never claimed by CircleCI):
+// slot -> start hour (UTC). Even 4 h spacing, inside the day window.
+const WORKER_EXTRA_SLOT_HOUR = { 9: 8, 10: 12, 11: 16, 12: 20 };
 const CLAIM_STALE_MS = 15 * 60 * 1000; // a claim older than this = crashed leg
 // Pages (GLUE.md §1.2 page names). "haya" is the GLUE name for the
 // Haya Tech page; internally the Worker uses "tech" for its feeds
@@ -219,18 +234,26 @@ function log(event, fields = {}) {
 function algiersDate(d) { return new Date(d.getTime() + 60 * 60 * 1000).toISOString().slice(0, 10); }
 
 function slotForHour(hour) {
-  // Check hour 7 -> 1, 9 -> 2, ... 21 -> 8. Anything else -> null.
+  // Check hour 7 -> 1, 9 -> 2, ... 21 -> 8 (CircleCI slots).
+  // Worker-only extras: 8 -> 9, 12 -> 10, 16 -> 11, 20 -> 12.
+  // Anything else -> null.
   if (hour < SLOT_START_HOUR) return null;
   const n = (hour - SLOT_START_HOUR) / SLOT_INTERVAL_HOURS + 1;
-  return Number.isInteger(n) && n >= 1 && n <= SLOT_COUNT ? n : null;
+  if (Number.isInteger(n) && n >= 1 && n <= CIRCLECI_SLOT_COUNT) return n;
+  for (const [s, h] of Object.entries(WORKER_EXTRA_SLOT_HOUR)) if (h === hour) return Number(s);
+  return null;
 }
 
 function slotForSweepHour(hour) {
   // Sweep hour 8 -> 1, 10 -> 2, ... 22 -> 8 (T+90 after the slot
   // start: slot N starts 7+(N-1)*2 UTC, sweep at +90 min).
+  // Worker-only extras sweep 90 min after their start too:
+  // 9 -> 9, 13 -> 10, 17 -> 11, 21 -> 12.
   if (hour < SLOT_START_HOUR + 1) return null;
   const n = (hour - SLOT_START_HOUR - 1) / SLOT_INTERVAL_HOURS + 1;
-  return Number.isInteger(n) && n >= 1 && n <= SLOT_COUNT ? n : null;
+  if (Number.isInteger(n) && n >= 1 && n <= CIRCLECI_SLOT_COUNT) return n;
+  for (const [s, h] of Object.entries(WORKER_EXTRA_SLOT_HOUR)) if (h + 1 === hour) return Number(s);
+  return null;
 }
 
 // (No categoryForSlot: slots are per-page now — the page is a
@@ -2638,7 +2661,7 @@ async function postPickedItem(env, page, date, picked, seen, recordKey, base, at
     return { ok: false, reason: "facebook error " + (fb.code || fb.reason) };
   }
   seen.add(picked.hash);
-  // Slot path: write the seen list immediately (24 posts/day — cheap,
+  // Slot path: write the seen list immediately (36 posts/day — cheap,
   // and a crash loses nothing). Burst path: batched by the caller.
   if (!opts.batchSeen) {
     await env.KAHWA_STATE.put(seenKey(date), JSON.stringify([...seen]), { expirationTtl: KV_TTL_SEEN_S }).catch(() => {});
@@ -2650,10 +2673,11 @@ async function postPickedItem(env, page, date, picked, seen, recordKey, base, at
 
 // ------------------------------------------------------------------
 // CAPACITY leg — POST /burst (see the CAPACITY note at the entry
-// points). The scheduled rate is 8 slots/day per page via CircleCI;
-// this leg is the HEADROOM: it can post text far beyond that, up to
-// the daily cap, when the owner raises it. Capacity is NOT the
-// schedule — the cap defaults to the safe scheduled rate.
+// points). The scheduled rate is 12 slots/day per page (8 via
+// CircleCI + 4 Worker-only text extras); this leg is the HEADROOM:
+// it can post text far beyond that, up to the daily cap, when the
+// owner raises it. Capacity is NOT the schedule — the cap defaults
+// to the scheduled rate.
 // ------------------------------------------------------------------
 
 // Daily text-post counter per page (KV, plain integer string).
@@ -2894,8 +2918,17 @@ async function healthCheck(env) {
 // Entry points.
 // scheduled(): routes ONLY on scheduledTime (UTC), minute 30:
 //   05:30          = daily token-health check (log-only)
-//   odd hour 7..21 = T+30 backup check for that slot, for EVERY page
-//   even hour 8..22 = T+90 retry sweep for that slot, for EVERY page
+//   hour 7..22     = BOTH the T+30 check for the slot starting this
+//                    hour (if any) AND the T+90 sweep for the slot
+//                    whose 90-min mark falls this hour (if any), for
+//                    EVERY page. Slots 1-8 start on odd hours
+//                    (CircleCI slots; the T+30 is the Worker backup
+//                    if CircleCI missed); slots 9-12 start on even
+//                    hours 8/12/16/20 (Worker-only extras; the T+30
+//                    is the Worker post itself). The old odd/even
+//                    parity router took only one branch per hour, so
+//                    it cannot express this: every hour is now both
+//                    a fresh hour and a sweep hour.
 // Routing on the clock, not on the cron string, so the wrangler.toml
 // patterns can change without touching this code. One cron invocation
 // covers all pages for its slot time (see the fan-out note in
@@ -2917,14 +2950,23 @@ async function healthCheck(env) {
 // ------------------------------------------------------------------
 //
 // CAPACITY vs SCHEDULE (read this before changing any number):
-//   SCHEDULE (what actually runs every day): 8 slots/day per page
-//   via CircleCI (24 full posts/day total, text + cards + reels).
+//   SCHEDULE (what actually runs every day): 12 slots/day per page
+//   — 8 via CircleCI (24 full posts/day total, text + cards +
+//   reels) + 4 Worker-only text extras (36 posts/day total).
 //   That is the credit-bound ceiling for FULL posts — more would
-//   need paid compute; no free way exists.
+//   need paid compute; no free way exists. The +4 are TEXT-ONLY:
+//   cards and reels still stop at 8/page/day.
+//   Activepieces 1,000/mo is the shared leg budget: 12/page/day
+//   = 36/day = 1,080/mo IF Activepieces carries every post (it
+//   runs out ~day 28); the chain is first-success-wins with
+//   WoopSocial ranked above it, so the rate holds if WoopSocial
+//   carries its share. 11/page/day (990/mo) is the Activepieces-only
+//   sustained floor. 16/page/day needs a leg that lifts the
+//   Activepieces bind (see the slot config comment above).
 //   CAPACITY (what the system is ABLE to do): the Worker text leg
 //   can post far more than 100 text posts/page/day (see POST /burst
 //   and the DAILY_TEXT_CAP_PER_PAGE var). Capacity is NOT the
-//   schedule: the cap defaults to the safe scheduled rate (8/page)
+//   schedule: the cap defaults to the scheduled rate (12/page)
 //   and is raised only by the owner, deliberately, with measurement.
 //   Walls that bound real capacity (not code): the free LLM quota
 //   for 300 generations/day (UNVERIFIED — measure after deploy;
@@ -2997,9 +3039,14 @@ function parseSlotParams(url, nowMs = Date.now()) {
 }
 
 function slotStartUtcMs(date, slot) {
-  // Slot N starts at 07:00 + (N-1)*2 UTC on the given (Algiers) date.
+  // Slots 1-8 start at 07:00 + (N-1)*2 UTC; Worker-only extras
+  // 9-12 start at their WORKER_EXTRA_SLOT_HOUR, on the given
+  // (Algiers) date.
   const [y, m, d] = date.split("-").map(Number);
-  return Date.UTC(y, m - 1, d, SLOT_START_HOUR + (slot - 1) * SLOT_INTERVAL_HOURS, 0, 0);
+  const hour = slot <= CIRCLECI_SLOT_COUNT
+    ? SLOT_START_HOUR + (slot - 1) * SLOT_INTERVAL_HOURS
+    : WORKER_EXTRA_SLOT_HOUR[slot];
+  return Date.UTC(y, m - 1, d, hour, 0, 0);
 }
 
 async function readSlotState(env, page, date, slot) {
@@ -3057,7 +3104,10 @@ async function sweepRecover(env, date, jobs) {
         continue;
       }
     }
-    const refired = await reFireCircleCI(env, date, slot, page);
+    // Worker-only extra slots (9-12) have no CircleCI slot: re-firing
+    // would burn a pipeline run on a slot the engine does not know.
+    // Go straight to the Worker backup for them.
+    const refired = slot <= CIRCLECI_SLOT_COUNT ? await reFireCircleCI(env, date, slot, page) : false;
     if (refired) continue;
     if (page === "haya") { log("sweep_haya_no_backup", { date, slot }); continue; }
     await runSlot(env, page, slot, "sweep", date);
@@ -3072,24 +3122,29 @@ export default {
     try {
       if (minute === 30 && hour === 5) {
         await healthCheck(env);
-      } else if (minute === 30 && hour >= 7 && hour <= 21 && hour % 2 === 1) {
-        // T+30 check for this slot, for EVERY page (each page has its
-        // own slots — one cron invocation covers all pages for the
-        // slot time). NOTE: one invocation now runs up to 3 runSlots
-        // sequentially; the typical case is cheap (KV dedup
-        // short-circuit per page, ~0.1 ms each) — only pages CircleCI
-        // actually missed do the expensive feed+LLM+post path, and
-        // those are also covered individually by cron-job.org's
-        // per-page /slot-check jobs (each its own invocation/budget).
-        // If the slot count grows (100+/page/day under discussion),
-        // this per-invocation fan-out must be re-thought first.
-        const slot = slotForHour(hour);
-        for (const page of PAGES) await runSlot(env, page, slot, "cron");
-      } else if (minute === 30 && hour >= 8 && hour <= 22 && hour % 2 === 0) {
-        // T+90 sweep for this slot, for EVERY page (same fan-out
-        // note as the T+30 branch above).
-        const slot = slotForSweepHour(hour);
-        for (const page of PAGES) await runSlot(env, page, slot, "sweep");
+      } else if (minute === 30 && hour >= 7 && hour <= 22) {
+        // T+30 check for the slot starting this hour (if any) AND
+        // T+90 sweep for the slot whose 90-min mark falls this hour
+        // (if any), for EVERY page (each page has its own slots —
+        // one cron invocation covers all pages for the slot time).
+        // NOTE: one invocation now runs up to 6 runSlots
+        // sequentially (3 pages x fresh + 3 pages x sweep); the
+        // typical case is cheap (KV dedup short-circuit per page,
+        // ~0.1 ms each) — only pages CircleCI actually missed do
+        // the expensive feed+LLM+post path, and those are also
+        // covered individually by cron-job.org's per-page
+        // /slot-check jobs (each its own invocation/budget).
+        // CPU RISK (2026-11-14, measure after deploy): if all 3
+        // pages miss BOTH the fresh and the sweep slot in one hour,
+        // 6 full feed+LLM+post paths run in one invocation — the
+        // 10 ms CPU cap (1102) may trip. The pre-existing worst
+        // case (3 missed pages, one slot) already flirted with it;
+        // watch the tail for 1102s in the first dry-run days and
+        // split the sweep into its own cron trigger if they appear.
+        const fresh = slotForHour(hour);
+        if (fresh !== null) for (const page of PAGES) await runSlot(env, page, fresh, "cron");
+        const sweep = slotForSweepHour(hour);
+        if (sweep !== null && sweep !== fresh) for (const page of PAGES) await runSlot(env, page, sweep, "sweep");
       } else {
         log("scheduled_ignored", { cron: controller.cron, at: t.toISOString() });
       }
@@ -3136,10 +3191,12 @@ export default {
       // ok=false only inside the day window (07:00–22:00 UTC): the
       // 10-hour overnight gap (22:00 -> 08:00 CET) is expected, and
       // must not page the owner every night (GLUE.md §5.1). Inside
-      // the window, more than 2 slot-times with no success (~4 h of
-      // silence) means the stream is dead — with one entry per page
-      // per slot time, that is PAGES.length * 2 expected entries
-      // since the last success.
+      // the window, more than 2 slot-times with no success means
+      // the stream is dead — with one entry per page per slot time,
+      // that is PAGES.length * 2 expected entries since the last
+      // success. (Slot-times are now 1 h apart on the interleaved
+      // grid, so 2 slot-times is ~2 h of silence, not ~4 h as
+      // before — the watchdog alerts sooner, deliberately.)
       const hourUtc = new Date(now).getUTCHours();
       const inDayWindow = hourUtc >= 7 && hourUtc < 22;
       const latestExpectedIdx = expected.lastIndexOf(true);
@@ -3259,8 +3316,8 @@ export default {
     // --- POST /burst: capacity leg (GLUE.md §3.1) ---
     // Posts up to BURST_MAX_PER_CALL fresh text posts for one page,
     // under the daily cap DAILY_TEXT_CAP_PER_PAGE. This is the
-    // HEADROOM above the scheduled 8 slots/day per page: the cap
-    // defaults to 8 (the safe scheduled rate) and is raised only by
+    // HEADROOM above the scheduled 12 slots/day per page: the cap
+    // defaults to 12 (the scheduled rate) and is raised only by
     // the owner, deliberately, with measurement. Scale comes from
     // FREQUENCY (cron-job.org firing this endpoint often), not from
     // bigger calls (CPU: ~2–4 ms per post of a 10 ms cap).
