@@ -544,30 +544,34 @@ async function fetchFeed(feed) {
 // One request per leg tried, max_tokens 150, temperature 0.3.
 // The slot never fails because the LLM failed.
 //
-// Rank 0 — PRODUCTION PRIMARY — Gemini Gemma 4
-//   (gemma-4-31b-it). Revised order (Groq-alternative research
-//   2026-11-08): Groq was production #1, but its signup is BLOCKED
-//   for us, so Gemini Gemma 4 is the best production primary.
-//   30 RPM / 16k TPM / 14,400 RPD = 48x the 300/day workload.
-//   Key "kahwa-worker" already exists on tffh (AI Studio, Default
-//   Gemini Project, Free tier, created 2026-11-08, no phone/card).
-//   Limits VERIFIED in our own AI Studio 2026-11-08 ~00:17 CET:
-//   Gemma 4 30 RPM / 16K TPM / 14.4K RPD; Flash-Lite 15 / 250K /
-//   500; Flash 5 / 250K / 20 — all match the research. CAVEATS:
-//   limits are per-project, console-only, NOT guaranteed; the
-//   console showed a "You have reached a rate limit" banner with
-//   28-day peaks at/above limits (peaks predate the key). Live
-//   smoke test PASSED 2026-11-08 ~00:19 CET (AI Studio Playground,
-//   gemma-4-31b-it returned Arabic headlines, no rate-limit error
-//   — the banner was a stale peak warning). Latency 24.9s for one
-//   headline prompt (875 tokens — the prompt invited multiple
-//   options); real post prompts ask for ONE short headline, and a
-//   slow leg is moved past by the chain's 25s budget / breaker.
+// Rank 0 — PRODUCTION PRIMARY — Gemini 3.5 Flash-Lite
+//   (gemini-3.5-flash-lite). PROMOTED 2026-11-16 (fix2-gemma-rank0):
+//   Gemma 4 31B returns chronic 500s (0 ok in tail log 14–16 Nov,
+//   breaker OPEN; known Google-side 31B instability since Apr 2026,
+//   forum #140940 — NOT quota, NOT deprecation, NOT an outage).
+//   Flash-Lite 15 RPM / 250K TPM / 500 RPD (re-verified 2026-11-16,
+//   RESEARCH.md in fix2-gemma-rank0) covers the 300/day workload;
+//   34/34 live successes. Key "kahwa-worker" already exists on
+//   tffh (AI Studio, Default Gemini Project, Free tier, created
+//   2026-11-08, no phone/card). CAVEATS: limits are per-project,
+//   console-only, NOT guaranteed; Google no longer publishes
+//   per-model free-tier numbers (check AI Studio).
+//   Rank 1 — Gemini Gemma 4 (gemma-4-31b-it), DEMOTED 2026-11-16:
+//   30 RPM / 16k TPM / 14,400 RPD = 48x the 300/day workload on
+//   paper, but unusable as primary while it 500s. Leg KEPT INTACT
+//   so it can be re-promoted if Google fixes the 31B. Limits
+//   VERIFIED in our own AI Studio 2026-11-08 ~00:17 CET: Gemma 4
+//   30 RPM / 16K TPM / 14.4K RPD; Flash-Lite 15 / 250K / 500;
+//   Flash 5 / 250K / 20. Live smoke test PASSED 2026-11-08
+//   ~00:19 CET (AI Studio Playground, gemma-4-31b-it returned
+//   Arabic headlines, no rate-limit error — the banner was a stale
+//   peak warning). Latency 24.9s for one headline prompt (875
+//   tokens — the prompt invited multiple options); real post
+//   prompts ask for ONE short headline, and a slow leg is moved
+//   past by the chain's 25s budget / breaker.
 //   Free-tier content is used to improve Google's products; Paid
 //   tier is required to serve end users in the EEA/CH/UK. Secret
 //   GEMINI_API_KEY.
-//   Rank 1 — Gemini 3.5 Flash-Lite (15 RPM / 500 RPD):
-//   in-provider fallback when Gemma 4's 16k TPM binds.
 //   Gemini 3.8 Flash is NOT a leg: 20 RPD — fails outright at
 //   300/day. Excluded, not deleted as knowledge.
 //   Gemma uses DIRECT AI Studio ONLY: Gemma via OpenRouter is DEAD
@@ -753,20 +757,26 @@ function llmLegs(env, overrides) {
     // research: Gemini is the production primary because Groq
     // signup is blocked; Groq retakes #1 the day a signup
     // succeeds) ---
-    // PRODUCTION PRIMARY — Gemini Gemma 4 (gemma-4-31b-it):
-    // 30 RPM / 16k TPM / 14,400 RPD = 48x the 300/day workload.
-    // Key "kahwa-worker" already exists on tffh (AI Studio,
+    // PRODUCTION PRIMARY — Gemini Flash-Lite 3.5 (gemini-3.5-flash-lite):
+    // PROMOTED to rank 0 on 2026-11-16 (fix2-gemma-rank0): Gemma 4
+    // 31B returns chronic 500s (0 ok in tail log 14–16 Nov, breaker
+    // OPEN; known Google-side 31B instability since Apr 2026, forum
+    // #140940 — NOT quota, NOT deprecation). Flash-Lite 15 RPM /
+    // 500 RPD (re-verified 2026-11-16, RESEARCH.md) covers the
+    // 300/day workload; 34/34 live successes. Full Flash 3.8 is
+    // NOT a leg (20 RPD — fails outright at 300/day).
+    { id: "gemini-flashlite", rank: 0, status: "proven", kind: "gemini",
+      model: m("gemini-flashlite", "LLM_GEMINI_FLASHLITE_MODEL", "gemini-3.5-flash-lite"), key: env.GEMINI_API_KEY },
+    // DEMOTED 2026-11-16 (fix2-gemma-rank0) — Gemini Gemma 4
+    // (gemma-4-31b-it): 30 RPM / 16k TPM / 14,400 RPD on paper,
+    // but chronic 500s make it unusable as primary. Leg KEPT
+    // INTACT (definition + code) so it can be re-promoted if
+    // Google fixes the 31B. Key "kahwa-worker" on tffh (AI Studio,
     // Default Gemini Project, Free tier). Limits VERIFIED in our
     // own AI Studio 2026-11-08 (Gemma 4 30/16K/14.4K) — but
     // per-project, console-only, NOT guaranteed.
-    { id: "gemini-gemma", rank: 0, status: "proven", kind: "gemini",
+    { id: "gemini-gemma", rank: 1, status: "proven", kind: "gemini",
       model: m("gemini-gemma", "LLM_GEMINI_GEMMA_MODEL", "gemma-4-31b-it"), key: env.GEMINI_API_KEY },
-    // In-provider fallback when Gemma 4's 16k TPM binds:
-    // Flash-Lite 3.5, 15 RPM / 500 RPD. Full Flash 3.8 is NOT a
-    // leg (20 RPD — fails outright at 300/day); excluded, not
-    // deleted as knowledge.
-    { id: "gemini-flashlite", rank: 1, status: "proven", kind: "gemini",
-      model: m("gemini-flashlite", "LLM_GEMINI_FLASHLITE_MODEL", "gemini-3.5-flash-lite"), key: env.GEMINI_API_KEY },
     // Fanar (QCRI/HBKU) — TOP Arabic leg (Fanar-C-2-27B). GATED:
     // test-first (FANAR_TEST_ENABLED; var absent = off). Keys
     // deactivate after 90 days idle — keep-alive required.
