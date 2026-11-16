@@ -2273,7 +2273,12 @@ async function callVoholabs(env, page, message, dueAtMs, mediaUrl) {
       }
       return { ok: false, status: res.status };
     }
-    const id = j?.id || j?.data?.id || null;
+    // POST /posts returns an ARRAY [{postId, integration}] live (9-step
+    // test 2026-11-14 ~00:15 CET, step 5: 201 [{"postId":"..."}]); the
+    // object shapes ({id}, {data:{id}}, {postId}) stay as fallbacks.
+    // Without the array case postId came back null, so the dry-run
+    // probe never deleted its test post and never set its marker.
+    const id = j?.id || j?.data?.id || j?.postId || (Array.isArray(j) && j[0] ? j[0].postId || j[0].id : null) || null;
     return { ok: true, postId: id ? String(id) : null };
   } catch (e) {
     return { ok: false, code: "network", detail: String(e?.name || e).slice(0, 80) };
