@@ -1746,6 +1746,24 @@ function schedulerLegs(env) {
     { id: "activepieces", rank: 4, status: "proven", kind: "webhook", payload: "legacy",
       webhookUrl: env.ACTIVEPIECES_WEBHOOK_URL || "" },
     // REMOVED 2026-11-14 (dormant-legs package, approved by Momo): rank 5 OttoKit — Free is 250 tasks/mo, account never opened. Ranks are not renumbered.
+    // Rank 5 — ShapelessAI (added 2026-11-14, owner order: the leg
+    // must serve ALL THREE pages). Free: 10 posts per UTC day + 125
+    // credits/month, SHARED across all pages (the budget is enforced
+    // in code — see callShapeless — never per page). All 3 Pages are
+    // connected in the tffh account (verified 2026-11-14): the
+    // connection IDs are vars SHAPELESS_CONN_<PAGE>, with the verified
+    // IDs as the hardcoded fallback in SHAPELESS_CONN_BY_PAGE.
+    // TEST-FIRST: flag SHAPELESS_TEST_ENABLED="true" REQUIRED. Do NOT
+    // flip it until the dry-run proof passes (far-future 2027 post
+    // created + read back + deleted — see shapelessDryRunProbe).
+    // Rank 5 reuses the vacated OttoKit rank (the number is free;
+    // ranks are not renumbered elsewhere). Placed after Activepieces
+    // on purpose: a scarce shared budget must be FAILOVER capacity,
+    // not the primary path — it fires only when Buffer / WoopSocial /
+    // Voholabs / Activepieces all fail, so the 10/day is not burned
+    // on posts Activepieces could have carried.
+    { id: "shapeless", rank: 5, status: "test-first", kind: "shapeless", testFlag: "SHAPELESS_TEST_ENABLED",
+      key: env.SHAPELESS_KEY },
     // Rank 6 — Latenode (added 2026-11-09): Free, 10,000 CPU-sec/mo.
     // Webhook trigger → Facebook Pages "Create Post". KEY: Page
     // DYNAMIC from payload ({{1.body.page_id}}) — ONE scenario
@@ -1781,6 +1799,26 @@ function schedulerLegs(env) {
         haya: wh.albato_haya || env.ALBATO_WEBHOOK_URL_HAYA || "",
       } },
     // REMOVED 2026-11-14 (dormant-legs package, approved by Momo): rank 9 Pipedream — Workflows shut down 2027-03-31, no workflow ever created. Ranks are not renumbered.
+    // Rank 9 — Hermoso (added 2026-11-14, owner order: the leg must
+    // serve ALL THREE pages). Free: 5 posts per calendar month,
+    // SHARED across all pages (enforced in code — see callHermoso).
+    // All 3 Pages are ticked in the tffh account's Meta connector
+    // (verified 2026-11-14); the leg addresses the page by its
+    // Facebook Page ID (FB_PAGE_ID_<PAGE> var, with the verified IDs
+    // as the hardcoded fallback in HERMOSO_PAGE_BY_PAGE — the vars
+    // are still REPLACE_WITH_* placeholders live). TEST-FIRST: flag
+    // HERMOSO_TEST_ENABLED="true" REQUIRED. Do NOT flip it until the
+    // dry-run proof passes (far-future 2027 DRAFT created + read back
+    // + deleted — see hermosoDryRunProbe). Rank 9 reuses the vacated
+    // Pipedream rank. VALUE WARNING (stated plainly, as ordered):
+    // 5 posts/month TOTAL is ~1 post per page every 18 days — this
+    // leg is a near-emergency spare, not volume. It is built because
+    // the owner ordered parity across all three pages, and it costs
+    // nothing while idle. Placed at rank 9 on purpose: it fires only
+    // when ranks 0–8 all fail, so the 5/month is not burned on the
+    // first 5 posts of the month.
+    { id: "hermoso", rank: 9, status: "test-first", kind: "hermoso", testFlag: "HERMOSO_TEST_ENABLED",
+      key: env.HERMOSO_KEY },
     // Rank 10 — IFTTT (added 2026-11-09): Free, 1,000 credits/mo.
     // Webhooks event "kahwa_publish" → Facebook Pages "Create a
     // status message". Filter code parses JSON → post text = the
@@ -1929,6 +1967,19 @@ async function publishViaScheduler(env, page, category, message, storyHash, medi
       log("sched_skip", { leg: leg.id, reason: "no key/account configured" });
       continue;
     }
+    // Shapeless/Hermoso (ranks 5/9, added 2026-11-14): per-page
+    // connection (Shapeless) / Page ID (Hermoso) — both legs cover
+    // all 3 pages, so there is NO page-coverage guard here (unlike
+    // Status200/Ampli below); a page with no mapping is a config
+    // skip, never a leg failure.
+    if (leg.kind === "shapeless" && (!leg.key || !shapelessConnFor(env, page))) {
+      log("sched_skip", { leg: leg.id, reason: "no key/connection configured" });
+      continue;
+    }
+    if (leg.kind === "hermoso" && (!leg.key || !hermosoPageIdFor(env, page))) {
+      log("sched_skip", { leg: leg.id, reason: "no key/page configured" });
+      continue;
+    }
     // Webhook legs: resolve the URL. A leg may carry a single
     // webhookUrl (dynamic-page legs: OttoKit, Latenode, FastHook,
     // Pipedream, Activepieces, Make, Zapier) or a per-page map
@@ -1971,6 +2022,8 @@ async function publishViaScheduler(env, page, category, message, storyHash, medi
       else if (leg.kind === "buffer") res = await callBuffer(env, page, message, dueAtMs);
       else if (leg.kind === "voholabs") res = await callVoholabs(env, page, message, dueAtMs, mediaUrl);
       else if (leg.kind === "woopsocial") res = await callWoopSocial(env, page, message, dueAtMs);
+      else if (leg.kind === "shapeless") res = await callShapeless(env, page, message, dueAtMs, mediaUrl);
+      else if (leg.kind === "hermoso") res = await callHermoso(env, page, message, dueAtMs, mediaUrl);
       else if (leg.kind === "webhook") res = await callSchedulerWebhook(env, webhookUrl, page, category, message, storyHash, leg.payload || "legacy");
       else if (leg.kind === "status200") res = await callStatus200(env, page, message, storyHash, dueAtMs);
       else if (leg.kind === "ampli") res = await callAmpli(env, page, message, storyHash, dueAtMs);
@@ -2488,6 +2541,363 @@ async function callAmpli(env, page, message, storyHash, dueAtMs) {
   }
 }
 
+// ==================================================================
+// ShapelessAI + Hermoso scheduler legs (added 2026-11-14, owner
+// order: both legs serve ALL THREE pages — parity, not Sports-only).
+// API shapes are copied from the goalbot's proven publishers
+// (kahwa-goalbot worker.js: shapelessPost / hermosoPost, live since
+// Oct 2026; the goalbot's ?sstat=1 / ?hstat=1 show both legs keyed
+// and healthy). The worker adapts them to the scheduler result shape
+// ({ok, postId, status, authFailed, queueFull, dailyExhausted,
+// resetAt, retryAfter, isBlock, code, detail}) so the breaker and
+// the chain-budget rules apply unchanged.
+// BOTH legs publish IMMEDIATELY (no scheduledAt): that is the shape
+// the goalbot proves live (Ampli, rank 13, does the same with
+// publishNow:true). The worker's other scheduled legs post at dueAt
+// (now+5 min); a slot runs at its slot time, so immediate publish is
+// on-time publish, and the sweep still verifies the Page feed by
+// story_hash. dueAtMs is accepted for the dispatcher signature and
+// ignored — documented, not accidental.
+// SHARED BUDGETS (one counter per leg for ALL pages, in KAHWA_STATE):
+// Shapeless 10 posts/UTC day + 125 credits/month (1 credit per post
+// attempt — the credit/post relation is UNVERIFIED; the provider's
+// 402 free_daily_cap is the hard backstop); Hermoso 5 posts/calendar
+// month. A claim is made AFTER the media upload and BEFORE the
+// create call, and refunded (best-effort) ONLY on 402/429/auth/
+// no-id — exactly the goalbot's rule ("a failed post keeps its
+// slot": other failures keep the claim). KV read-modify-write can
+// race by ±1 under concurrent slots; the provider cap is the
+// backstop, and the volume (36 slots/day) makes a race harmless.
+// ==================================================================
+
+// Shapeless connection IDs (GET /api/connections, verified
+// 2026-11-14, browser task): public IDs, not secrets. Vars
+// SHAPELESS_CONN_<PAGE> override; the map is the verified fallback.
+// The IDs are NOT in wrangler.toml on purpose: the worker is at
+// ~62/64 bindings (Free cap) — adding 3 more vars is not free.
+const SHAPELESS_CONN_BY_PAGE = {
+  news: "c27c9864-3383-4e89-8ee1-0d964eb0660f",
+  sports: "156f60a5-0199-483a-9dba-3d399b14c51d",
+  haya: "be80bab3-0559-450e-aa4f-15f5006e9bbf",
+};
+// Hermoso page IDs (Facebook Page IDs, public): the leg addresses
+// the page directly. FB_PAGE_ID_<PAGE> vars override; the map is the
+// verified fallback — load-bearing while the vars are still
+// REPLACE_WITH_* placeholders live.
+const HERMOSO_PAGE_BY_PAGE = {
+  news: "1421674611030655",
+  sports: "1376897938841799",
+  haya: "1319960804543916",
+};
+
+const SHAPELESS_DAY_CAP = 10;    // Free: 10 posts per UTC day, all pages
+const SHAPELESS_MONTH_CAP = 125; // Free: 125 credits/month, all pages
+const HERMOSO_MONTH_CAP = 5;     // Free: 5 posts per calendar month, all pages
+
+function shapelessConnFor(env, page) {
+  const v = env["SHAPELESS_CONN_" + String(page || "").toUpperCase()] || "";
+  if (v && !v.startsWith("REPLACE_WITH_")) return v;
+  return SHAPELESS_CONN_BY_PAGE[page] || "";
+}
+function hermosoPageIdFor(env, page) {
+  const v = env["FB_PAGE_ID_" + String(page || "").toUpperCase()] || "";
+  if (v && !v.startsWith("REPLACE_WITH_")) return v;
+  return HERMOSO_PAGE_BY_PAGE[page] || "";
+}
+
+// Shared-budget counters (KAHWA_STATE). Keys:
+//   kahwa:shapeless-day:<YYYY-MM-DD UTC>   (TTL 48 h)
+//   kahwa:shapeless-month:<YYYY-MM UTC>     (TTL 40 d)
+//   kahwa:hermoso-month:<YYYY-MM UTC>       (TTL 40 d)
+async function budgetRead(env, key) {
+  if (!env.KAHWA_STATE) return 0;
+  try {
+    const n = parseInt((await env.KAHWA_STATE.get(key)) || "0", 10);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  } catch { return 0; }
+}
+async function budgetClaim(env, key, ttlS) {
+  if (!env.KAHWA_STATE) return 1;
+  const n = (await budgetRead(env, key)) + 1;
+  try { await env.KAHWA_STATE.put(key, String(n), { expirationTtl: ttlS }); } catch { /* best-effort; provider cap is the backstop */ }
+  return n;
+}
+async function budgetRefund(env, key, ttlS) {
+  if (!env.KAHWA_STATE) return;
+  const n = Math.max(0, (await budgetRead(env, key)) - 1);
+  try { await env.KAHWA_STATE.put(key, String(n), { expirationTtl: ttlS }); } catch { /* best-effort */ }
+}
+function utcDayKey() { return new Date().toISOString().slice(0, 10); }
+function utcMonthKey() { return new Date().toISOString().slice(0, 7); }
+function nextUtcMidnightMs(nowMs) {
+  const d = new Date(nowMs);
+  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1, 0, 0, 0);
+}
+function nextMonthStartMs(nowMs) {
+  const d = new Date(nowMs);
+  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1, 0, 0, 0);
+}
+// One fetch with the worker's standard timeout (used by the probes).
+async function fetchWithTimeout(url, init = {}) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
+  try { return await fetch(url, { ...init, signal: ctrl.signal }); }
+  finally { clearTimeout(timer); }
+}
+
+// ShapelessAI (rank 5, TEST-FIRST — gated by SHAPELESS_TEST_ENABLED).
+// Shape copied from the goalbot's shapelessPost (live): media upload
+// PUT {base}/studio/attachments/<name> returns
+// {attachment:{mediaKey}}; create POST {base}/posts with
+// {connectionId, postText, mediaKeys?} returns {id, status}.
+// Publish is IMMEDIATE (no scheduledAt — see the section header).
+// 402 free_daily_cap / trial_exhausted → dailyExhausted until the
+// UTC reset (resetsAt honoured when parseable); 429 → retryAfter;
+// 401/403 → authFailed (probe hourly). Media upload failure FAILS
+// CLOSED (no text downgrade — a photo slot marked done without its
+// photo would be a silent loss, same rule as the Voholabs photo
+// path). A failed create keeps the budget claim (goalbot rule),
+// except 402/429/auth/no-id, which refund it.
+async function callShapeless(env, page, message, dueAtMs, mediaUrl) {
+  const key = env.SHAPELESS_KEY;
+  const conn = shapelessConnFor(env, page);
+  if (!key || !conn) return { ok: false, code: !key ? "not_configured" : "missing_page_binding" };
+  const dayKey = "kahwa:shapeless-day:" + utcDayKey();
+  const monthKey = "kahwa:shapeless-month:" + utcMonthKey();
+  if ((await budgetRead(env, dayKey)) >= SHAPELESS_DAY_CAP) {
+    return { ok: false, status: 402, dailyExhausted: true, resetAt: nextUtcMidnightMs(Date.now()), detail: "shapeless: daily cap reached" };
+  }
+  if ((await budgetRead(env, monthKey)) >= SHAPELESS_MONTH_CAP) {
+    return { ok: false, status: 402, dailyExhausted: true, resetAt: nextMonthStartMs(Date.now()), detail: "shapeless: monthly credit cap reached" };
+  }
+  const base = "https://shapelessai.com/api";
+  const A = { authorization: "Bearer " + String(key).trim(), "user-agent": "kahwa-worker" };
+  const media = typeof mediaUrl === "string" ? mediaUrl.trim() : "";
+  let mediaKeys = [];
+  if (media) {
+    // Image only — the worker passes picked.image (a single image
+    // URL). Upload first (goalbot shape); any failure fails closed.
+    const mCtrl = new AbortController();
+    const mTimer = setTimeout(() => mCtrl.abort(), FETCH_TIMEOUT_MS);
+    try {
+      const m = await fetch(media, { signal: mCtrl.signal });
+      if (!m.ok) return { ok: false, status: m.status, code: "media_fetch_failed" };
+      const buf = await m.arrayBuffer();
+      if (buf.byteLength > 10e6) return { ok: false, code: "media_too_big" };
+      const ext = /png/i.test(m.headers.get("content-type") || "") ? "png" : "jpg";
+      const fn = `kahwa-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}.${ext}`;
+      const u = await fetch(`${base}/studio/attachments/${fn}`, {
+        method: "PUT", signal: mCtrl.signal,
+        headers: { ...A, "content-type": m.headers.get("content-type") || "image/jpeg" },
+        body: buf,
+      });
+      const uj = await u.json().catch(() => ({}));
+      if (u.status === 401 || u.status === 403) return { ok: false, status: u.status, authFailed: true };
+      const mediaKey = uj?.attachment?.mediaKey;
+      if (!mediaKey) return { ok: false, status: u.status, code: "media_upload_failed" };
+      mediaKeys = [mediaKey];
+    } catch (e) {
+      return { ok: false, code: "network", detail: String(e?.name || e).slice(0, 80) };
+    } finally {
+      clearTimeout(mTimer);
+    }
+  }
+  await budgetClaim(env, dayKey, 48 * 3600);
+  await budgetClaim(env, monthKey, 40 * 24 * 3600);
+  const refund = async () => {
+    await budgetRefund(env, dayKey, 48 * 3600);
+    await budgetRefund(env, monthKey, 40 * 24 * 3600);
+  };
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
+  try {
+    const body = { connectionId: conn, postText: message };
+    if (mediaKeys.length) body.mediaKeys = mediaKeys;
+    const res = await fetch(`${base}/posts`, {
+      method: "POST", signal: ctrl.signal,
+      headers: { ...A, "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const j = await res.json().catch(() => null);
+    if (!res.ok) {
+      if (res.status === 401 || res.status === 403) { await refund(); return { ok: false, status: res.status, authFailed: true }; }
+      if (res.status === 429) {
+        await refund();
+        const retryAfter = parseRetryAfter(res.headers.get("retry-after"));
+        return { ok: false, status: 429, retryAfter, dailyExhausted: false, resetAt: retryAfter ? Date.now() + retryAfter * 1000 : 0 };
+      }
+      if (res.status === 402) {
+        await refund();
+        const resetsAt = j?.resetsAt ? Date.parse(j.resetsAt) : 0;
+        return { ok: false, status: 402, dailyExhausted: true, resetAt: Number.isFinite(resetsAt) && resetsAt > 0 ? resetsAt : nextUtcMidnightMs(Date.now()) };
+      }
+      return { ok: false, status: res.status };
+    }
+    const id = j?.id || null;
+    if (!id) { await refund(); return { ok: false, status: 200, detail: "shapeless: no post id returned" }; }
+    return { ok: true, postId: String(id) };
+  } catch (e) {
+    return { ok: false, code: "network", detail: String(e?.name || e).slice(0, 80) };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Hermoso (rank 9, TEST-FIRST — gated by HERMOSO_TEST_ENABLED).
+// Shape copied from the goalbot's hermosoPost (live): media must be
+// Hermoso-hosted first (POST {base}/media?url=, idempotency-key,
+// returns {url}); create POST {base}/posts with
+// {channels:["facebook"], caption, targets:{pageId}, media?}.
+// Publish is IMMEDIATE (no scheduled_at — see the section header).
+// 402 / insufficient_credits → dailyExhausted until the 1st of next
+// month; 429 → retryAfter; 401 / connector_error /
+// authentication_error → authFailed. Media hosting failure FAILS
+// CLOSED (no text downgrade). Budget: 5 posts/calendar month,
+// SHARED across pages — the claim is made before the create call
+// and refunded only on 402/429/auth/no-id (goalbot rule).
+async function callHermoso(env, page, message, dueAtMs, mediaUrl) {
+  const key = env.HERMOSO_KEY;
+  const pageId = hermosoPageIdFor(env, page);
+  if (!key || !pageId) return { ok: false, code: !key ? "not_configured" : "missing_page_binding" };
+  const monthKey = "kahwa:hermoso-month:" + utcMonthKey();
+  if ((await budgetRead(env, monthKey)) >= HERMOSO_MONTH_CAP) {
+    return { ok: false, status: 402, dailyExhausted: true, resetAt: nextMonthStartMs(Date.now()), detail: "hermoso: monthly cap reached" };
+  }
+  const base = "https://app.hermoso.ai/v1";
+  const A = { authorization: "Bearer " + String(key).trim(), "user-agent": "kahwa-worker" };
+  const media = typeof mediaUrl === "string" ? mediaUrl.trim() : "";
+  let mediaArr = [];
+  if (media) {
+    // Single image (worker passes picked.image). Hermoso hosts it
+    // first; any failure fails closed (no text downgrade).
+    try {
+      const u = await fetchWithTimeout(`${base}/media?url=${encodeURIComponent(media)}`, {
+        method: "POST",
+        headers: { ...A, "idempotency-key": crypto.randomUUID() },
+      });
+      const uj = await u.json().catch(() => ({}));
+      if (u.status === 401 || u.status === 403) return { ok: false, status: u.status, authFailed: true };
+      if (u.status === 429) {
+        const retryAfter = parseRetryAfter(u.headers.get("retry-after"));
+        return { ok: false, status: 429, retryAfter, dailyExhausted: false, resetAt: retryAfter ? Date.now() + retryAfter * 1000 : 0 };
+      }
+      if (!uj?.url) return { ok: false, status: u.status, code: "media_upload_failed" };
+      mediaArr = [{ url: uj.url, type: "image" }];
+    } catch (e) {
+      return { ok: false, code: "network", detail: String(e?.name || e).slice(0, 80) };
+    }
+  }
+  await budgetClaim(env, monthKey, 40 * 24 * 3600);
+  const refund = async () => { await budgetRefund(env, monthKey, 40 * 24 * 3600); };
+  try {
+    const body = { channels: ["facebook"], caption: message, targets: { pageId } };
+    if (mediaArr.length) body.media = mediaArr;
+    const res = await fetchWithTimeout(`${base}/posts`, {
+      method: "POST",
+      headers: { ...A, "content-type": "application/json", "idempotency-key": crypto.randomUUID() },
+      body: JSON.stringify(body),
+    });
+    const j = await res.json().catch(() => null);
+    const errType = j?.error?.type || "";
+    const errCode = j?.error?.code || "";
+    if (!res.ok || !j?.id) {
+      if (res.status === 401 || res.status === 403 || errType === "connector_error" || errType === "authentication_error") {
+        await refund();
+        return { ok: false, status: res.status, authFailed: true };
+      }
+      if (res.status === 429) {
+        await refund();
+        const retryAfter = parseRetryAfter(res.headers.get("retry-after"));
+        return { ok: false, status: 429, retryAfter, dailyExhausted: false, resetAt: retryAfter ? Date.now() + retryAfter * 1000 : 0 };
+      }
+      if (res.status === 402 || errType === "insufficient_credits") {
+        await refund();
+        return { ok: false, status: 402, dailyExhausted: true, resetAt: nextMonthStartMs(Date.now()) };
+      }
+      if (res.ok && !j?.id) { await refund(); return { ok: false, status: 200, detail: "hermoso: no post id returned" }; }
+      return { ok: false, status: res.status, detail: errCode ? String(errCode).slice(0, 80) : undefined };
+    }
+    return { ok: true, postId: String(j.id) };
+  } catch (e) {
+    return { ok: false, code: "network", detail: String(e?.name || e).slice(0, 80) };
+  }
+}
+
+// Dry-run probes (mirror the goalbot's ?ptest=sched shapes, which are
+// live-proven): a far-future 2027 post/draft is created, read back,
+// then deleted — nothing public. Each runs at most once per marker
+// TTL (7 days Shapeless, 30 days Hermoso — the Hermoso proof costs
+// 1 of the 5 monthly posts IF the provider counts drafts, so it is
+// monthly at most). Never blocks the slot. The probes do NOT touch
+// the shared-budget counters (a probe is not a published post).
+const SHAPELESS_PROBE_MARKER = "kahwa:shapeless_probe_done";
+const HERMOSO_PROBE_MARKER = "kahwa:hermoso_probe_done";
+const LEG_PROBE_DATE_ISO = "2027-06-01T10:00:00Z";
+
+async function shapelessDryRunProbe(env, page) {
+  let done = null;
+  try { done = await env.KAHWA_STATE.get(SHAPELESS_PROBE_MARKER); } catch { /* marker read failed: probe anyway */ }
+  if (done) return;
+  const key = env.SHAPELESS_KEY;
+  const conn = shapelessConnFor(env, page);
+  if (!key || !conn) {
+    log("shapeless_probe_skip", { leg: "shapeless", reason: "no key/connection for page" });
+    return;
+  }
+  const A = { authorization: "Bearer " + String(key).trim(), "user-agent": "kahwa-worker", "content-type": "application/json" };
+  const AH = { authorization: A.authorization, "user-agent": A["user-agent"] };
+  try {
+    const r = await fetchWithTimeout("https://shapelessai.com/api/posts", {
+      method: "POST", headers: A,
+      body: JSON.stringify({ connectionId: conn, postText: "[TEST — Kahwa] dry-run probe (2027, deleted immediately)", scheduledAt: LEG_PROBE_DATE_ISO }),
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok || !d?.id) {
+      log("shapeless_probe_failed", { leg: "shapeless", status: r.status, code: "no_post_id" });
+      return;
+    }
+    const g = await fetchWithTimeout("https://shapelessai.com/api/posts/" + encodeURIComponent(d.id), { headers: AH });
+    const gd = await g.json().catch(() => ({}));
+    const x = await fetchWithTimeout("https://shapelessai.com/api/posts/" + encodeURIComponent(d.id), { method: "DELETE", headers: AH });
+    log("shapeless_probe", { leg: "shapeless", postId: String(d.id), readBack: g.status, readStatus: (gd?.post?.status || gd?.status || ""), deleted: x.ok, deleteStatus: x.status });
+    if (x.ok) await env.KAHWA_STATE.put(SHAPELESS_PROBE_MARKER, "1", { expirationTtl: 7 * 24 * 3600 }).catch(() => {});
+  } catch (e) {
+    log("shapeless_probe_failed", { leg: "shapeless", code: "network", detail: String(e?.name || e).slice(0, 80) });
+  }
+}
+
+async function hermosoDryRunProbe(env, page) {
+  let done = null;
+  try { done = await env.KAHWA_STATE.get(HERMOSO_PROBE_MARKER); } catch { /* marker read failed: probe anyway */ }
+  if (done) return;
+  const key = env.HERMOSO_KEY;
+  const pageId = hermosoPageIdFor(env, page);
+  if (!key || !pageId) {
+    log("hermoso_probe_skip", { leg: "hermoso", reason: "no key/page for page" });
+    return;
+  }
+  const A = { authorization: "Bearer " + String(key).trim(), "user-agent": "kahwa-worker", "content-type": "application/json" };
+  const AH = { authorization: A.authorization, "user-agent": A["user-agent"] };
+  try {
+    const r = await fetchWithTimeout("https://app.hermoso.ai/v1/posts", {
+      method: "POST", headers: A,
+      body: JSON.stringify({ channels: ["facebook"], caption: "[TEST — Kahwa] dry-run probe (2027 draft, deleted immediately)", scheduled_at: LEG_PROBE_DATE_ISO, visibility: "draft", targets: { pageId } }),
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok || !d?.id) {
+      log("hermoso_probe_failed", { leg: "hermoso", status: r.status, code: "no_post_id" });
+      return;
+    }
+    const g = await fetchWithTimeout("https://app.hermoso.ai/v1/posts/" + encodeURIComponent(d.id), { headers: AH });
+    const gd = await g.json().catch(() => ({}));
+    const x = await fetchWithTimeout("https://app.hermoso.ai/v1/posts/" + encodeURIComponent(d.id), { method: "DELETE", headers: AH });
+    log("hermoso_probe", { leg: "hermoso", postId: String(d.id), readBack: g.status, readStatus: (gd?.status || ""), deleted: x.ok, deleteStatus: x.status });
+    if (x.ok) await env.KAHWA_STATE.put(HERMOSO_PROBE_MARKER, "1", { expirationTtl: 30 * 24 * 3600 }).catch(() => {});
+  } catch (e) {
+    log("hermoso_probe_failed", { leg: "hermoso", code: "network", detail: String(e?.name || e).slice(0, 80) });
+  }
+}
+
 // Check whether a story is already on the Page's feed — the sweep's
 // story_hash check (research report §5.3 rule 4). The KV record
 // holds the story_hash + story_title; the Page feed holds the post
@@ -2626,6 +3036,18 @@ async function postPickedItem(env, page, date, picked, seen, recordKey, base, at
     // (KV marker); never blocks the slot; the image URL is never logged.
     if (picked.image && (env.VOHO_TEST_ENABLED || "false") === "true") {
       await vohoDryRunPhotoProbe(env, page, picked.image).catch(() => {});
+    }
+    // Dry-run leg proofs (Shapeless/Hermoso): a far-future 2027 post/
+    // draft is created + read back + deleted — nothing public. Each
+    // runs at most once per marker TTL (7 days Shapeless, 30 days
+    // Hermoso — the Hermoso proof costs 1 of the 5 monthly posts IF
+    // the provider counts drafts, so it is monthly at most). Never
+    // blocks the slot. Gated on the respective TEST_ENABLED flag.
+    if ((env.SHAPELESS_TEST_ENABLED || "false") === "true") {
+      await shapelessDryRunProbe(env, page).catch(() => {});
+    }
+    if ((env.HERMOSO_TEST_ENABLED || "false") === "true") {
+      await hermosoDryRunProbe(env, page).catch(() => {});
     }
     return { ok: true, reason: "dry-run", message, llm: !!llmText };
   }
