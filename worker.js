@@ -742,8 +742,16 @@ const LLM_SYSTEM_PROMPT =
 // (kept, fail fast). `dead: true` = one failure opens the breaker.
 // Legs with no key (or no endpoint/model) configured are skipped
 // with a log — an unconfigured leg costs nothing and breaks nothing.
-function llmLegs(env) {
+function llmLegs(env, overrides) {
   const v = (name, dflt) => env[name] || dflt;
+  const ov = overrides || {};
+  // Auto-updater (2026-11-16, general — all legs, Qwen first): a KV
+  // override for this leg wins over the plain var and the hardcoded
+  // default. The checker writes it only after a newer FREE model in
+  // the same family appears AND passes the Arabic smoke test. Rank
+  // order, failover and every other leg are untouched by a switch.
+  const m = (legId, varName, dflt) => ov[legId] || v(varName, dflt);
+  const mh = (legId, dflt) => ov[legId] || dflt; // hardcoded-model legs
   return [
     // --- NEW legs (revised order 2026-11-08, Groq-alternative
     // research: Gemini is the production primary because Groq
@@ -758,7 +766,7 @@ function llmLegs(env) {
     // 300/day workload; 34/34 live successes. Full Flash 3.8 is
     // NOT a leg (20 RPD — fails outright at 300/day).
     { id: "gemini-flashlite", rank: 0, status: "proven", kind: "gemini",
-      model: v("LLM_GEMINI_FLASHLITE_MODEL", "gemini-3.5-flash-lite"), key: env.GEMINI_API_KEY },
+      model: m("gemini-flashlite", "LLM_GEMINI_FLASHLITE_MODEL", "gemini-3.5-flash-lite"), key: env.GEMINI_API_KEY },
     // DEMOTED 2026-11-16 (fix2-gemma-rank0) — Gemini Gemma 4
     // (gemma-4-31b-it): 30 RPM / 16k TPM / 14,400 RPD on paper,
     // but chronic 500s make it unusable as primary. Leg KEPT
@@ -768,7 +776,7 @@ function llmLegs(env) {
     // own AI Studio 2026-11-08 (Gemma 4 30/16K/14.4K) — but
     // per-project, console-only, NOT guaranteed.
     { id: "gemini-gemma", rank: 1, status: "proven", kind: "gemini",
-      model: v("LLM_GEMINI_GEMMA_MODEL", "gemma-4-31b-it"), key: env.GEMINI_API_KEY },
+      model: m("gemini-gemma", "LLM_GEMINI_GEMMA_MODEL", "gemma-4-31b-it"), key: env.GEMINI_API_KEY },
     // Fanar (QCRI/HBKU) — TOP Arabic leg (Fanar-C-2-27B). GATED:
     // test-first (FANAR_TEST_ENABLED; var absent = off). Keys
     // deactivate after 90 days idle — keep-alive required.
@@ -785,18 +793,18 @@ function llmLegs(env) {
     // reply) and the next leg serves the prompt.
     { id: "fanar", rank: 2, status: "test-first", kind: "openai", testFlag: "FANAR_TEST_ENABLED",
       endpoint: v("LLM_FANAR_ENDPOINT", "https://api.fanar.qa/v1/chat/completions"),
-      model: v("LLM_FANAR_MODEL", "Fanar-C-2-27B"), key: env.FANAR_API_KEY, maxPromptChars: 4000 },
+      model: m("fanar", "LLM_FANAR_MODEL", "Fanar-C-2-27B"), key: env.FANAR_API_KEY, maxPromptChars: 4000 },
     // Rank 3 (NIM) — DEMOTED 2026-11-13 to rank 26 (last-resort, llm-chain audit:
     // NVIDIA API Trial Terms §1.2/§1.4 bar production use). Entry moved to the bottom.
     { id: "zai", rank: 4, status: "test-first", kind: "openai", testFlag: "ZAI_TEST_ENABLED",
       endpoint: v("LLM_ZAI_ENDPOINT", "https://api.z.ai/api/paas/v4/chat/completions"),
-      model: v("LLM_ZAI_MODEL", "glm-4.7-flash"), key: env.ZAI_API_KEY },
+      model: m("zai", "LLM_ZAI_MODEL", "glm-4.7-flash"), key: env.ZAI_API_KEY },
     // Workers AI: gpt-oss-120b fits (~4,841 neurons/day of the
     // 10,000/day pool); alternates GLM-4.7-Flash / Gemma-4-26b
     // (~1,700/day). Qwen3.8-27B does NOT fit (~13,541/day) —
     // NEVER use it here.
     { id: "workers-ai", rank: 5, status: "proven", kind: "workers-ai",
-      model: v("LLM_WORKERS_AI_MODEL", "@cf/openai/gpt-oss-120b"), key: null },
+      model: m("workers-ai", "LLM_WORKERS_AI_MODEL", "@cf/openai/gpt-oss-120b"), key: null },
     // REMOVED 2026-11-11 (hopeless-legs PR): rank 6 IteraCompute —
     // 13-day bridge only (free promotion ends 2026-11-24 00:00 PT),
     // not a durable leg. Its vars were removed with the leg.
@@ -811,17 +819,17 @@ function llmLegs(env) {
     // Only documented route: support@groq.com / console.groq.com/support.
     { id: "groq-120b", rank: 8, status: "proven", kind: "openai",
       endpoint: v("LLM_GROQ_ENDPOINT", "https://api.groq.com/openai/v1/chat/completions"),
-      model: "openai/gpt-oss-120b", key: env.GROQ_API_KEY },
+      model: mh("groq-120b", "openai/gpt-oss-120b"), key: env.GROQ_API_KEY },
     // PREVIEW — Groq: "evaluation purposes only, should not be used
     // in production" (research 2026-11-08). Best Arabic, so it stays
     // as the second Groq leg (used after gpt-oss-120b), never the
     // production default.
     { id: "groq-qwen", rank: 9, status: "proven", kind: "openai",
       endpoint: v("LLM_GROQ_ENDPOINT", "https://api.groq.com/openai/v1/chat/completions"),
-      model: v("LLM_GROQ_MODEL", "qwen/qwen3.8-27b"), key: env.GROQ_API_KEY },
+      model: m("groq-qwen", "LLM_GROQ_MODEL", "qwen/qwen3.8-27b"), key: env.GROQ_API_KEY },
     { id: "groq-20b", rank: 10, status: "proven", kind: "openai",
       endpoint: v("LLM_GROQ_ENDPOINT", "https://api.groq.com/openai/v1/chat/completions"),
-      model: "openai/gpt-oss-20b", key: env.GROQ_API_KEY },
+      model: mh("groq-20b", "openai/gpt-oss-20b"), key: env.GROQ_API_KEY },
     // KEYLESS (v3): the OVH endpoint is anonymous (2 RPM, no key
     // needed — verified live 2026-11-10: empty-Bearer accepted,
     // Qwen3.8-27B answered in 1.7 s). `noKey: true` exempts this
@@ -833,24 +841,24 @@ function llmLegs(env) {
     // no content within the 30 s per-leg timeout — never use it here.
     { id: "ovh", rank: 11, status: "test-first", kind: "openai", testFlag: "OVH_TEST_ENABLED", noKey: true,
       endpoint: v("LLM_OVH_ENDPOINT", "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1/chat/completions"),
-      model: v("LLM_OVH_MODEL", "Qwen3.8-27B"), key: env.OVH_API_KEY || "" },
+      model: m("ovh", "LLM_OVH_MODEL", "Qwen3.8-27B"), key: env.OVH_API_KEY || "" },
     // --- OLD legs (legacy last-resort) ---
     // REMOVED 2026-11-14 (dormant-legs package, approved by Momo): rank 12 Mistral — legacy last-resort leg, key expires 2026-12-01, no verified free tier path. Ranks are not renumbered.
     { id: "llm7", rank: 13, status: "legacy", kind: "openai",
       endpoint: v("LLM_LLM7_ENDPOINT", "https://api.llm7.io/v1/chat/completions"),
-      model: v("LLM_LLM7_MODEL", ""), key: env.LLM7_API_KEY },
+      model: m("llm7", "LLM_LLM7_MODEL", ""), key: env.LLM7_API_KEY },
     { id: "dahl", rank: 14, status: "legacy", kind: "openai",
       endpoint: v("LLM_DAHL_ENDPOINT", ""),
-      model: v("LLM_DAHL_MODEL", ""), key: env.DAHL_API_KEY },
+      model: m("dahl", "LLM_DAHL_MODEL", ""), key: env.DAHL_API_KEY },
     { id: "inferx", rank: 15, status: "legacy", kind: "openai",
       endpoint: v("LLM_INFERX_ENDPOINT", ""),
-      model: v("LLM_INFERX_MODEL", ""), key: env.INFERX_API_KEY },
+      model: m("inferx", "LLM_INFERX_MODEL", ""), key: env.INFERX_API_KEY },
     { id: "zro", rank: 16, status: "legacy", kind: "openai",
       endpoint: v("LLM_ZRO_ENDPOINT", ""),
-      model: v("LLM_ZRO_MODEL", ""), key: env.ZRO_API_KEY },
+      model: m("zro", "LLM_ZRO_MODEL", ""), key: env.ZRO_API_KEY },
     { id: "openrouter", rank: 17, status: "legacy", kind: "openai",
       endpoint: v("LLM_OPENROUTER_ENDPOINT", "https://openrouter.ai/api/v1/chat/completions"),
-      model: v("LLM_OPENROUTER_MODEL", ""), key: env.OPENROUTER_API_KEY },
+      model: m("openrouter", "LLM_OPENROUTER_MODEL", ""), key: env.OPENROUTER_API_KEY },
     // REMOVED 2026-11-11 (cleanup PR): rank 18 SambaNova — known-dead
     // (402 / free tier dead since Aug/Sep 2026); its vars were already
     // removed 2026-11-10. Ranks are not renumbered.
@@ -876,7 +884,7 @@ function llmLegs(env) {
     // created; leg is skipped while the key is absent).
     { id: "bazaarlink", rank: 25, status: "proven", kind: "openai",
       endpoint: v("LLM_BAZAARLINK_ENDPOINT", "https://api.bazaarlink.ai/v1/chat/completions"),
-      model: v("LLM_BAZAARLINK_MODEL", "qwen/qwen3.7-flash"), key: env.BAZAARLINK_API_KEY },
+      model: m("bazaarlink", "LLM_BAZAARLINK_MODEL", "qwen/qwen3.7-flash"), key: env.BAZAARLINK_API_KEY },
     // DEMOTED 2026-11-13 (llm-chain audit) to rank 26, last-resort: NVIDIA API Trial Terms
     // §1.2/§1.4 bar production use ("for limited trial purposes only and without use of the
     // API Service or Generated Content in production"). Fires only after every other leg fails.
@@ -899,7 +907,7 @@ function llmLegs(env) {
     // V4.1 Flash directly and is unaffected.
     { id: "nim", rank: 26, status: "legacy", kind: "openai",
       endpoint: v("LLM_NIM_ENDPOINT", "https://integrate.api.nvidia.com/v1/chat/completions"),
-      model: v("LLM_NIM_MODEL", "deepseek-ai/deepseek-v4.1-flash"), key: env.NIM_API_KEY },
+      model: m("nim", "LLM_NIM_MODEL", "deepseek-ai/deepseek-v4.1-flash"), key: env.NIM_API_KEY },
     // REMOVED 2026-11-14 (dormant-legs package, approved by Momo): rank 27 Cohere — trial terms bar production/commercial use; key kept in CircleCI/repos for evaluation only. Ranks are not renumbered.
   ];
 }
@@ -918,6 +926,31 @@ const LLM_CHAT_TIMEOUT_MS = 30000; // per-leg timeout for /chat (long JSON repli
 const LLM_CHAT_BUDGET_MS = 80000; // whole-chain budget for /chat (keeps the request under the ~100 s edge timeout)
 const LLM_CHAT_MAX_TOKENS_DEFAULT = 4000; // a morning script JSON is thousands of tokens
 const LLM_CHAT_MAX_TOKENS_MAX = 8000;
+
+// Model overrides (auto-updater, 2026-11-16): KV key "kahwa:llm-models"
+// maps leg id -> model id. Written ONLY by the kahwa-model-checker
+// worker after a newer FREE model in the same family appears AND
+// passes the Arabic smoke test. One KV read per callLLM/callLLMChat/
+// healthCheck invocation (same pattern as loadBreakers). Missing /
+// invalid / no-KV -> {} (plain var / hardcoded default rules).
+// Values must be non-empty strings; "_meta" (audit trail) is ignored.
+// Delete the key to revert every leg to its pinned model, no deploy.
+const LLM_MODELS_KEY = "kahwa:llm-models";
+async function loadModelOverrides(env) {
+  if (!env.KAHWA_STATE) return {};
+  try {
+    const raw = await env.KAHWA_STATE.get(LLM_MODELS_KEY).catch(() => null);
+    if (!raw) return {};
+    const map = JSON.parse(raw);
+    if (!map || typeof map !== "object" || Array.isArray(map)) return {};
+    const out = {};
+    for (const [k, val] of Object.entries(map)) {
+      if (k === "_meta") continue;
+      if (typeof val === "string" && val.trim()) out[k] = val.trim();
+    }
+    return out;
+  } catch { return {}; }
+}
 
 async function loadBreakers(env) {
   if (!env.KAHWA_STATE) return {};
@@ -969,7 +1002,9 @@ function parseGoDurationMs(v) {
 // leave unset in production) starts the walk at that leg; the
 // order below it is unchanged.
 async function callLLM(env, item) {
-  const legs = llmLegs(env);
+  const overrides = await loadModelOverrides(env);
+  if (Object.keys(overrides).length) log("llm_model_override", { overrides });
+  const legs = llmLegs(env, overrides);
   const breakers = await loadBreakers(env);
   const t0 = Date.now();
   let dirty = false;
@@ -1423,7 +1458,9 @@ async function callWorkersAIRaw(env, model, messages, maxTokens, temperature) {
 async function callLLMChat(env, messages, opts) {
   const maxTokens = opts?.maxTokens ?? LLM_CHAT_MAX_TOKENS_DEFAULT;
   const temperature = opts?.temperature ?? 0.4;
-  const legs = llmLegs(env);
+  const overrides = await loadModelOverrides(env);
+  if (Object.keys(overrides).length) log("llm_model_override", { overrides });
+  const legs = llmLegs(env, overrides);
   const breakers = await loadBreakers(env);
   const t0 = Date.now();
   let dirty = false;
@@ -3314,7 +3351,9 @@ async function healthCheck(env) {
   // ZAI_TEST_ENABLED="true". Mistral and the other old legs are
   // restored last-resort legs — they count when configured.
   let llm = "skipped (0 legs configured)";
-  const legs = llmLegs(env);
+  const overrides = await loadModelOverrides(env);
+  if (Object.keys(overrides).length) log("llm_model_override", { overrides });
+  const legs = llmLegs(env, overrides);
   const configured = legs.filter((l) => {
     if (l.kind === "none") return false;
     if (l.testFlag && (env[l.testFlag] || "false") !== "true") return false;
