@@ -885,9 +885,10 @@ function llmLegs(env, overrides) {
     { id: "bazaarlink", rank: 25, status: "proven", kind: "openai",
       endpoint: v("LLM_BAZAARLINK_ENDPOINT", "https://api.bazaarlink.ai/v1/chat/completions"),
       model: m("bazaarlink", "LLM_BAZAARLINK_MODEL", "qwen/qwen3.7-flash"), key: env.BAZAARLINK_API_KEY },
-    // DEMOTED 2026-11-13 (llm-chain audit) to rank 26, last-resort: NVIDIA API Trial Terms
-    // §1.2/§1.4 bar production use ("for limited trial purposes only and without use of the
-    // API Service or Generated Content in production"). Fires only after every other leg fails.
+    // DEMOTED 2026-11-13 (llm-chain audit) to rank 26, last-resort; EVAL-ONLY since 2026-11-15
+    // (NIM demotion): NVIDIA API Trial Terms §1.2/§1.4 bar production use ("for limited trial
+    // purposes only and without use of the API Service or Generated Content in production"), so
+    // the leg never fires on live traffic — only when NIM_EVAL_ONLY=true (explicit testing).
     // NIM_API_KEY is NOT set on the Worker today, so the leg skips until a key + slot exist.
     // Keep/drop is an owner decision — kept per the never-delete rule. Rank 3 now vacant.
     // EXISTING connected leg (not a candidate): secret NVIDIA_API_KEY
@@ -905,7 +906,7 @@ function llmLegs(env, overrides) {
     // nvidia-kimi DEAD. Fix nvidia-glm to glm-5.3-flash and drop /
     // re-point nvidia-kimi in lane_proxy.py — the Worker leg calls
     // V4.1 Flash directly and is unaffected.
-    { id: "nim", rank: 26, status: "legacy", kind: "openai",
+    { id: "nim", rank: 26, status: "legacy", kind: "openai", evalOnly: true,
       endpoint: v("LLM_NIM_ENDPOINT", "https://integrate.api.nvidia.com/v1/chat/completions"),
       model: m("nim", "LLM_NIM_MODEL", "deepseek-ai/deepseek-v4.1-flash"), key: env.NIM_API_KEY },
     // REMOVED 2026-11-14 (dormant-legs package, approved by Momo): rank 27 Cohere — trial terms bar production/commercial use; key kept in CircleCI/repos for evaluation only. Ranks are not renumbered.
@@ -1019,6 +1020,10 @@ async function callLLM(env, item) {
     }
     if (leg.testFlag && (env[leg.testFlag] || "false") !== "true") {
       log("llm_skip", { leg: leg.id, reason: "test-first flag off" });
+      continue;
+    }
+    if (leg.evalOnly && env.NIM_EVAL_ONLY !== "true") {
+      log("llm_skip", { leg: leg.id, reason: "eval-only leg (NIM trial terms bar production use)" });
       continue;
     }
     if (leg.kind === "none") {
@@ -1483,6 +1488,11 @@ async function callLLMChat(env, messages, opts) {
     if (leg.testFlag && (env[leg.testFlag] || "false") !== "true") {
       log("llm_chat_skip", { leg: leg.id, reason: "test-first flag off" });
       attempts.push({ id: leg.id, outcome: "skip", reason: "test-first flag off" });
+      continue;
+    }
+    if (leg.evalOnly && env.NIM_EVAL_ONLY !== "true") {
+      log("llm_chat_skip", { leg: leg.id, reason: "eval-only leg (NIM trial terms bar production use)" });
+      attempts.push({ id: leg.id, outcome: "skip", reason: "eval-only leg" });
       continue;
     }
     if (leg.kind === "none") {
@@ -3357,6 +3367,7 @@ async function healthCheck(env) {
   const configured = legs.filter((l) => {
     if (l.kind === "none") return false;
     if (l.testFlag && (env[l.testFlag] || "false") !== "true") return false;
+    if (l.evalOnly && env.NIM_EVAL_ONLY !== "true") return false;
     if (l.kind === "workers-ai") return !!env.AI;
     if (!l.key && !l.noKey) return false;
     if (l.kind === "openai" && (!l.endpoint || !l.model)) return false;
