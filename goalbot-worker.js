@@ -9,7 +9,9 @@ const ACTORS = [
 ];
 const GOALS_ONLY = true; // user wants goals + kickoff + full time only (2026-10-25)
 const env_kickoff = true; // kickoffs off to save the daily cap
-const MAX_AGE_MS = 15 * 60 * 1000; // ignore events older than 15 min
+const MAX_AGE_MS = 30 * 60 * 1000; // ignore events older than 30 min (raised 2026-11-14 from 15: busy-day ticks reach late actors after 15 min; dedupe still blocks re-posts)
+const FO_GRACE_MS = 5 * 60 * 1000; // shadow failover: wait 5 min after an event before presuming the live worker dead
+const FO_MAX_PENDING = 20; // cap on the pending-event store
 
 const TEAMS = {
   "Real Madrid": "ريال مدريد", "Barcelona": "برشلونة", "Atlético Madrid": "أتلتيكو مدريد",
@@ -51,7 +53,7 @@ const BIG = new Set([
   "Al-Hilal Saudi FC","Al Hilal","Al-Hilal","Al-Nassr","Al Nassr","Al-Ittihad FC","Al Ittihad","Al-Ahli Jeddah",
   "MC Alger","USM Alger","CR Belouizdad","JS Kabylie","ES Setif","CS Constantine","MC Oran",
   "Al Ahly","Zamalek","Esperance","Esperance Tunis","Wydad","Wydad Casablanca","Raja","Raja Casablanca","Algeria",
-  "Morocco","Tunisia","Egypt","Senegal","Nigeria","Ivory Coast","Cameroon","Ghana","South Africa","Mali","Libya","Mauritania","Saudi Arabia","Qatar","Iraq","Jordan","Japan","South Korea","Iran","Australia","Oman","Palestine","Syria","France","Spain","England","Germany","Italy","Portugal","Netherlands","Belgium","Croatia","Switzerland","Denmark","Turkey","Türkiye","Norway","Austria","Poland","Scotland","Sweden","Serbia","Ukraine","Wales","Brazil","Argentina","Uruguay","Colombia","Chile","Ecuador","Paraguay","Peru","USA","United States","Mexico","Canada",
+  "Morocco","Tunisia","Egypt","Senegal","Nigeria","Ivory Coast","Cameroon","Ghana","South Africa","Mali","Libya","Mauritania","Saudi Arabia","Qatar","Iraq","Jordan","Japan","South Korea","Iran","Australia","Oman","Palestine","Syria","France","Spain","England","Germany","Italy","Portugal","Netherlands","Belgium","Croatia","Switzerland","Denmark","Turkey","Türkiye","Norway","Austria","Poland","Scotland","Sweden","Serbia","Ukraine","Wales","Brazil","Argentina","Uruguay","Colombia","Chile","Ecuador","Paraguay","Peru","USA","United States","Mexico","Canada","Jamaica","Costa Rica","Panama","Honduras","Haiti",
 ]);
 const NICK = { "Raphael Dias Belloli": "رافينيا", "Vinícius Júnior": "فينيسيوس", "Vinicius Junior": "فينيسيوس", "Vinícius José Paixão de Oliveira Júnior": "فينيسيوس", "Rodrygo Silva de Goes": "رودريغو", "Pedro González López": "بيدري", "Pablo Martín Páez Gavira": "غافي", "Kylian Mbappé Lottin": "مبابي", "Kylian Mbappé": "مبابي", "Lamine Yamal Nasraoui Ebana": "لامين يامال", "Lamine Yamal": "لامين يامال", "Ederson Santana de Moraes": "إيدرسون", "Gabriel Fernando de Jesus": "غابرييل جيسوس", "Gabriel Teodoro Martinelli Silva": "مارتينيلي", "Bruno Guimarães Rodriguez Moura": "برونو غيماريش", "Lucas Tolentino Coelho de Lima": "لوكاس باكيتا", "Casemiro": "كاسيميرو", "Carlos Henrique Casimiro": "كاسيميرو", "Endrick Felipe Moreira de Sousa": "إندريك", "Neymar da Silva Santos Júnior": "نيمار", "Alisson Ramsés Becker": "أليسون", "Marcos Aoás Corrêa": "ماركينيوس", "Gabriel dos Santos Magalhães": "غابرييل", "Savio Moreira de Oliveira": "سافينيو", "Sávio Moreira de Oliveira": "سافينيو", "Rodrigo Hernández Cascante": "رودري", "Francisco Román Alarcón Suárez": "إيسكو", "Jorge Luiz Frello Filho": "جورجينيو", "Riyad Mahrez": "محرز", "Mohamed Salah Hamed Mahrous Ghaly": "محمد صلاح", "Mohamed Salah": "محمد صلاح", "Antony Matheus dos Santos": "أنتوني", "Raphinha": "رافينيا", "Vinicius Jr.": "فينيسيوس" };
 const AR = (x) => x && /[\u0600-\u06FF]/.test(x) && !/[A-Za-z]/.test(x);
@@ -62,7 +64,7 @@ const TEAMS_EXTRA = {"1. FC Heidenheim":"هايدنهايم","1. FC Köln":"كو
 // Order: exact dict -> normalized alias index (accents, punctuation, FC/CF/AFC..., St/Saint, Women/U21) -> KV verified cache (t3:/p3:)
 // -> English Wikipedia Arabic langlink -> Wikidata Arabic label -> Arabic Wikipedia search (phonetic check) -> Gemini press spelling (phonetic check)
 // -> careful phonetic transliteration (last resort, not cached, logged to KV rev:names). Google-translate meanings are never used for names.
-const NM_DROP = new Set(["fc", "cf", "afc", "sfc", "sc", "ac", "as", "ssc", "cd", "ud", "club", "de", "del", "calcio", "football", "futbol", "the", "fk", "sk", "bk", "ec", "se", "cr", "1907"]);
+const NM_DROP = new Set(["fc", "cf", "afc", "sfc", "sc", "ac", "as", "ssc", "cd", "ud", "club", "de", "del", "calcio", "football", "futbol", "foot", "the", "and", "fk", "sk", "bk", "ec", "se", "cr", "1907"]); // "and" 2026-11-15: "Bosnia and Herzegovina" == "Bosnia-Herzegovina" — one team; filler word, like "the" + "foot" (2026-11-14)
 const NM_W = new Set(["women", "woman", "w", "wfc", "femenino", "feminin", "feminine", "femminile", "frauen", "ladies", "fem"]);
 const nmBase = (s) => String(s || "").replace(/ø/g, "o").replace(/Ø/g, "O").replace(/æ/g, "ae").replace(/Æ/g, "Ae").replace(/ß/g, "ss").replace(/[łŁ]/g, "l").replace(/[đĐ]/g, "d").replace(/ı/g, "i").replace(/œ/g, "oe")
   .normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
@@ -355,9 +357,15 @@ function goalHead(team, sc, min) {
   const o = [`⚽ هدف لـ${team}!`, `⚽ ${team} يسجل!`, `⚽ هدددف!`, `⚽ ${team} تهز الشباك!`];
   return o[(parseInt(min) + +sc.hs * 3 + +sc.as * 7) % o.length];
 }
+// country flag emoji for a national team (owner 2026-11-14: flags in the caption too, not only on the card). Clubs have no NAT_ISO entry -> no flag.
+// 2026-11-15: subdivision flags — regional-indicator maths only works for 2-letter codes;
+// "gb-eng" etc. produced garbage (England showed as 🇬🇧🇒🇪🇳🇬). England/Scotland/Wales get
+// their proper tag-sequence flags; Northern Ireland has no Unicode flag → 🇬🇧.
+const FLAG_SUB = {"gb-eng":"\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}","gb-sct":"\u{1F3F4}\u{E0067}\u{E0062}\u{E0073}\u{E0063}\u{E0074}\u{E007F}","gb-wls":"\u{1F3F4}\u{E0067}\u{E0062}\u{E0077}\u{E006C}\u{E0073}\u{E007F}","gb-nir":"\u{1F1EC}\u{1F1E7}"};
+const flagOf = (name) => { try { const iso = NAT_ISO[teamKey(name).k]; if (!iso) return ""; if (FLAG_SUB[iso]) return FLAG_SUB[iso] + " "; if (iso.length !== 2) return ""; return String.fromCodePoint(...[...iso.toUpperCase()].map((c) => 127397 + c.charCodeAt(0))) + " "; } catch { return ""; } };
 // one team per line so the score is never ambiguous in RTL (user, 2026-10-25)
 function scoreLine(sc) {
-  return `🔸 ${tr(sc.home)}: ${sc.hs}\n🔸 ${tr(sc.away)}: ${sc.as}`;
+  return `🔸 ${flagOf(sc.home)}${tr(sc.home)}: ${sc.hs}\n🔸 ${flagOf(sc.away)}${tr(sc.away)}: ${sc.as}`;
 }
 // goal scorers of one match from the league feed (for the full-time post)
 let LAST_SC = null;
@@ -372,27 +380,119 @@ function scorersBlock(texts, sc) {
   const byScore = new Map(); // latest post per scoreline (drops goals later cancelled by VAR)
   for (const t of texts.slice().reverse()) { // oldest -> newest
     const line = t.split("\n")[0], g = goalInfo(line); if (!g) continue;
-    const s2 = parseScore(line.replace(/\s\((?!agg)[^)]*\)/g, "")); if (!s2 || s2.home !== sc.home || s2.away !== sc.away) continue;
+    const s2 = parseScore(line.replace(/\s\((?!agg)[^)]*\)/g, "")); if (!s2 || teamKey(s2.home).k !== teamKey(sc.home).k || teamKey(s2.away).k !== teamKey(sc.away).k) continue; // 2026-11-15: teamKey compare — "Bosnia-Herzegovina" vs "Bosnia and Herzegovina" are the same team
     byScore.set(`${s2.hs}-${s2.as}`, g);
   }
   const goals = [...byScore.values()].filter((g) => g).sort((a, b) => eval(a.min) - eval(b.min));
   if (!goals.length || goals.length !== +sc.hs + +sc.as) return ""; // never publish an incomplete or wrong list
   const per = {};
   const lines = [sc.home, sc.away].map((team) => {
-    const gs = goals.filter((g) => g.team.replace(/\s*\(.*?\)/g, "").trim() === team);
+    const gs = goals.filter((g) => teamKey(g.team).k === teamKey(team).k); // 2026-11-15: teamKey compare, same reason
     if (!gs.length) return null;
     const by = new Map();
     for (const g of gs) { const k = g.p; if (!by.has(k)) by.set(k, []); by.get(k).push(`${g.min}'${g.pen ? " (ركلة جزاء)" : g.og ? " (ضد مرماه)" : ""}`); }
     per[team] = [...by].map(([p, ms]) => `${pl(p, team)} ${ms.map((x) => x.replace(" (ركلة جزاء)", " (ض.ج)").replace(" (ضد مرماه)", " (ع)")).join("، ")}`);
-    return `${tr(team)}: ` + [...by].map(([p, ms]) => `${pl(p, team)} ${ms.join("، ")}`).join(" - ");
+    return `${flagOf(team)}${tr(team)}: ` + [...by].map(([p, ms]) => `${pl(p, team)} ${ms.join("، ")}`).join(" - ");
   }).filter(Boolean);
   LAST_SC = { home: per[sc.home] || [], away: per[sc.away] || [], goals, sc };
   return lines.length ? `\n\n⚽ الأهداف:\n${lines.join("\n")}` : "";
 }
 function ftLine(sc) {
   const h = tr(sc.home), a = tr(sc.away), hs = +sc.hs, as = +sc.as;
-  if (hs === as) return `🏁 نهاية المباراة بالتعادل بين ${h} و${a}`;
-  return hs > as ? `🏁 نهاية المباراة بفوز ${h} على ${a}` : `🏁 نهاية المباراة بفوز ${a} على ${h}`;
+  if (hs === as) return `🏁 نهاية المباراة بالتعادل بين ${flagOf(sc.home)}${h} و${flagOf(sc.away)}${a}`;
+  return hs > as ? `🏁 نهاية المباراة بفوز ${flagOf(sc.home)}${h} على ${flagOf(sc.away)}${a}` : `🏁 نهاية المباراة بفوز ${flagOf(sc.away)}${a} على ${flagOf(sc.home)}${h}`;
+}
+// ESPN fallback for the scorers list when the feed never posted the goals (Uganda-Botswana 2026-11-14: the caf actor posted FT but the goals sat past the fetch window). ESPN summary details carry minute + team but NO scorer names, so the fallback lists team + minute only.
+const ESPN_FALLBACK_LG = (lg) => { const L = String(lg || ""); if (/Africa Cup/i.test(L)) return /Qualif/i.test(L) ? "caf.nations_qual" : "caf.nations"; if (/Nations League/i.test(L)) return "uefa.nations"; if (/World Cup/i.test(L) && /Qualif/i.test(L)) return "fifa.worldq"; if (/^Premier League$/i.test(L)) return "eng.1"; if (/^La Liga$/i.test(L)) return "esp.1"; if (/^Serie A$/i.test(L)) return "ita.1"; if (/^Bundesliga$/i.test(L)) return "ger.1"; if (/^Ligue 1$/i.test(L)) return "fra.1"; if (/Champions League/i.test(L)) return "uefa.champions"; if (/Europa League/i.test(L) && !/Conference/i.test(L)) return "uefa.europa"; if (/CAF Champions League/i.test(L)) return "caf.champions"; if (/CAF Confederation Cup/i.test(L)) return "caf.confed"; return ""; }; // extended 2026-11-14 (merged stats card): top leagues too — same fail-closed mapping, also feeds the scorers fallback
+// FotMob matchDetails (same FMUA headers as the referee leg): one call gives goals + stats.
+// The fm id IS the FotMob match id ("fm" + mt.id), so no ESPN-id resolution is needed here.
+async function fmDetails(env, mid) {
+  try { const r = await fetch(`https://www.fotmob.com/api/data/matchDetails?matchId=${mid}`, FMUA); if (!r.ok) return null; return await r.json(); } catch { return null; }
+}
+function fmScorersFrom(det, sc) { // same shape as espnScorersFallback {blk, home, away} — but WITH scorer names (ESPN path is minutes-only)
+  const evs = (det?.content?.matchFacts?.events?.events || []).filter((x) => x && x.type === "Goal");
+  if (!evs.length || evs.length !== +sc.hs + +sc.as) return null; // never publish an incomplete or wrong list
+  const goals = evs.map((x) => {
+    const min = String(x.timeStr ?? x.time).replace(/\s+/g, ""); // "90 + 4" -> "90+4"
+    const pen = x.goalDescription === "Penalty" || x.suffix === "Pen";
+    const og = x.ownGoal === true || x.suffix === "OG";
+    const team = x.isHome ? sc.home : sc.away; // FotMob isHome is the CREDITED side for every goal incl. OGs (verified live 2026-11-16: Karnicnik OG, Slovenia player, isHome=false -> Kosovo, newScore [0,2]) — NO flip
+    return { min, pen, og, team, p: x.player?.name || "", t: +x.time || 0, ot: +x.overloadTime || 0 };
+  }).sort((a, b) => (a.t - b.t) || (a.ot - b.ot));
+  const per = {};
+  const lines = [sc.home, sc.away].map((team) => {
+    const gs = goals.filter((g) => teamKey(g.team).k === teamKey(team).k);
+    if (!gs.length) return null;
+    const by = new Map();
+    for (const g of gs) { if (!by.has(g.p)) by.set(g.p, []); by.get(g.p).push(`${g.min}'${g.pen ? " (ركلة جزاء)" : g.og ? " (ضد مرماه)" : ""}`); }
+    per[team] = [...by].map(([p, ms]) => `${pl(p, team)} ${ms.map((x) => x.replace(" (ركلة جزاء)", " (ض.ج)").replace(" (ضد مرماه)", " (ع)")).join("، ")}`); // card columns: short markers, same as scorersBlock/LAST_SC
+    return `${flagOf(team)}${tr(team)}: ` + [...by].map(([p, ms]) => `${pl(p, team)} ${ms.join("، ")}`).join(" - "); // caption: full markers, same as scorersBlock
+  }).filter(Boolean);
+  if (!lines.length) return null;
+  return { blk: `\n\n⚽ الأهداف:\n${lines.join("\n")}`, home: per[sc.home] || [], away: per[sc.away] || [] };
+}
+function fmStatsFrom(det) { // same shape as espnStatsFor {home, away} with string fields; FirstHalf preferred (All is identical at HT)
+  const per = det?.content?.stats?.Periods?.FirstHalf ?? det?.content?.stats?.Periods?.All;
+  if (!per) return null;
+  const items = (per.stats || []).flatMap((g) => g.stats || []);
+  const find = (k) => items.find((x) => x && x.key === k && Array.isArray(x.stats) && typeof x.stats[0] === "number" && typeof x.stats[1] === "number");
+  const bp = find("BallPossesion"), sh = find("total_shots"), ot = find("ShotsOnTarget"), co = find("corners"); // note FotMob's own typo: BallPossesion
+  const ap = items.find((x) => x && x.key === "accurate_passes" && Array.isArray(x.rawStats) && x.rawStats[0]?.total && x.rawStats[1]?.total);
+  if (!bp || !sh || !ot || !co || !ap) return null; // fail-closed, same gates as espnStatsFor
+  const pa = find("passes");
+  const passes = pa ? [String(pa.stats[0]), String(pa.stats[1])] : [String(ap.rawStats[0].total), String(ap.rawStats[1].total)];
+  const pct = (r) => String(Math.round((r.value / r.total) * 100));
+  const one = (i) => ({ poss: String(bp.stats[i]), shots: String(sh.stats[i]), onTarget: String(ot.stats[i]), passes: passes[i], passPct: pct(ap.rawStats[i]), corners: String(co.stats[i]) });
+  return { home: one(0), away: one(1) };
+}
+async function espnScorersFallback(env, sc) {
+  const lg = ESPN_FALLBACK_LG(sc.league); if (!lg) return null;
+  const evs = await espnEvents(env, lg, ymd(new Date()));
+  const e = (evs || []).find((x) => teamKey(x.home || "").k === teamKey(sc.home).k && teamKey(x.away || "").k === teamKey(sc.away).k) || (evs || []).find((x) => teamKey(x.home || "").k === teamKey(sc.away).k && teamKey(x.away || "").k === teamKey(sc.home).k);
+  if (!e) return null;
+  if (String(e.id).startsWith("fm")) { const det = await fmDetails(env, String(e.id).slice(2)); return det ? fmScorersFrom(det, sc) : null; } // FotMob id IS the FotMob match id: goals + names from matchDetails
+  const j = await (await fetch(`https://site.api.espn.com/apis/site/v2/sports/soccer/${lg}/summary?event=${e.id}`, EH)).json();
+  const det = ((j.header || {}).competitions || [{}])[0].details || [];
+  const goals = det.filter((d) => d && d.clock && d.clock.displayValue && d.team && d.team.displayName && d.scoringPlay !== false).map((d) => ({ min: String(d.clock.displayValue).replace("'", ""), team: d.team.displayName })); // 2026-11-15: scoringPlay !== false — a card in the details list must not break the 5-goal count
+  if (!goals.length || goals.length !== +sc.hs + +sc.as) return null;
+  goals.sort((a, b) => parseInt(a.min) - parseInt(b.min));
+  const per = {};
+  const lines = [sc.home, sc.away].map((team) => {
+    const gs = goals.filter((g) => teamKey(g.team).k === teamKey(team).k);
+    if (!gs.length) return null;
+    per[team] = gs.map((g) => `هدف ${g.min}'`);
+    return `${flagOf(team)}${tr(team)}: ` + gs.map((g) => `هدف ${g.min}'`).join("، ");
+  }).filter(Boolean);
+  if (!lines.length) return null;
+  return { blk: `\n\n⚽ الأهداف:\n${lines.join("\n")}`, home: per[sc.home] || [], away: per[sc.away] || [] };
+}
+// Merged FT/HT stats card (owner 2026-11-14, deep research: no big channel posts a separate stats post — the
+// stats ride on the FT/HT card itself). Reads the ESPN summary boxscore (live totals, final at the whistle —
+// no official Opta revision window exists, so no wait) and returns the 6 stats per team, or null (fail-closed
+// -> the caller keeps the standard FT/HT card). One fetch per FT/HT post; no KV cache (HT != FT numbers).
+async function espnStatsFor(env, sc) {
+  const lg = ESPN_FALLBACK_LG(sc.league); if (!lg) return null;
+  const evs = await espnEvents(env, lg, ymd(new Date()));
+  const e = (evs || []).find((x) => teamKey(x.home || "").k === teamKey(sc.home).k && teamKey(x.away || "").k === teamKey(sc.away).k) || (evs || []).find((x) => teamKey(x.home || "").k === teamKey(sc.away).k && teamKey(x.away || "").k === teamKey(sc.home).k);
+  if (!e) return null;
+  if (String(e.id).startsWith("fm")) { const det = await fmDetails(env, String(e.id).slice(2)); return det ? fmStatsFrom(det) : null; } // FotMob id IS the FotMob match id: HT stats from matchDetails
+  const j = await (await fetch(`https://site.api.espn.com/apis/site/v2/sports/soccer/${lg}/summary?event=${e.id}`, EH)).json();
+  const teams = (j.boxscore || {}).teams || [];
+  const one = (t) => {
+    const arr = t.statistics || [];
+    const get = (n) => { const s = arr.find((x) => x.name === n); return s ? s.displayValue : null; };
+    const poss = parseFloat(get("possessionPct")), pass = parseFloat(get("passPct"));
+    if (poss === null || isNaN(poss) || pass === null || isNaN(pass)) return null;
+    const num = (n) => { const v = get(n); return v === null ? null : String(Math.round(parseFloat(v))); };
+    const shots = num("totalShots"), onT = num("shotsOnTarget"), passes = num("totalPasses"), corners = num("wonCorners");
+    if ([shots, onT, passes, corners].some((v) => v === null)) return null;
+    return { poss: String(Math.round(poss)), shots, onTarget: onT, passes, passPct: String(Math.round(pass * 100)), corners };
+  };
+  const h = teams.find((t) => t.homeAway === "home") || teams.find((t) => (t.team || {}).displayName && teamKey(t.team.displayName).k === teamKey(sc.home).k);
+  const a = teams.find((t) => t.homeAway === "away") || teams.find((t) => (t.team || {}).displayName && teamKey(t.team.displayName).k === teamKey(sc.away).k);
+  if (!h || !a) return null;
+  const hs = one(h), as = one(a); if (!hs || !as) return null;
+  return { home: hs, away: as };
 }
 function leagueAr(l) {
   const map = { "Premier League": "الدوري الإنجليزي", "La Liga": "الدوري الإسباني", "Serie A": "الدوري الإيطالي",
@@ -427,7 +527,7 @@ const csz = (s, w, max) => Math.max(28, Math.min(max, Math.floor(w / (0.55 * Mat
 // ===== Crests / flags on live cards (user 2026-10-27): ESPN team logos per league, TheSportsDB badges for the Algerian league, flagcdn for
 // national teams. A crest is used only when exactly one team of the source matches (normalized name or same dictionary Arabic name); both teams
 // must have one, else the card stays text-only and the miss is logged in /?review=1 (kind C). Lists cached 7 days in the state store (crestl:<src>).
-const CREST_LG = { "epl.goalbot.dev": ["eng.1"], "laliga.goalbot.dev": ["esp.1"], "seriea.goalbot.dev": ["ita.1"], "bundesliga.goalbot.dev": ["ger.1"], "ligue1.goalbot.dev": ["fra.1"],
+const CREST_LG = { "epl.goalbot.dev": ["eng.1", "eng.2"], "laliga.goalbot.dev": ["esp.1", "esp.2"], "seriea.goalbot.dev": ["ita.1", "ita.2"], "bundesliga.goalbot.dev": ["ger.1", "ger.2"], "ligue1.goalbot.dev": ["fra.1", "fra.2"], // 2nd divisions 2026-11-14: cup matches bring 2nd-tier clubs (Clermont Foot, Ligue 2 — crest-miss 2026-11-14)
   "ucl.goalbot.dev": ["uefa.champions", "uefa.europa", "uefa.europa.conf"], "caf.goalbot.dev": ["caf.champions", "caf.confed"], "algeria.goalbot.dev": ["tsdb:4753"] };
 const CREST_ALL = ["uefa.champions", "eng.1", "esp.1", "ita.1", "ger.1", "fra.1", "uefa.europa"];
 const NAT_ISO = Object.fromEntries(("algeria:dz,morocco:ma,tunisia:tn,egypt:eg,libya:ly,sudan:sd,mauritania:mr,senegal:sn,mali:ml,ivory coast:ci,cote d ivoire:ci,ghana:gh,nigeria:ng,cameroon:cm,"
@@ -440,7 +540,18 @@ const NAT_ISO = Object.fromEntries(("algeria:dz,morocco:ma,tunisia:tn,egypt:eg,l
   + "switzerland:ch,austria:at,denmark:dk,sweden:se,norway:no,finland:fi,iceland:is,poland:pl,czechia:cz,czech republic:cz,slovakia:sk,hungary:hu,romania:ro,bulgaria:bg,serbia:rs,slovenia:si,"
   + "bosnia and herzegovina:ba,montenegro:me,north macedonia:mk,albania:al,kosovo:xk,greece:gr,turkey:tr,turkiye:tr,ukraine:ua,georgia:ge,armenia:am,azerbaijan:az,kazakhstan:kz,cyprus:cy,luxembourg:lu,"
   + "brazil:br,argentina:ar,uruguay:uy,colombia:co,chile:cl,peru:pe,ecuador:ec,paraguay:py,bolivia:bo,venezuela:ve,mexico:mx,united states:us,usa:us,canada:ca,costa rica:cr,panama:pa,jamaica:jm,honduras:hn,"
-  + "el salvador:sv,guatemala:gt,haiti:ht,trinidad and tobago:tt,curacao:cw,new zealand:nz").split(",").map((x) => x.split(":")));
+  + "el salvador:sv,guatemala:gt,haiti:ht,trinidad and tobago:tt,curacao:cw,new zealand:nz,"
+  // 2026-11-14: Pakistan + Bangladesh crest-miss (FT post 122111105751518080 went out flag-less) — NAT_ISO lacked them; completed here with all
+  // other missing FIFA members so no national team in any feed (AFC/CAF/UEFA/CONMEBOL/CONCACAF/WC) misses its flag again. Keys must match teamKey()
+  // output (lowercase, spaces, "st"->"saint", diacritics stripped); codes are flagcdn ISO alpha-2.
+  + "pakistan:pk,bangladesh:bd,nepal:np,sri lanka:lk,myanmar:mm,afghanistan:af,turkmenistan:tm,singapore:sg,philippines:ph,cambodia:kh,laos:la,lao pdr:la,brunei:bn,brunei darussalam:bn,mongolia:mn,hong kong:hk,macau:mo,macao:mo,taiwan:tw,chinese taipei:tw,maldives:mv,bhutan:bt,timor leste:tl,east timor:tl,guam:gu,"
+  + "fyr macedonia:mk,macedonia:mk,bosnia:ba,faroe islands:fo,gibraltar:gi,liechtenstein:li,malta:mt,andorra:ad,san marino:sm,moldova:md,estonia:ee,latvia:lv,lithuania:lt,belarus:by,russia:ru,"
+  // 2026-11-15: and-less aliases — ESPN/feed write "Bosnia-Herzegovina" (key "bosnia herzegovina"),
+  // "Trinidad & Tobago" etc.; without these the flag/crest/ESPN lookups miss.
+  + "bosnia herzegovina:ba,trinidad tobago:tt,saint kitts nevis:kn,antigua barbuda:ag,sao tome principe:st,saint vincent grenadines:vc,turks caicos:tc,turks caicos islands:tc,"
+  + "guyana:gy,suriname:sr,"
+  + "belize:bz,nicaragua:ni,dominican republic:do,cuba:cu,bermuda:bm,barbados:bb,grenada:gd,saint lucia:lc,saint vincent and the grenadines:vc,antigua and barbuda:ag,saint kitts and nevis:kn,dominica:dm,aruba:aw,bahamas:bs,puerto rico:pr,us virgin islands:vi,u s virgin islands:vi,british virgin islands:vg,cayman islands:ky,turks and caicos:tc,turks and caicos islands:tc,anguilla:ai,montserrat:ms,martinique:mq,guadeloupe:gp,french guiana:gf,sint maarten:sx,saint martin:mf,bonaire:bq,"
+  + "fiji:fj,papua new guinea:pg,solomon islands:sb,vanuatu:vu,new caledonia:nc,tahiti:pf,samoa:ws,american samoa:as,tonga:to,cook islands:ck,kiribati:ki,tuvalu:tv").split(",").map((x) => x.split(":")));
 const NAT_ACTORS = /^(uefa|conmebol|afc|concacaf|worldcup)\.goalbot\.dev$/;
 async function crestList(env, src) {
   const ck = "crestl:" + src;
@@ -471,18 +582,25 @@ async function crestFor(env, name, actor = "") {
   for (const s of srcs) {
     if (s.startsWith("tsdb:")) { const u = await crestTsdb(env, name, "Algerian Ligue 1"); if (u) return { u }; continue; }
     const L = await crestList(env, s); if (!L) continue; const u = crestMatch(L, name); if (u) return { u }; }
+  const ug = await crestTsdb(env, name, null); if (ug) return { u: ug }; // general TheSportsDB fallback (2026-11-14: lower-division cup clubs)
   return null;
 }
-async function crestTsdb(env, name, league) { // TheSportsDB team search; accepted only for that league + exact normalized name/alternate, unique
-  const ck = "crestt:" + teamKey(name).k;
+async function crestTsdb(env, name, league) { // TheSportsDB team search; accepted only for exact normalized name/alternate + unique badge.
+  // league set -> only that league (Algerian path); league null -> any league (general club fallback, 2026-11-14: lower-division cup clubs
+  // like Vendée Fontenay are in no ESPN list). Retries accent-stripped (Vendée -> Vendee). A fetch error caches nothing (retry next card).
+  const ck = (league ? "crestt:" : "cresttg:") + teamKey(name).k;
   try { const c = await env.STATE.get(ck); if (c !== null && c !== undefined) return c || null; } catch {}
-  let u = null;
-  try {
-    const j = await (await fetch(`https://www.thesportsdb.com/api/v1/json/123/searchteams.php?t=${encodeURIComponent(name)}`, { signal: AbortSignal.timeout(8000) })).json();
-    const hit = (j.teams || []).filter((t) => t.strLeague === league && t.strBadge && [t.strTeam, ...String(t.strTeamAlternate || "").split(",")].some((n) => n.trim() && teamKey(n).k === teamKey(name).k));
-    const us = [...new Set(hit.map((t) => t.strBadge))]; u = us.length === 1 ? us[0] : null;
-  } catch { return null; }
-  try { await env.STATE.put(ck, u || "", { expirationTtl: u ? 30 * 86400 : 86400 }); } catch {}
+  let u = null, ok = false;
+  for (const q of [...new Set([name, nmBase(name)])]) {
+    if (u) break;
+    try {
+      const j = await (await fetch(`https://www.thesportsdb.com/api/v1/json/123/searchteams.php?t=${encodeURIComponent(q)}`, { signal: AbortSignal.timeout(8000) })).json();
+      ok = true;
+      const hit = (j.teams || []).filter((t) => (!league || t.strLeague === league) && t.strBadge && [t.strTeam, ...String(t.strTeamAlternate || "").split(",")].some((n) => n.trim() && teamKey(n).k === teamKey(name).k));
+      const us = [...new Set(hit.map((t) => t.strBadge))]; u = us.length === 1 ? us[0] : null;
+    } catch {}
+  }
+  if (ok) { try { await env.STATE.put(ck, u || "", { expirationTtl: u ? 30 * 86400 : 86400 }); } catch {} }
   return u;
 }
 async function cardCrests(env, card, actor) { // sets card.hcr / card.acr only when BOTH are verified
@@ -511,11 +629,11 @@ function crestLayers(c) { // inside the score band, at the outer ends; names mov
 // Detected by ESPN league id (CAF_LG), exact feed league name (CAF_LG_NAMES) or cx logo key (CAF_LOGO_KEYS). Extra placements off: CAF_MARKS=false.
 const CAF_EMB_ID = "kahwa_caf_emblem";
 const CAF_OFFICIAL = { cafcl: "kahwa_br:cxl_cafcl", cafcc: "kahwa_logo_cafcc", cafsc: "kahwa_br:cxl_cafsc" };
-const CAF_LG_KEY = { "caf.champions": "cafcl", "caf.confed": "cafcc", "caf.super_cup": "cafsc" };
-const CAF_NAME_KEY = { "CAF Champions League": "cafcl", "CAF Confederation Cup": "cafcc", "CAF Super Cup": "cafsc" };
+const CAF_LG_KEY = { "caf.champions": "cafcl", "caf.confed": "cafcc", "caf.super_cup": "cafsc", "caf.nations_qual": "cafnq" };
+const CAF_NAME_KEY = { "CAF Champions League": "cafcl", "CAF Confederation Cup": "cafcc", "CAF Super Cup": "cafsc", "Africa Cup of Nations - Qualification": "cafnq" };
 const CAF_LG = new Set(Object.keys(CAF_LG_KEY));
 const CAF_LG_NAMES = new Set(Object.keys(CAF_NAME_KEY));
-const CAF_LOGO_KEYS = new Set(["cafcl", "cafcc", "cafsc"]);
+const CAF_LOGO_KEYS = new Set(["cafcl", "cafcc", "cafsc", "cafnq"]);
 let CAF_EMB_ON = true; // extra CAF placements (live corner, lineup, bracket, fallback card)
 let CAF_FORCE_EMB = false; // CAF_EMBLEM=true -> our emblem instead of the official logos (emergency only)
 const cafLayerId = (key) => (!CAF_FORCE_EMB && CAF_OFFICIAL[key]) ? CAF_OFFICIAL[key] : CAF_EMB_ID;
@@ -526,6 +644,7 @@ function cardUrl(type, c) {
   const t = (txt, size, col, g, x, y) => L.push(`l_text:CairoBold.ttf_${size}:${cenc(guardText(txt, true).text)},co_rgb:${col}/fl_layer_apply,g_${g},x_${x},y_${y}`);
   const cr = c.hcr && c.acr;
   if (cr) L.push(...crestLayers(c));
+  if (c.lg) t(c.lg, csz(c.lg, c.caf ? 500 : 700, 34), "FFD400", "north", c.caf ? 100 : 0, 48); // world-class header: competition name on every card (research 2026-11-14: every big channel does it) — shifted right when the emblem sits top-right, so it clears the baked KAHWA badge (left) and the emblem (right)
   if (c.home) t(c.home, cr ? csz(c.home, 250, 56) : csz(c.home, 330, 64), "FFFFFF", "east", cr ? 168 : 70, 200);
   if (c.away) t(c.away, cr ? csz(c.away, 250, 56) : csz(c.away, 330, 64), "FFFFFF", "west", cr ? 168 : 70, 200);
   if (type !== "ko") { t(String(c.hs), 120, "FFD400", "center", 72, 195); t(String(c.as), 120, "FFD400", "center", -72, 195); }
@@ -535,11 +654,215 @@ function cardUrl(type, c) {
     const fs = Math.max(20, Math.min(36, Math.floor(165 / (n * 1.55)), Math.floor(440 / (0.5 * Math.max(1, longest)))));
     const st = (txt, g, al) => txt && L.push(`l_text:CairoBold.ttf_${fs}_${al}_line_spacing_-4:${cenc(guardText(txt, true).text)},co_rgb:FFD400/fl_layer_apply,g_${g},x_70,y_845`);
     st(c.hsc, "north_east", "right"); st(c.asc, "north_west", "left");
-  } else if (c.sub) t(c.sub, csz(c.sub, 960, 58), "FFFFFF", "center", 0, 390);
+  } else if (c.sub) t(c.sub, csz(c.sub, 960, type === "goal" ? 64 : 58), type === "goal" ? "FFD400" : "FFFFFF", "center", 0, 390); // goal: scorer line is the hero (gold, larger); others: competition name when no scorers
+  if (type === "ko" && c.dt) t(c.dt, csz(c.dt, 960, 24), "FFFFFF", "north", 0, 958); // KO fixture line: date + three clocks
   if (type === "ft" && c.pp) L.unshift(...ppLayers(c.pp));
   if (c.caf && CAF_EMB_ON) L.push(cafMarkL(c.caf === true ? "" : c.caf, 124, "north_east", 50, 28));
-  return `https://res.cloudinary.com/rilfrzt6/image/upload/${L.join("/")}/q_87/kahwa_${type}.jpg`;
+  const base = (type === "ht" || type === "red") ? `kahwa_br/kahwa_${type}` : `kahwa_${type}`; // ht + red bases live under kahwa_br/ (unsigned preset forces the folder)
+  return `https://res.cloudinary.com/rilfrzt6/image/upload/${L.join("/")}/q_87/${base}.jpg`;
 }
+// Merged FT/HT stats card (owner 2026-11-14): one card carrying score + scorers + the 6-row stats table,
+// on the kahwa_br/kahwa_stats_pro3 base (blue number cells + white numbers, scorer line under the score
+// band). Caller uses it ONLY when c.stats exists AND both teams have crests (hcr/acr); otherwise the
+// standard cardUrl above. Geometry verified against the rendered pro3 sample (merged-ft.jpg, 2026-11-14).
+function statsCardUrl(type, c) {
+  const L = [];
+  const t = (txt, size, col, g, x, y) => L.push(`l_text:CairoBold.ttf_${size}:${cenc(guardText(txt, true).text)},co_rgb:${col}/fl_layer_apply,g_${g},x_${x},y_${y}`);
+  t(type === "ft" ? "نهاية المباراة" : "نهاية الشوط الأول", 84, "FFFFFF", "north", 0, 40);
+  if (c.lg) t(c.lg, csz(c.lg, 700, 28), "FFD400", "north", 0, 135);
+  const fl = (cr, g) => { if (!cr || !cr.u) return; L.push(cr.flag ? `l_fetch:${b64u(cr.u)},w_118,h_80,c_fit,r_8/fl_layer_apply,g_${g},x_176,y_200` : `l_fetch:${b64u(cr.u)},w_84,h_84,c_fit/fl_layer_apply,g_${g},x_176,y_200`); };
+  fl(c.hcr, "north_west"); fl(c.acr, "north_east");
+  if (c.home) t(c.home, csz(c.home, 250, 32), "FFFFFF", "north", -305, 295);
+  if (c.away) t(c.away, csz(c.away, 250, 32), "FFFFFF", "north", 305, 295);
+  t(String(c.hs), 140, "FFD400", "center", -72, -250); t("-", 140, "FFFFFF", "center", 0, -250); t(String(c.as), 140, "FFD400", "center", 72, -250);
+  const scLine = [c.hsc, c.asc].filter(Boolean).join("\n").split("\n").filter(Boolean).join("، ");
+  if (scLine) t(scLine, csz(scLine, 960, 34), "FFD400", "north", 0, 416);
+  const rows = [["الاستحواذ (%)", c.stats.home.poss, c.stats.away.poss], ["التسديدات", c.stats.home.shots, c.stats.away.shots], ["على المرمى", c.stats.home.onTarget, c.stats.away.onTarget], ["التمريرات", c.stats.home.passes, c.stats.away.passes], ["دقة التمرير (%)", c.stats.home.passPct, c.stats.away.passPct], ["الركنيات", c.stats.home.corners, c.stats.away.corners]];
+  rows.forEach(([label, h, a], r) => { const y0 = 455 + r * 75; t(label, 30, "FFFFFF", "north", 0, y0 + 22); t(String(h), 40, "FFFFFF", "north", -395, y0 + 17); t(String(a), 40, "FFFFFF", "north", 395, y0 + 17); });
+  if (c.caf && CAF_EMB_ON) L.push(cafMarkL(c.caf === true ? "" : c.caf, 70, "north", 0, 920));
+  t("أخبار الكرة لحظة بلحظة | قهوة سبور", 24, "FFFFFF", "north", 0, 1010);
+  return `https://res.cloudinary.com/rilfrzt6/image/upload/${L.join("/")}/q_87/kahwa_br/kahwa_stats_pro3.jpg`;
+}
+// ---------- FIFA ranking (owner 2026-11-15: post the ranking every time FIFA
+// publishes a new one; Momo waits for the OFFICIAL 18 Nov 2026 release, NOT
+// the live/unofficial projection). PRIMARY source (owner 2026-11-15, "ركبو
+// في البوت"): FIFA's own FDCP API — found by JS-chunk analysis, verified live
+// 2026-11-15, NO auth/key: the schedule endpoint serves the official table
+// (211 teams) and the ranking page's _next/data JSON gives lastUpdateDate +
+// the current schedule id. GATE: before publication the schedule endpoint
+// serves the LIVE table, so a post is allowed ONLY when lastUpdateDate flips
+// to a new edition date — the DATE, never the table, decides. FALLBACK leg:
+// the Wikipedia module (official, structured, free) — any FIFA failure falls
+// back to it, fail-closed. NOTE: the OLD api.fifa.com /api/v3/rankings path
+// is STALE (Jul 2026) and ignores dateId — do NOT use it; the live path is
+// /api/v3/fifarankings/rankings/rankingsbyschedule. FIFA publishes ~5-6x/year,
+// NOT strictly monthly; the Worker detects a new release by polling
+// lastUpdateDate, whatever the date. Schedule-id pattern (validated):
+// FRS_Male_Football_<previous-edition-date>, e.g. the 18 Nov 2026 edition is
+// FRS_Male_Football_20261007 — but the id is ALWAYS read from the _next/data
+// JSON, never hardcoded. Card base: kahwa_br/kahwa_ranking
+// (1080x1080, title + footer baked in; rows + date as text layers).
+const FIFA_RANK_WIKI_API = "https://en.wikipedia.org/w/api.php?action=query&prop=revisions&titles=Module:SportsRankings/data/FIFA_World_Rankings&rvprop=content&rvslots=main&format=json&formatversion=2";
+const FIFA_MONTHS_EN = { January: 1, February: 2, March: 3, April: 4, May: 5, June: 6, July: 7, August: 8, September: 9, October: 10, November: 11, December: 12 };
+const FIFA_MONTHS_AR = ["", "يناير", "فبراير", "مارس", "أبريل", "مايو", "يونيو", "يوليو", "أغسطس", "سبتمبر", "أكتوبر", "نوفمبر", "ديسمبر"];
+const FIFA_ARAB_TEAMS = ["Morocco", "Egypt", "Tunisia", "Algeria", "Saudi Arabia", "Qatar", "Iraq", "Jordan", "United Arab Emirates", "Oman", "Bahrain", "Kuwait", "Lebanon", "Syria", "Palestine", "Libya"];
+function fifaDateStr(d) { // {day, month, year} -> {iso:"2026-10-07", ar:"7 أكتوبر 2026"}
+  const m = FIFA_MONTHS_EN[d.month] || 0;
+  return { iso: `${d.year}-${String(m).padStart(2, "0")}-${String(d.day).padStart(2, "0")}`, ar: `${d.day} ${FIFA_MONTHS_AR[m] || d.month} ${d.year}` };
+}
+const FIFA_RANK_PAGE = "https://inside.fifa.com/fifa-rankings/world-ranking/men";
+const FIFA_RANK_SCHED_API = "https://api.fifa.com/api/v3/fifarankings/rankings/rankingsbyschedule";
+function fifaIsoDate(iso) { // "2026-10-07T10:10:08.375Z" -> {iso:"2026-10-07", ar:"7 أكتوبر 2026"}
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(iso || "");
+  if (!m) return null;
+  const mo = +m[2];
+  return { iso: `${m[1]}-${m[2]}-${m[3]}`, ar: `${+m[3]} ${FIFA_MONTHS_AR[mo] || mo} ${m[1]}` };
+}
+async function fifaRankingFetchFifa(env) { // FIFA-first; null on ANY failure (caller falls back to Wikipedia)
+  try {
+    const html = await (await fetch(FIFA_RANK_PAGE, WUA)).text();
+    let bid = null;
+    const ndm = html.match(/<script id="__NEXT_DATA__" type="application\/json">([\s\S]*?)<\/script>/);
+    if (ndm) { try { bid = JSON.parse(ndm[1]).buildId || null; } catch {} }
+    if (!bid) { const lm = html.replace(/\\\//g, "/").match(/\/_next\/data\/([^\/]+)\/fifa-rankings\/world-ranking\/men\.json/); bid = lm ? lm[1] : null; }
+    if (!bid) return null;
+    const nd = await (await fetch(`https://inside.fifa.com/_next/data/${bid}/fifa-rankings/world-ranking/men.json`, WUA)).json();
+    const rk = nd?.pageProps?.pageData?.ranking;
+    if (!rk?.lastUpdateDate) return null;
+    const updated = fifaIsoDate(rk.lastUpdateDate);
+    if (!updated) return null;
+    const next = rk.nextUpdateDate ? fifaIsoDate(rk.nextUpdateDate) : null;
+    let sid = null;
+    outer: for (const y of (rk.dates || [])) for (const d of (y.dates || [])) if (d.iso === rk.lastUpdateDate) { sid = d.id; break outer; }
+    if (!sid) return null;
+    const r = await fetch(`${FIFA_RANK_SCHED_API}?rankingScheduleId=${sid}&language=all`);
+    if (!r.ok) return null;
+    const j = await r.json();
+    const rows = (j?.Results || []).map((x) => {
+      const names = Array.isArray(x.TeamName) ? x.TeamName : [];
+      const en = names.find((n) => n.Locale === "en-GB")?.Description || names[0]?.Description || "";
+      return { team: en, rank: +x.Rank, move: +x.RankingMovement, pts: +x.TotalPoints };
+    }).filter((x) => x.team && x.rank > 0).sort((a, b) => a.rank - b.rank);
+    if (rows.length < 20) return null;
+    return { updated, next, rows, alg: rows.find((x) => x.team === "Algeria") || null, via: "fifa" };
+  } catch { return null; }
+}
+async function fifaRankingFetchWiki(env) { // -> {updated, next, rows:[{team,rank,move,pts}], alg} | {err} (fallback leg)
+  try {
+    const r = await fetch(FIFA_RANK_WIKI_API, WUA);
+    if (!r.ok) return { err: "wiki http " + r.status };
+    const j = await r.json();
+    const content = j?.query?.pages?.[0]?.revisions?.[0]?.slots?.main?.content;
+    if (!content) return { err: "wiki no content" };
+    const up = content.match(/data\.updated\s*=\s*\{\s*day\s*=\s*(\d+),\s*month\s*=\s*'([^']+)',\s*year\s*=\s*(\d+)\s*\}/);
+    const nx = content.match(/data\.next\s*=\s*\{\s*day\s*=\s*(\d+),\s*month\s*=\s*'([^']+)',\s*year\s*=\s*(\d+)\s*\}/);
+    if (!up) return { err: "wiki no updated date" };
+    const rows = [...content.matchAll(/\{\s*"([^"]+)",\s*(-?\d+),\s*(-?\d+),\s*([\d.]+)/g)].map((m) => ({ team: m[1], rank: +m[2], move: +m[3], pts: +m[4] }));
+    if (rows.length < 20) return { err: "wiki only " + rows.length + " rows" };
+    return { updated: fifaDateStr({ day: +up[1], month: up[2], year: +up[3] }), next: nx ? fifaDateStr({ day: +nx[1], month: nx[2], year: +nx[3] }) : null, rows, alg: rows.find((x) => x.team === "Algeria") || null };
+  } catch (e) { return { err: "wiki fetch " + String(e).slice(0, 80) }; }
+}
+async function fifaRankingFetch(env) { // -> {updated, next, rows, alg, via:"fifa"|"wiki"} | {err}; FIFA first, Wikipedia fallback
+  const f = await fifaRankingFetchFifa(env);
+  if (f) return f;
+  const w = await fifaRankingFetchWiki(env);
+  if (w.err) return w;
+  return { ...w, via: "wiki" };
+}
+function fifaRowAr(r) { // one Top-20 row for the card: "5. المغرب  1807.37 (+2)" (USA short: "أمريكا")
+  const name = r.team === "USA" ? "أمريكا" : tr(r.team);
+  const mv = r.move > 0 ? ` (+${r.move})` : r.move < 0 ? ` (${r.move})` : "";
+  return `${r.rank}. ${name}  ${r.pts.toFixed(2)}${mv}`;
+}
+function rankingCardUrl(rows, updated) { // COMBINED card (owner 2026-11-15, v3 sample bein-inspired-ranking-combined-v3.jpg): ONE portrait 1080x1350 base
+  // kahwa_br/kahwa_ranking_combined3 — world Top 10 (2 cols x 5) + Arab Top 10 (2 cols x 5). (v1 base kahwa_ranking_combined is ORPHANED: it baked the
+  // date "7 أكتوبر 2026", wrong for the 18 Nov release. combined3 has NO baked date — the date is the dynamic layer below.) BASE CONTRACT:
+  // the base carries everything STATIC baked in — hero photo band (full Spain team, world #1) + KAHWA SPORTS badge + gold "تصنيف الفيفا" title,
+  // both gold-outline panels, the gold "المنتخبات العربية" header and the footer, plus the 20 EMPTY white pills + gold rank chips (no text
+  // — combined3, baked 2026-11-15; v1/v2 bases are ORPHANED). This function draws ONLY the dynamic layers: the date line + per pill (flag
+  // image, rank number on the chip, "name points (move)"). Pill geometry (v3, exact): world y0=425, arab y0=905, step=78, half-height 30;
+  // flag centre rel +125 (84x56), main text centred rel -82. FLAG ASSETS live on Cloudinary at kahwa_br/kahwa_flags/<iso> (the unsigned preset
+  // forces the kahwa_br folder; referenced in layers as l_kahwa_br:kahwa_flags:<iso> — plain l_kahwa_flags:<iso> 400s "Resource not found").
+  // HARD RULE: Algeria identical to every other Arab team — no highlight, no special colour, anywhere.
+  const L = [];
+  xl(L, "التصنيف الرسمي - " + updated.ar, 30, "FFFFFF", "north", 0, 283); // dynamic date (v3 date_y=300 centre; y=283 renders centred at 300 — verified by measurement on the live render)
+  const pill = (r, col, yc) => {
+    const iso = NAT_ISO[teamKey(r.team).k];
+    if (iso) L.push(`l_kahwa_br:kahwa_flags:${iso},w_84,h_56,c_fit/fl_layer_apply,g_north,x_${col + 125},y_${yc - 28}`); // flags live at public_id kahwa_br/kahwa_flags/<iso> (unsigned preset forces the kahwa_br folder; each / becomes : in a layer) — missing ISO -> skip flag, never break the URL
+    L.push(`l_text:CairoBold.ttf_30:${r.rank}/fl_layer_apply,g_north,x_${col + 201},y_${yc - 16}`); // rank on the baked gold chip (no co_rgb: Cloudinary default black; sample navy 10,14,46 is ~black on white — omitting the 14 chars x 40 layers keeps the URL under 5.6K)
+    const nm = r.team === "USA" ? "أمريكا" : tr(r.team);
+    const mv = r.move > 0 ? ` (+${r.move})` : r.move < 0 ? ` (${r.move})` : " –"; // ASCII move: CairoBold has NO ▲▼ glyphs (verified: tofu boxes) — proven (+2)/(-1) style
+    const main = `${nm} ${r.pts.toFixed(2)}${mv}`;
+    const size = Math.max(22, Math.min(28, Math.floor(280 / (0.55 * Math.max(1, [...main].length))))); // fit the 306px slot (csz floors at 28, too big here)
+    L.push(`l_text:CairoBold.ttf_${size}:${cenc(guardText(main, true).text)}/fl_layer_apply,g_north,x_${col - 82},y_${yc - Math.floor(size / 2) - 1}`); // no co_rgb (default black, see rank layer)
+  };
+  rows.slice(0, 10).forEach((r, i) => pill(r, i < 5 ? 270 : -270, 425 + (i % 5) * 78)); // world Top 10
+  rows.filter((r) => FIFA_ARAB_TEAMS.includes(r.team)).sort((a, b) => a.rank - b.rank).slice(0, 10)
+    .forEach((r, i) => pill(r, i < 5 ? 270 : -270, 905 + (i % 5) * 78)); // Arab Top 10, same pill style
+  return `https://res.cloudinary.com/rilfrzt6/image/upload/${L.join("/")}/q_87/kahwa_br/kahwa_ranking_combined3.jpg`;
+}
+function rankingCaption(d) { // dynamic caption from the parsed data (works for any release; no HH:MM time, so threeClockOk passes)
+  const top20 = d.rows.slice(0, 20);
+  const top1 = top20[0];
+  const climber = [...top20].filter((r) => r.move > 0).sort((a, b) => b.move - a.move)[0] || null;
+  const faller = [...top20].filter((r) => r.move < 0).sort((a, b) => a.move - b.move)[0] || null;
+  const arab = top20.find((r) => FIFA_ARAB_TEAMS.includes(r.team)) || null;
+  const seen = new Set();
+  const lines = [`⚽ التصنيف العالمي للفيفا — ${d.updated.ar} (رسمي)`];
+  if (top1) { lines.push(`${flagOf(top1.team)}${tr(top1.team)} في الصدارة (${top1.pts.toFixed(2)} نقطة)`); seen.add(top1.team); }
+  if (climber && !seen.has(climber.team)) { lines.push(`${flagOf(climber.team)}${tr(climber.team)} يقفز إلى المركز الـ${climber.rank} (+${climber.move})`); seen.add(climber.team); }
+  if (faller && !seen.has(faller.team)) { lines.push(`${flagOf(faller.team)}${tr(faller.team)} يتراجع إلى المركز الـ${faller.rank} (${faller.move})`); seen.add(faller.team); }
+  if (arab && !seen.has(arab.team)) { lines.push(`${flagOf(arab.team)}${tr(arab.team)} في المركز الـ${arab.rank} (${arab.pts.toFixed(2)} نقطة)`); seen.add(arab.team); }
+  if (d.alg) lines.push(`${flagOf(d.alg.team)}${tr(d.alg.team)} في المركز الـ${d.alg.rank} (${d.alg.pts.toFixed(2)} نقطة)`);
+  lines.push(`📋 التصنيف الرسمي الصادر في ${d.updated.ar}`);
+  if (d.next) lines.push(`📅 التصنيف القادم: ${d.next.ar}`);
+  // PHOTO CREDIT (CC-BY, required): the combined card's hero band is the full Spain team photo (world #1) by Biso / Wikimedia Commons.
+  // The credit is tied to the BASE photo — if #1 changes in a later release, the base needs a new photo and this line must change with it.
+  lines.push("📷 منتخب إسبانيا — Biso / Wikimedia Commons");
+  lines.push("#كأس_العالم #الفيفا #تصنيف_الفيفا");
+  return lines.join("\n");
+}
+async function rankingSeed(env) { // one-time deploy step: mark the current official release as already-handled, so the first cron run does not re-post it (the module still holds 7 Oct until FIFA publishes 18 Nov)
+  const d = await fifaRankingFetch(env);
+  if (d.err) return { ok: false, err: d.err };
+  await env.STATE.put("ranking:last", JSON.stringify({ updated: d.updated.iso, kind: "seeded", postedAt: new Date().toISOString(), top1: d.rows[0] ? d.rows[0].team : "", via: "seed", src: d.via }), { expirationTtl: 365 * 86400 });
+  return { ok: true, seeded: d.updated.iso };
+}
+async function rankingTick(env, o = {}) { // -> {ok, dup?, posted?, updated, ...}; dry=1 builds without posting; dedupe on ranking:last (official release date)
+  const dry = !!o.dry;
+  const d = await fifaRankingFetch(env);
+  if (d.err) return { ok: false, err: d.err };
+  const last = JSON.parse((await env.STATE.get("ranking:last")) || "null");
+  if (last && last.updated === d.updated.iso) return { ok: true, dup: true, updated: d.updated.iso, next: d.next ? d.next.iso : null, src: d.via };
+  const top20 = d.rows.slice(0, 20);
+  const card = rankingCardUrl(d.rows, d.updated); // full rows: the Arab section needs ranks 25-81 (outside the Top 20); the card slices the world Top 10 itself
+  const msg = tagify(rankingCaption(d));
+  if (dry) return { ok: true, dry: true, updated: d.updated.iso, next: d.next ? d.next.iso : null, card, msg, src: d.via };
+  if (isBanned(msg)) return { ok: false, err: "banned" };
+  if (!threeClockOk(msg)) return { ok: false, err: "three_clock" };
+  if (!(await dayCap(env))) return { ok: false, err: "day_cap" };
+  const bp = await bufferPost(env, msg, card);
+  let via = "";
+  if (bp === true) via = "buffer:" + (LAST_VIA || "chain");
+  else if (bp) return { ok: false, err: "chain_skip:" + bp, updated: d.updated.iso };
+  else {
+    const r = await fetch(env.MAKE_WEBHOOK2, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ message: msg, link: "", image: card }) });
+    if (!r.ok) return { ok: false, err: "make_fail:" + r.status, updated: d.updated.iso };
+    via = "make";
+  }
+  await env.STATE.put("ranking:last", JSON.stringify({ updated: d.updated.iso, kind: "official", postedAt: new Date().toISOString(), top1: top20[0] ? top20[0].team : "", via, src: d.via }), { expirationTtl: 365 * 86400 });
+  return { ok: true, posted: true, updated: d.updated.iso, next: d.next ? d.next.iso : null, via, card, src: d.via };
+}
+// owner rule 2026-11-14 (strong viewership only): domestic-cup detection for the cup gate in toArabic. A "cup" name that is really a
+// national-team tournament, a super cup or the Club World Cup is NOT a domestic cup (those keep posting).
+const CUP_RE = /cup|coupe|copa|coppa|pokal/i;
+const NOT_CUP_RE = /nations|world cup|confederation cup|club world|intercontinental|super ?cup|supercup|supercopa|supercoppa|trophée|trophee|community shield|gulf cup|kirin|asian cup|arab cup|copa america|africa cup/i;
+// owner rule 2026-11-14 (same order, extended to the league): 2nd-division league names. "Championship" is the EFL Championship; "Champions"
+// (UEFA/CAF Champions League) does NOT contain "championship", so the big continental competitions are safe.
+const DIV2_RE = /laliga 2|ligue 2|championship|segunda|serie b|2\. bundesliga|eerste divisie|liga portugal 2/i;
+// owner rule 2026-11-15 ("دورة الكونكاكاف ننقل فقط المباريات المهمة" + "ماتقولوش نتائج الفرق الضعاف"):
+// CONCACAF competitions — Nations League, Gold Cup, Champions Cup, qualifiers.
+const CONCACAF_RE = /concacaf/i;
 function toArabic(raw, actor = "") {
   CARD = null;
   if (isBanned(raw)) return null;
@@ -549,49 +872,67 @@ function toArabic(raw, actor = "") {
   const text = raw.split("\n")[0];
   const sc = parseScore(text.replace(/\s\((?!agg)[^)]*\)/g, ""));
   if (!sc) return null;
-  if (!bigTeam(sc.home) && !bigTeam(sc.away)) return null; // only popular matches
+  // small-match rule (2026-11-14): small matches -> FT only; Arab-team matches -> detailed
+  const isFT = /^🏁 FULLTIME/.test(text);
+  const isArab = CX_ARAB_NT.test(sc.home) || CX_ARAB_NT.test(sc.away);
+  if (!bigTeam(sc.home) && !bigTeam(sc.away) && !isFT && !isArab) return null; // only popular matches (+ FT + Arab)
+  // owner rule 2026-11-14 ("حبس ماتشات الدرجة الثانية فالكاس" + "لازم المباريات اللي تتنشر تكون عندها نسبة مشاهدة قوية"): a small match in a
+  // DOMESTIC cup is not published at all, not even FT (cup minnow ties like Vendée Fontenay–Clermont flooded the page 2026-11-14). Big/Arab
+  // cup ties still post; league FTs are unchanged ("don't miss 2nd-division matches" = the league).
+  if (!bigTeam(sc.home) && !bigTeam(sc.away) && !isArab && CUP_RE.test(sc.league || "") && !NOT_CUP_RE.test(sc.league || "")) return null;
+  // owner rule 2026-11-14, extended 18:15 CET ("مام فالدوري الدرجة الثانية ايضا مايتنشرش"): a 2nd-division LEAGUE match is not published
+  // either, whatever the teams — categorical (a relegated big club's 2nd-division match is still a 2nd-division match). The feed carries no
+  // 2nd-division league matches today (verified for ligue1: 0 Ligue 2 in the last 100 posts), so this gate guards any future source.
+  if (DIV2_RE.test(sc.league || "")) return null;
+  // owner rule 2026-11-15 ("دورة الكونكاكاف ننقل فقط المباريات المهمة" + "ماتقولوش نتائج الفرق الضعاف"):
+  // CONCACAF: only IMPORTANT matches post — a match with NO big team posts NOTHING, not even FT.
+  if (CONCACAF_RE.test(sc.league || "") && !bigTeam(sc.home) && !bigTeam(sc.away)) return null;
   let lg = actor.startsWith("algeria") && sc.league === "Ligue 1" ? "الرابطة المحترفة الأولى الجزائرية" : leagueAr(sc.league);
   const ht = (x) => `#[[${x}]]`;
   LG_UNMAPPED = ""; if (!lg || /[A-Za-z]/.test(lg)) { LG_UNMAPPED = sc.league || "?"; lg = ""; } // unknown competition -> omitted (a Latin name is blocked by the guard = lost post)
   const tag = `${lg ? `\n\n🏆 ${lg}` : ""}\n\n${[ht(tr(sc.home)), ht(tr(sc.away)), ...(lg ? [ht(lg)] : []), "#كرة_القدم", "#كورة", "#Football", "#Kahwa_sports"].join(" ")}`;
-  CARD = { home: tr(sc.home), away: tr(sc.away), hs: sc.hs, as: sc.as, sub: lg, homeEn: sc.home, awayEn: sc.away, caf: CAF_NAME_KEY[String(sc.league || "").trim()] || false };
+  CARD = { home: tr(sc.home), away: tr(sc.away), hs: sc.hs, as: sc.as, sub: lg, lg, dt: koDtLine(), homeEn: sc.home, awayEn: sc.away, lgEn: sc.league, caf: CAF_NAME_KEY[String(sc.league || "").trim()] || false };
   let m;
   if ((m = text.match(/^VARX\s([\d+?]+)'/))) {
-    return `❌ إلغاء الهدف بعد العودة لتقنية الفيديو في الدقيقة ${m[1]}\n\nالنتيجة: ${scoreLine(sc)}${tag}`;
+    return `❌ إلغاء الهدف بعد العودة لتقنية الفيديو في الدقيقة ${m[1]}\n\n${scoreLine(sc)}${tag}`;
   }
   // Goals: "GOAL! 83' — T. Makubo scores for X." | "Name 39' — Goal for X." | "Name 39' — Own goal, for X." | "GOAL! 85' — X."
   if ((m = text.match(/^GOAL!\s([\d+]+)'\s—\s(.+?)\sscores for\s(.+?)\.\s/))) {
     const pen = /pen/i.test(text) ? " (ركلة جزاء)" : "";
-    CARD.sub = `${pl(m[2], m[3])} في الدقيقة ${m[1]}${pen}`;
+    CARD.sub = `${pl(m[2], m[3])} (${tr(m[3])}) في الدقيقة ${m[1]}${pen}`;
     return `⚽ هدف! ${pl(m[2], m[3])} يسجل لـ${tr(m[3])} في الدقيقة ${m[1]}${pen}\n\n${scoreLine(sc)}${tag}`;
   }
   if ((m = text.match(/^(.+?)\s([\d+]+)'\s—\sGoal for\s(.+?)\.\s/))) {
     const pen = /pen/i.test(text) ? " (ركلة جزاء)" : "";
-    CARD.sub = `${pl(m[1], m[3])} في الدقيقة ${m[2]}${pen}`;
+    CARD.sub = `${pl(m[1], m[3])} (${tr(m[3])}) في الدقيقة ${m[2]}${pen}`;
     return `⚽ هدف! ${pl(m[1], m[3])} يسجل لـ${tr(m[3])} في الدقيقة ${m[2]}${pen}\n\n${scoreLine(sc)}${tag}`;
   }
   if ((m = text.match(/^(.+?)\s([\d+]+)'\s—\sOwn goal, for\s(.+?)\.\s/))) {
+    CARD.sub = `هدف عكسي — ${pl(m[1])} لصالح ${tr(m[3])} في الدقيقة ${m[2]}`;
     return `⚽ هدف عكسي! ${pl(m[1])} يسجل خطأ في مرماه لصالح ${tr(m[3])} في الدقيقة ${m[2]}\n\n${scoreLine(sc)}${tag}`;
   }
   if ((m = text.match(/^GOAL!\s([\d+]+)'\s—\s(.+?)\.\s/))) {
+    CARD.sub = `هدف لـ${tr(m[2])} في الدقيقة ${m[1]}`;
     return `⚽ هدددف لـ${tr(m[2])} في الدقيقة ${m[1]}!\n\n${scoreLine(sc)}${tag}`;
   }
   if (/^🏁 FULLTIME/.test(text)) return `${ftLine(sc)}\n\n${scoreLine(sc)}${tag}`;
-  if (env_kickoff && /^⚽ KICKOFF/.test(text)) return `🔔 انطلاق المباراة: ${tr(sc.home)} ضد ${tr(sc.away)}${tag}`;
+  if (/^⏸️ HALFTIME/.test(text)) return `⏸️ نهاية الشوط الأول\n\n${scoreLine(sc)}${tag}`; // owner 2026-11-14: halftime card (was dead code after GOALS_ONLY)
+  if (env_kickoff && /^⚽ KICKOFF/.test(text)) return `🔔 انطلاق المباراة: ${flagOf(sc.home)}${tr(sc.home)} ضد ${flagOf(sc.away)}${tr(sc.away)}${tag}`;
   if ((m = text.match(/^PENALTY MISSED!\s([\d+]+)'\s—\s(.+?)'s penalty is (?:missed|saved) for\s(.+?)\.\s/))) {
+    CARD.sub = `${pl(m[2], m[3])} (${tr(m[3])}) في الدقيقة ${m[1]}`;
     return `❌ ضربة جزاء ضائعة! ${pl(m[2], m[3])} يضيّع ركلة جزاء لـ${tr(m[3])} في الدقيقة ${m[1]}\n\n${scoreLine(sc)}${tag}`;
   }
   if (/^PENALTY MISSED!/.test(text)) return `❌ ضربة جزاء ضائعة!\n\n${scoreLine(sc)}${tag}`;
-  if (GOALS_ONLY) return null;
-  if ((m = text.match(/^🟥\s(?:Red Card|Second Yellow \(off\))\s([\d+]+)'\s(?:—\s(.+?)\s)?\((.+?)\)/))) {
-    return `🟥 بطاقة حمراء${m[2] ? " لـ" + m[2] : ""} (${tr(m[3])}) في الدقيقة ${m[1]}\n\n${scoreLine(sc)}${tag}`;
+  if ((m = text.match(/^🟥\s(?:Red Card|Second Yellow \(off\))\s([\d+]+)'\s(?:—\s(.+?)\s)?\((.+?)\)/))) { // owner 2026-11-15: red card posts (was dead code after GOALS_ONLY)
+    return `🟥 بطاقة حمراء${m[2] ? " لـ" + pl(m[2], m[3]) : ""} (${tr(m[3])}) في الدقيقة ${m[1]}\n\n${scoreLine(sc)}${tag}`;
   }
+  if (GOALS_ONLY) return null;
   if (/missed penalty|penalty missed|penalty saved/i.test(text)) {
     return `❌ ضربة جزاء ضائعة!\n\n${scoreLine(sc)}${tag}`;
   }
   if (/^⏸️ HALFTIME/.test(text)) return `⏸️ نهاية الشوط الأول\n\n${scoreLine(sc)}${tag}`;
   if (/^🏁 FULLTIME/.test(text)) return `${ftLine(sc)}\n\n${scoreLine(sc)}${tag}`;
-  if (env_kickoff && /^⚽ KICKOFF/.test(text)) return `🔔 انطلاق المباراة: ${tr(sc.home)} ضد ${tr(sc.away)}${tag}`;
+  if (env_kickoff && /^⚽ KICKOFF/.test(text)) return `🔔 انطلاق المباراة: ${flagOf(sc.home)}${tr(sc.home)} ضد ${flagOf(sc.away)}${tr(sc.away)}${tag}`;
   return null; // skip substitutions, yellow cards, lineups, ratings, 2nd half
 }
 
@@ -605,6 +946,101 @@ async function dayCap(env, exempt = false) {
   await env.STATE.put(k, String(n + 1), { expirationTtl: 172800 }); CAP_K = k; return true;
 }
 let STORY_AFTER = [];
+// ===== Shadow failover (tffh copy only, 2026-11-10; live-post wiring phase 2, 2026-11-10) =====
+// The Monobb558 worker stays the LIVE publisher; this tffh copy only WATCHES
+// it. On every tick the copy fetches the live worker's public ?zstat=1 and
+// reads lastOk (its last successful post). A postable big-team event seen by
+// this copy is recorded in fo:pending; if the event is older than
+// FO_GRACE_MS and the live worker's lastOk is still older than the event,
+// the live worker is presumed dead. SHADOW MODE (FAILOVER_SHADOW="true",
+// the default): only LOG "WOULD POST" (console + fo:shadow:last KV +
+// guardLog) and post NOTHING. ARMED MODE (FAILOVER_SHADOW="false"):
+// foPost() sends the event through the normal publish chain (bufferPost:
+// buffer > zernio > woop > hermoso > shapeless), with the same claimOnce
+// dedupe — a per-event fo:claim key first, then bufferPost's own pub:
+// claim — and only while the master switch ENABLED is "true" (the same
+// gate as the normal live-goal path; ENABLED2 governs the secondary jobs,
+// which failover never touches). No extra day-cap slot: run__0 already
+// counted the event when it was first seen. No story, no Make fallback.
+// A failed post is retried on later ticks until the 15-min MAX_AGE window
+// prunes the event; a dup/guard block drops it.
+// Fail CLOSED: a failed ?zstat=1 fetch or a null lastOk means
+// "inconclusive" — log it and post nothing. A network blip never flips.
+// livePostWired in the foEvaluate result (and ?zstat=1) is true ONLY when
+// the wiring exists AND the flag is armed AND ENABLED is "true".
+// Live-goal loop only (daily/5-min jobs are NOT included here).
+async function foCheck(env) { // liveness probe of the live (Monobb558) worker; never throws
+  const url = (env.LIVE_URL || "https://kahwa-goalbot.monobb558.workers.dev") + "/?zstat=1";
+  try {
+    const r = await fetch(url, { signal: AbortSignal.timeout(10000) });
+    if (!r.ok) return { ok: false, err: "http " + r.status, checkedAt: new Date().toISOString() };
+    const j = await r.json().catch(() => null);
+    const t = j && j.lastOk && j.lastOk.t ? Date.parse(j.lastOk.t) : NaN;
+    if (!j || isNaN(t)) return { ok: false, err: "no lastOk", checkedAt: new Date().toISOString() };
+    return { ok: true, lastOk: j.lastOk.t, lastOkMs: t, checkedAt: new Date().toISOString() };
+  } catch (e) { return { ok: false, err: String(e && e.message || e).slice(0, 120), checkedAt: new Date().toISOString() }; }
+}
+async function foRecord(env, ev) { // record a postable event seen by this copy (real ticks only); never throws
+  try {
+    const list = JSON.parse((await env.STATE.get("fo:pending")) || "[]");
+    if (list.some((x) => x.uri === ev.uri)) return;
+    list.push(ev);
+    await env.STATE.put("fo:pending", JSON.stringify(list.slice(-FO_MAX_PENDING)));
+  } catch {}
+}
+const FO_LIVE_POST_WIRED = true; // phase-2 (2026-11-10): the armed live-post path (foPost -> bufferPost) exists in this build; the reported indicator is still false until armed (see foEvaluate)
+async function foPost(env, ev) { // ARMED MODE ONLY: post one dead-worker event via the normal publish chain; returns "posted" | "dup" | "blocked" | "failed" | "gated"; never throws
+  if (env.ENABLED !== "true") return "gated"; // master publishing switch (same gate as the normal live-goal path in run__0)
+  const text = ev.full || ev.message || "";
+  if (!text) return "blocked";
+  const prevCrit = CLAIM_CRIT; CLAIM_CRIT = true; // this event already passed every guard in run__0 and would otherwise be lost: TOP-event posture (memory-only claim if DO+KV are both down)
+  try {
+    const ck = "fo:claim:" + (await sha16(ev.uri || text)); // failover-path dedupe: one event must never post twice, even if foEvaluate runs twice (tick + retry)
+    if (!(await claimOnce(env, ck, 43200, "fo"))) { await guardLog(env, "failover_dup_claim", ev.kind + " " + ev.actor + " " + ev.eventTime + " :: already claimed by an earlier failover pass", [ev.actor]); return "dup"; }
+    let r = false;
+    try { r = await bufferPost(env, text, ev.image || ""); } catch { r = false; } // publish chain: buffer > zernio > woop > hermoso > shapeless; NO Make fallback (the chain's own pub: dedupe must stay the single guard against double-posting with a recovering live worker)
+    if (r === true) { await guardLog(env, "failover_posted", ev.kind + " " + ev.actor + " " + ev.eventTime + " :: via " + (LAST_VIA || "?") + " " + String(ev.message || "").slice(0, 80), [ev.actor, LAST_VIA || ""]); return "posted"; }
+    if (r === "dup_block") { await guardLog(env, "failover_dup_block", ev.kind + " " + ev.actor + " " + ev.eventTime + " :: content already out (pub: claim)", [ev.actor]); return "dup"; } // same content already published — drop, never retry
+    if (r === "guard_block") { await guardLog(env, "failover_guard_block", ev.kind + " " + ev.actor + " " + ev.eventTime + " :: pre-publish guard refused it", [ev.actor]); return "blocked"; } // will never pass the guard — drop
+    await unclaim(env, ck); // nothing went out: release the fo claim so the next tick can retry inside MAX_AGE (bufferPost already released its pub: claim)
+    await guardLog(env, "failover_post_failed", ev.kind + " " + ev.actor + " " + ev.eventTime + " :: chain failed (" + String(r) + "), retry next tick", [ev.actor]);
+    return "failed";
+  } catch { return "failed"; } finally { CLAIM_CRIT = prevCrit; }
+}
+async function foEvaluate(env, dry = false) { // evaluate pending events vs the live worker; returns the decision; never throws
+  const now = Date.now();
+  const shadow = env.FAILOVER_SHADOW !== "false"; // default ON (shadow = log only)
+  const armed = !shadow, gatesOpen = env.ENABLED === "true";
+  let list = [];
+  try { list = JSON.parse((await env.STATE.get("fo:pending")) || "[]"); } catch {}
+  const fresh = list.filter((x) => x && x.eventTime && now - Date.parse(x.eventTime) < MAX_AGE_MS); // prune past the 15-min window
+  const check = await foCheck(env);
+  const out = { shadow, livePostWired: FO_LIVE_POST_WIRED && armed && gatesOpen, checkedAt: check.checkedAt, liveOk: check.ok, liveLastOk: check.lastOk || null, liveErr: check.err || null, pending: fresh.length, wouldPost: [], alive: [], inconclusive: [], posted: [], postFailed: [] };
+  if (armed && !gatesOpen) console.log("[failover] ARMED (FAILOVER_SHADOW=false) but ENABLED!=true — posting gated off, logging only");
+  if (!check.ok) { // fail closed: cannot tell whether the live worker is dead
+    out.inconclusive = fresh.map((x) => x.uri);
+    console.log("[failover] INCONCLUSIVE live check failed (" + (check.err || "?") + "); pending=" + fresh.length + "; posting nothing");
+  } else {
+    for (const ev of fresh) {
+      const et = Date.parse(ev.eventTime);
+      if (check.lastOkMs >= et) { out.alive.push(ev.uri); continue; } // live worker posted at/after this event: alive (proxy — lastOk is its last post of any event)
+      if (now - et < FO_GRACE_MS) continue; // inside the 5-min grace: wait
+      out.wouldPost.push(ev.uri); // grace expired and the live worker still hasn't posted at/after this event
+      if (shadow || dry) { console.log("[failover] WOULD POST " + ev.kind + " " + ev.actor + " " + ev.eventTime + " :: " + String(ev.message || "").slice(0, 80) + " (live lastOk " + check.lastOk + ")"); continue; } // shadow mode, or a read-only dry run: log only, never post
+      const pr = await foPost(env, ev); // ARMED: send it through the normal publish chain
+      if (pr === "posted") { out.posted.push(ev.uri); console.log("[failover] POSTED " + ev.kind + " " + ev.actor + " " + ev.eventTime + " :: via " + LAST_VIA + " (live lastOk " + check.lastOk + ")"); }
+      else if (pr === "failed" || pr === "gated") out.postFailed.push(ev.uri); // nothing went out: keep in pending, retry next tick (inside MAX_AGE)
+      // "dup" / "blocked": already out / never postable — dropped below (foPost already guard-logged)
+    }
+  }
+  const keep = fresh.filter((x) => !out.alive.includes(x.uri) && (!out.wouldPost.includes(x.uri) || out.postFailed.includes(x.uri))); // drop alive + handled events; keep grace-period, inconclusive, and failed/gated ones for retry
+  if (!dry) { // persist the decision (real ticks only; dry runs are read-only)
+    try { await env.STATE.put("fo:shadow:last", JSON.stringify({ ...out, at: new Date().toISOString() })); } catch {}
+    if (keep.length !== list.length) { try { await env.STATE.put("fo:pending", JSON.stringify(keep)); } catch {} }
+    if (shadow) for (const uri of out.wouldPost) { const ev = fresh.find((x) => x.uri === uri); if (ev) await guardLog(env, "failover_would_post", ev.kind + " " + ev.actor + " " + ev.eventTime + " :: " + String(ev.message || "").slice(0, 80), [ev.actor]); } // armed mode: foPost already guard-logged posted/dup/blocked/failed per event
+  }
+  return out;
+}
 async function run__0(env, dry = false) {
   const out = []; STORY_AFTER = [];
   if (env.STATE.prefetch) await env.STATE.prefetch(ACTORS.map((a) => "last:" + a)); // one DO call for all 13 bots
@@ -627,40 +1063,53 @@ async function run__0(env, dry = false) {
       if (!ar) continue;
       if (LG_UNMAPPED && !dry && !LG_SEEN.has(LG_UNMAPPED)) { LG_SEEN.add(LG_UNMAPPED); await guardLog(env, "league_unmapped", LG_UNMAPPED, [actor]); }
       const card = CARD;
-      if (ar.startsWith("🏁") && card) {
+      if ((ar.startsWith("🏁") || ar.startsWith("⏸️")) && card) { // FT + HT: scorers (names + minutes) in the caption AND on the card
         try {
-          let texts = [], cur = "";
-          for (let pg = 0; pg < 3; pg++) {
-            const j2 = await (await fetch(`https://public.api.bsky.app/xrpc/app.bsky.feed.getAuthorFeed?actor=${actor}&limit=100&filter=posts_no_replies${cur ? "&cursor=" + encodeURIComponent(cur) : ""}`)).json();
-            texts = texts.concat((j2.feed || []).map((f) => f.post?.record?.text || "")); cur = j2.cursor; if (!cur) break;
-          }
           const sc0 = parseScore((p.record?.text || "").split("\n")[0].replace(/\s\((?!agg)[^)]*\)/g, ""));
-          LAST_SC = null;
-          const blk = sc0 ? scorersBlock(texts, sc0) : "";
-          if (blk) { ar = ar.replace("\n\n🏆", blk + "\n\n🏆"); card.hsc = LAST_SC.home.join("\n"); card.asc = LAST_SC.away.join("\n");
-            try { const st = ftStar(LAST_SC.goals, LAST_SC.sc); if (st) card.pp = await portraitFor(env, st); } catch {} } // FT scorer portrait (Wikimedia library, else none)
+          let texts = [], cur = "", blk = "";
+          for (let pg = 0; pg < 6 && !blk; pg++) { // deeper than 3: a busy feed buries the goals (Uganda-Botswana 2026-11-14: both goals past post 100)
+            const j2 = await (await fetch(`https://public.api.bsky.app/xrpc/app.bsky.feed.getAuthorFeed?actor=${actor}&limit=100&filter=posts_no_replies${cur ? "&cursor=" + encodeURIComponent(cur) : ""}`)).json();
+            texts = texts.concat((j2.feed || []).map((f) => f.post?.record?.text || "")); cur = j2.cursor;
+            LAST_SC = null;
+            blk = sc0 ? scorersBlock(texts, sc0) : "";
+            if (!cur) break;
+          }
+          let fb = null;
+          if (!blk && sc0) { try { fb = await espnScorersFallback(env, sc0); } catch {} } // feed has no goal posts: ESPN minutes (no names there)
+          if (blk || fb) {
+            const ins = blk || fb.blk;
+            ar = ar.includes("\n\n🏆") ? ar.replace("\n\n🏆", ins + "\n\n🏆") : ar.replace("\n\n#[[", ins + "\n\n#[[");
+            card.hsc = blk ? LAST_SC.home.join("\n") : fb.home.join("\n"); card.asc = blk ? LAST_SC.away.join("\n") : fb.away.join("\n");
+            if (blk && ar.startsWith("🏁")) { try { const st = ftStar(LAST_SC.goals, LAST_SC.sc); if (st) card.pp = await portraitFor(env, st); } catch {} } // FT scorer portrait (Wikimedia library, else none)
+          }
         } catch {}
       }
       ar = tagify(await resolve(ar, env));
       if (isBanned(ar)) continue;
-      const kind = ar.startsWith("⚽") ? "goal" : ar.startsWith("🏁") ? "ft" : ar.startsWith("🔔") ? "ko" : ar.includes("VAR") ? "var" : "pen";
+      const kind = ar.startsWith("⚽") ? "goal" : ar.startsWith("🏁") ? "ft" : ar.startsWith("🔔") ? "ko" : ar.startsWith("⏸️") ? "ht" : ar.startsWith("🟥") ? "red" : (ar.includes("VAR") || ar.includes("إلغاء الهدف") || ar.includes("تقنية الفيديو")) ? "var" : "pen";
       const top = topLine((p.record?.text || "").split("\n")[0], card); // audit 2026-10-28: teams, not substrings
-      if (!top && kind !== "ft") continue;
-      if (!dry && kind === "ko" && top && env.KO_MERGE !== "false" && card && card.homeEn && card.awayEn && (await env.STATE.get(luKey(card.homeEn, card.awayEn)))) { await guardLog(env, "ko_merged_into_lineup", ar, [actor]); continue; } // lineup card already out
+      const arab = card && card.homeEn && (CX_ARAB_NT.test(card.homeEn) || CX_ARAB_NT.test(card.awayEn)); // Arab matches -> detailed even when not top
+      if (!top && !arab && kind !== "ft") continue;
+      // owner 2026-11-14: kickoff posts EVEN when the lineup card is already out (KO_MERGE suppression removed — the lineup and the kickoff are different posts)
       CAP_TIER = top && kind === "ft" ? "A" : top && kind === "ko" ? "B" : "C";
       if (!dry && !(await dayCap(env, top && (kind === "ft" || kind === "ko")))) { CAP_TIER = ""; continue; }
       CAP_TIER = "";
       let image = `${env.SELF_URL || "https://kahwa-goalbot.monobb558.workers.dev"}/img/${kind}.jpg`;
-      if (card) { for (const k of ["home", "away", "sub", "hsc", "asc"]) if (card[k]) card[k] = (await resolve(card[k], env)).replace(/^#/, ""); if (!dry || env.CREST_DRY === "true") await cardCrests(env, card, actor); image = cardUrl(kind, card);
-        if (card.hcr && !dry) image = await warmCard(image, () => { delete card.hcr; delete card.acr; return cardUrl(kind, card); }); }
+      if (card) { for (const k of ["home", "away", "sub", "hsc", "asc"]) if (card[k]) card[k] = (await resolve(card[k], env)).replace(/^#/, ""); if (!dry || env.CREST_DRY === "true") await cardCrests(env, card, actor);
+        let merged = null; // owner 2026-11-16 (M-1 pick = Sample C): FT always uses the standard two-column card; merged stats card is HT-only now
+        if (kind === "ht" && card.hcr && card.acr && card.lgEn) { try { const st = await espnStatsFor(env, { home: card.homeEn, away: card.awayEn, league: card.lgEn, hs: card.hs, as: card.as }); if (st) { card.stats = st; merged = statsCardUrl(kind, card); } } catch {} }
+        image = merged || cardUrl(kind, card);
+        if (card.hcr && !dry) image = await warmCard(image, () => { delete card.hcr; delete card.acr; delete card.stats; return cardUrl(kind, card); }); }
       CLAIM_CRIT = !!top; // KV guard v2: TOP events still go out if every dedupe store is down
-      if (!dry && env.EV_DEDUPE !== "false") { const ek = "ev:" + (await sha16(evKey(kind, ar))); if (!(await claimOnce(env, ek, 6 * 3600, actor))) { await guardLog(env, "dup_event", ar, [actor]); await capUndo(env); continue; } }
+      let evK = "";
+      if (!dry && env.EV_DEDUPE !== "false") { evK = "ev:" + (await sha16(evKey(kind, ar))); if (!(await claimOnce(env, evK, 6 * 3600, actor))) { await guardLog(env, "dup_event", ar, [actor]); await capUndo(env); continue; } }
       out.push({ actor, message: ar, image });
+      if (!dry) await foRecord(env, { uri: p.uri, actor, kind, eventTime: p.indexedAt, message: ar.split("\n")[0], full: ar, image, seenAt: new Date().toISOString() }); // failover: record the postable event for the liveness evaluation (full = whole post text for the armed live-post path; message = headline for logs)
       const storyable = top && (kind === "goal" || kind === "ft" || kind === "ko");
       if (!dry && env.ENABLED === "true" && env.MAKE_WEBHOOK) {
         const okb = await bufferPost(env, ar, image);
         if (okb === true && storyable) STORY_AFTER.push({ kind, text: ar.split("\n")[0], card: image });
-        if (okb) { if (okb !== true) await capUndo(env); continue; } // guard_block / dup_block / quota_skip: nothing went out
+        if (okb) { if (okb !== true) { await capUndo(env); if (evK) await unclaim(env, evK); } continue; } // guard_block / dup_block / quota_skip: nothing went out; release the ev claim so a later retry can post
         const mon = "count:" + new Date().toISOString().slice(0, 7);
         const n = parseInt((await env.STATE.get(mon)) || "0");
         const apk = "apcount:" + new Date().toISOString().slice(0, 7);
@@ -1351,7 +1800,7 @@ function evKey(kind, ar, day = new Date().toISOString().slice(0, 10)) { // same 
   const L = String(ar || "").split("\n"), first = (L[0] || "").replace(/[^\p{L}\p{N}:\s]/gu, "").replace(/\s+/g, " ").trim();
   const sc = L.filter((l) => l.trim().startsWith("🔸")).map((l) => l.replace(/🔸/g, "").replace(/\s+/g, " ").trim()).sort();
   if (kind === "ko") { const m = first.match(/انطلاق المباراة:?\s*(.+?)\s+ضد\s+(.+)$/); return "ko|" + day + "|" + (m ? [m[1].trim(), m[2].trim()].sort().join("|") : first); }
-  if ((kind === "goal" || kind === "ft") && sc.length >= 2) return kind + "|" + day + "|" + sc.join("|");
+  if ((kind === "goal" || kind === "ft" || kind === "ht" || kind === "var") && sc.length >= 2) return kind + "|" + day + "|" + sc.join("|");
   return kind + "|" + day + "|" + first;
 }
 let LAST_VIA = ""; // provider that published the last bufferPost() (for /bulletin "via")
@@ -1630,7 +2079,7 @@ async function bufferPost0(env, text, image = "", video = "", fbType = "post") {
 // ===== Extras via ESPN public API + Arabic Wikipedia: fixtures, lineups, standings, top scorers, on this day =====
 Object.assign(TEAMS, { "Angers": "أنجيه", "Le Mans": "لومان", "Troyes": "تروا", "Lorient": "لوريان", "Lille": "ليل", "Toulouse": "تولوز", "Strasbourg": "ستراسبورغ", "Lens": "لانس", "Nantes": "نانت", "Brest": "بريست", "Metz": "ميتز", "Nice": "نيس", "Lyon": "ليون", "AS Monaco": "موناكو", "Stade Rennais": "رين", "AJ Auxerre": "أوكسير", "Le Havre AC": "لوهافر", "TSG Hoffenheim": "هوفنهايم", "SC Freiburg": "فرايبورغ", "AFC Bournemouth": "بورنموث", "Internazionale": "إنتر ميلان", "Brighton & Hove Albion": "برايتون" });
 const ESPN_LG = [
-  { k: "alg", ar: "الرابطة المحترفة الأولى", src: "tsdb", dom: 1 }, { k: "caf.champions", ar: "دوري أبطال إفريقيا" }, { k: "caf.confed", ar: "كأس الكونفدرالية الإفريقية" },
+  { k: "alg", ar: "الرابطة المحترفة الأولى", src: "tsdb", dom: 1 }, { k: "caf.champions", ar: "دوري أبطال إفريقيا" }, { k: "caf.confed", ar: "كأس الكونفدرالية الإفريقية" }, { k: "caf.nations_qual", ar: "تصفيات كأس أمم إفريقيا" }, // owner 2026-11-14: lineups for the detailed AFCON-qualifier matches (Algeria-Togo etc.)
   { k: "eng.1", ar: "الدوري الإنجليزي", dom: 1 }, { k: "esp.1", ar: "الدوري الإسباني", dom: 1 }, { k: "ita.1", ar: "الدوري الإيطالي", dom: 1 },
   { k: "ger.1", ar: "الدوري الألماني", dom: 1 }, { k: "fra.1", ar: "الدوري الفرنسي", dom: 1 },
   { k: "uefa.champions", ar: "دوري أبطال أوروبا" }, { k: "uefa.europa", ar: "الدوري الأوروبي" },
@@ -1641,6 +2090,7 @@ const MON_WIKI = ["يناير", "فبراير", "مارس", "أبريل", "ما�
 const ymd = (d) => d.toISOString().slice(0, 10).replace(/-/g, "");
 const hhmm = (iso, off) => { const d = new Date(Date.parse(iso) + off * 3600000); return d.toISOString().slice(11, 16); };
 const times3 = (iso) => `🕘 الجزائر ${hhmm(iso, 1)} | غرينتش ${hhmm(iso, 0)} | السعودية ${hhmm(iso, 3)}`;
+const koDtLine = (d = new Date()) => { const al = new Date(d.getTime() + 3600000); return `${DAYS_AR[al.getUTCDay()]} ${al.getUTCDate()} ${MON_DZ[al.getUTCMonth()]} ${al.getUTCFullYear()}`; };
 const popular = (n) => bigTeam(n) || isPopTeam(n); // audit 2026-10-28: was substring list ("atletico" -> Atlético Pinatarense/Tordesillas, "roma" -> Romania, "inter" -> Inter Miami, "paris" -> Paris FC)
 const goalsAr = (n) => n === 1 ? "هدف" : n === 2 ? "هدفان" : n <= 10 ? `${n} أهداف` : `${n} هدفًا`;
 const TAIL = "#كرة_القدم #كورة #Football #Kahwa_sports"; // legacy tail; tagify() rewrites it to the standard set
@@ -1943,13 +2393,186 @@ async function espnEvents(env, lg, dates, ttl = 3600) {
   if (lg === "alg") return tsdbEvents(env, dates, ttl);
   const key = `sb:${lg}:${dates}`;
   const c = await env.STATE.get(key, "json"); if (c) return c;
+  let ev = null;
+  const fb = await fotmobEvents(env, lg, dates); if (fb) ev = fb; // owner 2026-11-16: FotMob FIRST (proven accurate vs CAF; ESPN wrong 1h on Eritrea) — ESPN is the fallback now
+  if (!ev || !ev.length) {
+    try {
+      const j = await (await fetch(`https://site.api.espn.com/apis/site/v2/sports/soccer/${lg}/scoreboard?dates=${dates}`, EH)).json();
+      ev = (j.events || []).map((e) => { const cs = e.competitions?.[0]?.competitors || []; const h = cs.find((x) => x.homeAway === "home"), a = cs.find((x) => x.homeAway === "away");
+        return { id: e.id, date: e.date, st: e.status?.type?.state, home: h?.team?.displayName, away: a?.team?.displayName }; });
+    } catch { ev = null; }
+    if (ev && ev.length) { const ck = await fmKoCheck(env, lg, dates, ev); ev = ck.evs; } // ESPN fallback still FotMob-verified (same guard, reversed direction)
+  }
+  if (!ev) return [];
+  await env.STATE.put(key, JSON.stringify(ev), { expirationTtl: ttl });
+  return ev;
+}
+// Resolve an ESPN event id for a FotMob event (lineup leg needs the ESPN summary for rosters).
+// Fetches the ESPN scoreboard once per (league, day, teams) and caches the id 6h (KV espnid:).
+// Returns "" when ESPN is unreachable or the match is not in its scoreboard (fail-closed: the lineup is skipped, retried next tick).
+async function espnIdFor(env, lg, day, home, away) {
+  const hk = teamKey(home || "").k, ak = teamKey(away || "").k; if (!hk || !ak) return "";
+  const key = "espnid:" + lg + ":" + day + ":" + hk + "|" + ak;
+  try { const c = await env.STATE.get(key); if (c) return c === "miss" ? "" : c; } catch {}
+  let id = "";
   try {
-    const j = await (await fetch(`https://site.api.espn.com/apis/site/v2/sports/soccer/${lg}/scoreboard?dates=${dates}`, EH)).json();
-    const ev = (j.events || []).map((e) => { const cs = e.competitions?.[0]?.competitors || []; const h = cs.find((x) => x.homeAway === "home"), a = cs.find((x) => x.homeAway === "away");
-      return { id: e.id, date: e.date, st: e.status?.type?.state, home: h?.team?.displayName, away: a?.team?.displayName }; });
-    await env.STATE.put(key, JSON.stringify(ev), { expirationTtl: ttl });
-    return ev;
-  } catch { return []; }
+    const j = await (await fetch(`https://site.api.espn.com/apis/site/v2/sports/soccer/${lg}/scoreboard?dates=${day}`, EH)).json();
+    for (const e of (j.events || [])) {
+      const cs = e.competitions?.[0]?.competitors || [];
+      const h = cs.find((x) => x.homeAway === "home")?.team?.displayName || "", a = cs.find((x) => x.homeAway === "away")?.team?.displayName || "";
+      if ((teamKey(h).k === hk && teamKey(a).k === ak) || (teamKey(h).k === ak && teamKey(a).k === hk)) { id = String(e.id); break; }
+    }
+  } catch {}
+  try { await env.STATE.put(key, id || "miss", { expirationTtl: 21600 }); } catch {}
+  return id;
+}
+
+// ===== ESPN direct kickoff detector (owner promise ~2026-11-14 20:13 CET; built 2026-11-15) =====
+// The Bluesky feed posts KICKOFF only when a goalbot actor happens to post it; a
+// missed/slow actor means a match starts with no kickoff post at all. This detector
+// polls the ESPN scoreboard for today's popular matches on the per-minute cron tick
+// and fires ONE kickoff post per match on the pre -> in flip of
+// events[].status.type.state ("pre" | "in" | "post" — the same field espnEvents and
+// lineupRun already read; status.type.name carries the finer phase, e.g.
+// STATUS_POSTPONED). It does NOT replace the feed path: a feed KICKOFF that arrives
+// first still posts through run__0, and the two paths dedupe against each other
+// (bufferPost's pub: claim + the ev: claim on the same caption via evKey("ko", ...)).
+// State: one key per match-day in the DO/KV STATE store, ko:<YYYYMMDD>:<espnId> =
+// "pre" | "in" | "post" | "dead" (TTL 2 days). The flip fires only from a stored
+// "pre": a match first seen already "in" never fires (no proof it just started), a
+// "post"/"dead" match never fires again, and postponed/cancelled/abandoned/suspended
+// matches are parked as "dead" (a reschedule gets a new date key, so it can still
+// fire on its real day). A merely DELAYED match stays "pre" and fires when it
+// actually starts. Kill-switch: KO_DETECT=false disables the detector; no new toml
+// var is needed (absent = on). Subrequest budget: one scoreboard fetch per league
+// per minute worst case, usually zero — the kosb: cache TTL is 60 s, and it uses its
+// OWN key on purpose (espnEvents' sb: cache lives 1 h and would hide the flip).
+// The detector runs on the per-minute path only (not the :00/:05 5-min slots), so a
+// flip is seen at most ~2 min late — inside the 30-min MAX_AGE freshness window.
+// It polls yesterday + today (UTC) so the 00:00-00:59 Algiers hour (23:00-23:59 UTC
+// the day before) is covered too.
+const KO_STATE_TTL = 2 * 86400;
+const KO_DEAD_RE = /postpon|cancel|abandon|suspend/i;
+const koKey = (e) => `ko:${ymd(new Date(e.date))}:${e.id}`;
+async function koFetchDay(env, lg, day) { // today's scoreboard for one league, 60 s cache under its OWN kosb: key; never throws
+  const key = `kosb:${lg}:${day}`;
+  try { const c = await env.STATE.get(key, "json"); if (c) return c; } catch {}
+  let ev = [];
+  try {
+    const j = await (await fetch(`https://site.api.espn.com/apis/site/v2/sports/soccer/${lg}/scoreboard?dates=${day}`, EH)).json();
+    const lgName = j.leagues?.[0]?.name || "";
+    ev = (j.events || []).map((e) => { const cs = e.competitions?.[0]?.competitors || []; const h = cs.find((x) => x.homeAway === "home"), a = cs.find((x) => x.homeAway === "away");
+      return { id: e.id, date: e.date, st: e.status?.type?.state, stName: e.status?.type?.name || "", stDetail: e.status?.type?.detail || "", home: h?.team?.displayName, away: a?.team?.displayName, lgName }; });
+    try { await env.STATE.put(key, JSON.stringify(ev), { expirationTtl: 60 }); } catch {}
+  } catch {}
+  return ev;
+}
+// Pure transition decision (harness-testable): prev = stored state or null.
+function koDecide(prev, ev, now = Date.now()) {
+  if (!ev || !ev.home || !ev.away) return { fire: false, next: prev, why: "no_teams" };
+  if (prev === "post" || prev === "dead") return { fire: false, next: prev, why: "terminal" }; // terminal states never leave
+  const dead = KO_DEAD_RE.test(`${ev.stName || ""} ${ev.stDetail || ""}`);
+  if (ev.st === "post" || dead) return { fire: false, next: dead ? "dead" : "post", why: dead ? "dead" : "post" };
+  if (ev.st === "pre") return { fire: false, next: "pre", why: "pre" };
+  if (ev.st !== "in") return { fire: false, next: prev, why: "unknown_state" };
+  if (prev !== "pre") return { fire: false, next: "in", why: prev ? "already_in" : "first_seen_in" };
+  return { fire: true, next: "in", why: "flip" };
+}
+// Same gate OUTCOMES as toArabic, for a structured ESPN match (no feed text):
+// banned -> 2nd division (categorical, whatever the teams) -> CONCACAF with no big
+// team -> small match (no big team, no Arab NT). Returns "" (pass) or the reason.
+// (toArabic's separate cup-small check is subsumed by "small": a small cup tie is
+// a small match, and a big/Arab cup tie passes here exactly as it posts there.)
+function koGatePass(ev, leagueName) {
+  const home = ev.home || "", away = ev.away || "", lg = leagueName || ev.lgName || "";
+  if (isBanned(`${home} ${away} ${lg}`)) return "banned";
+  if (DIV2_RE.test(lg)) return "div2";
+  const big = bigTeam(home) || bigTeam(away);
+  if (CONCACAF_RE.test(lg) && !big) return "concacaf";
+  const arab = CX_ARAB_NT.test(home) || CX_ARAB_NT.test(away);
+  if (!big && !arab) return "small";
+  return "";
+}
+// Kickoff caption in toArabic's exact KO style (same line, same tags); the caller
+// resolves + tagifies it exactly like run__0 does.
+function koCaption(ev, lgAr) {
+  const ht = (x) => `#[[${x}]]`;
+  const lg = lgAr || "";
+  const tag = `${lg ? `\n\n🏆 ${lg}` : ""}\n\n${[ht(tr(ev.home)), ht(tr(ev.away)), ...(lg ? [ht(lg)] : []), "#كرة_القدم", "#كورة", "#Football", "#Kahwa_sports"].join(" ")}`;
+  return `🔔 انطلاق المباراة: ${flagOf(ev.home)}${tr(ev.home)} ضد ${flagOf(ev.away)}${tr(ev.away)}${tag}`;
+}
+async function koPublish(env, ar, image, top, ev) { // run__0's publish tail for a ko event: chain, then Make (AP overflow when the Make month is spent); returns {via} — guard_block / dup_block / quota_skip / make_cap mean nothing went out
+  const okb = await bufferPost(env, ar, image);
+  if (okb === true) { if (top) { try { await postStory(env, { kind: "ko", big: true }, ar.split("\n")[0], image); } catch {} } return { via: "chain:" + (LAST_VIA || "?") }; }
+  if (okb) return { via: String(okb) }; // guard_block / dup_block / quota_skip: nothing went out, no Make fallback
+  const mon = "count:" + new Date().toISOString().slice(0, 7);
+  const n = parseInt((await env.STATE.get(mon)) || "0");
+  const apk = "apcount:" + new Date().toISOString().slice(0, 7);
+  const useAP = env.AP_WEBHOOK && ((await env.STATE.get("aptest")) || (env.AP_OVERFLOW === "true" && n >= parseInt(env.MONTHLY_CAP || "480") && parseInt((await env.STATE.get(apk)) || "0") < 900));
+  if (useAP) {
+    await env.STATE.delete("aptest");
+    await env.STATE.put(apk, String(parseInt((await env.STATE.get(apk)) || "0") + 1), { expirationTtl: 3456000 });
+    await env.STATE.put("aplast", JSON.stringify({ t: new Date().toISOString(), message: ar.slice(0, 120) }), { expirationTtl: 604800 });
+    await fetch(env.AP_WEBHOOK, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ message: ar, image }) });
+    return { via: "activepieces" };
+  }
+  if (n >= parseInt(env.MONTHLY_CAP || "480")) return { via: "make_cap" }; // Make free = 1000 ops/month, 2 ops per post
+  await env.STATE.put(mon, String(n + 1), { expirationTtl: 3456000 });
+  await fetch(env.MAKE_WEBHOOK, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ message: ar, image, source: "espn:" + ev.id }) });
+  if (top) { try { await postStory(env, { kind: "ko", big: true }, ar.split("\n")[0], image); } catch {} }
+  return { via: "make" };
+}
+async function kickoffTick(env, dry = false) { // poll today's popular matches, fire ONE kickoff post per match on the pre -> in flip; returns [{lg, id, home, away, ko, prev, state, why, ...}]
+  const out = [];
+  if (env.KO_DETECT === "false") return out;
+  const now = Date.now();
+  const days = [ymd(new Date(now - 86400000)), ymd(new Date(now))];
+  const seen = new Set();
+  for (const L of ESPN_LG.filter((x) => !x.src)) {
+    let evs = [];
+    for (const d of days) evs.push(...(await koFetchDay(env, L.k, d)));
+    for (const e of evs) {
+      const key = koKey(e); if (seen.has(key)) continue; seen.add(key);
+      let prev = null; try { prev = await env.STATE.get(key); } catch {}
+      const d = koDecide(prev, e, now);
+      if (!dry && d.next !== prev) { try { await env.STATE.put(key, d.next, { expirationTtl: KO_STATE_TTL }); } catch {} } // claim the new state first: exactly-once across ticks (a capped/refused KO is dropped, like a late feed event — never queued)
+      const base = { lg: L.k, id: e.id, home: e.home, away: e.away, ko: e.date, prev: prev || null, state: e.st, why: d.why };
+      if (!d.fire) { out.push({ ...base, skip: d.why }); continue; }
+      const koMs = Date.parse(e.date); // the flip: pre -> in. Freshness first (MAX_AGE, like run__0's feed events).
+      if (Number.isNaN(koMs) || now - koMs > MAX_AGE_MS) { out.push({ ...base, skip: "stale" }); continue; }
+      if (koMs - now > 5 * 60000) { out.push({ ...base, skip: "future" }); continue; }
+      const gate = koGatePass(e, e.lgName);
+      if (gate) { out.push({ ...base, skip: gate }); continue; }
+      if (!dry && (env.ENABLED !== "true" || !env.MAKE_WEBHOOK)) { out.push({ ...base, skip: "disabled" }); continue; } // state already claimed "in": no stale KO when publishing is re-enabled
+      const top = isTopMatch(e.home, e.away), arab = CX_ARAB_NT.test(e.home) || CX_ARAB_NT.test(e.away);
+      CAP_TIER = top ? "B" : "C"; // TOP kickoff = tier B, like run__0 (FB_CAP-2); others tier C (DAILY_CAP)
+      if (!dry && !(await dayCap(env, top))) { CAP_TIER = ""; out.push({ ...base, skip: "cap" }); continue; }
+      CAP_TIER = "";
+      let ar = koCaption(e, L.ar);
+      try { ar = tagify(await resolve(ar, env)); } catch { await capUndo(env); out.push({ ...base, skip: "resolve_fail" }); continue; }
+      if (isBanned(ar)) { await capUndo(env); out.push({ ...base, skip: "banned" }); continue; }
+      let image = `${env.SELF_URL || "https://kahwa-goalbot.monobb558.workers.dev"}/img/ko.jpg`;
+      const card = { home: tr(e.home), away: tr(e.away), hs: "0", as: "0", sub: L.ar, lg: L.ar, dt: koDtLine(), homeEn: e.home, awayEn: e.away, lgEn: e.lgName || L.k, caf: CAF_NAME_KEY[String(e.lgName || "").trim()] || false };
+      try {
+        for (const k of ["home", "away", "sub"]) if (card[k]) card[k] = (await resolve(card[k], env)).replace(/^#/, "");
+        if (!dry || env.CREST_DRY === "true") await cardCrests(env, card, "espn");
+        image = cardUrl("ko", card);
+        if (card.hcr && !dry) image = await warmCard(image, () => { delete card.hcr; delete card.acr; delete card.stats; return cardUrl("ko", card); });
+      } catch {} // card build failure keeps the /img/ko.jpg fallback
+      if (dry) { out.push({ ...base, dry: true, message: ar, image }); continue; }
+      const prevCrit = CLAIM_CRIT; CLAIM_CRIT = !!top; // KV guard v2: TOP events still go out if every dedupe store is down
+      let claimed = false;
+      try { claimed = await claimOnce(env, "ko:fire:" + ymd(new Date(e.date)) + ":" + e.id, 6 * 3600, "espn"); } catch { claimed = false; }
+      CLAIM_CRIT = prevCrit;
+      if (!claimed) { await capUndo(env); out.push({ ...base, skip: "dup" }); continue; } // two isolates racing the same flip: the atomic DO claim lets exactly one through
+      let res = null;
+      try { res = await koPublish(env, ar, image, top, e); } catch { res = null; }
+      if (!res || res.via === "guard_block" || res.via === "dup_block" || res.via === "quota_skip" || res.via === "make_cap") { await capUndo(env); out.push({ ...base, skip: res ? res.via : "publish_fail" }); continue; }
+      if (!dry) await foRecord(env, { uri: "espn:" + e.id, actor: "espn", kind: "ko", eventTime: e.date, message: ar.split("\n")[0], full: ar, image, seenAt: new Date().toISOString() }); // failover: same record run__0 keeps for feed KOs
+      out.push({ ...base, posted: true, via: res.via, message: ar, image });
+    }
+  }
+  return out;
 }
 // every {{T:..}} / {{P:name@@team}} placeholder -> verified Arabic (resolveNames), then the pre-publish guard fixes
 async function resolveCheap(txt, env) {
@@ -2054,8 +2677,9 @@ async function cupDay(env, lg, day) {
       }
       return { id: e.id, date: e.date, st: e.status?.type?.state, slug, home: h.team?.displayName, away: a.team?.displayName, hid: h.id, aid: a.id,
         hs: h.score, as: a.score, hl: h.team?.logo || "", al: a.team?.logo || "", hso: h.shootoutScore ?? "", aso: a.shootoutScore ?? "", win, agg: agg.replace(/\.0/g, ""), pens, ag: away }; });
-    await env.STATE.put(key, JSON.stringify(ev), { expirationTtl: ev.some((e) => e.st !== "post") ? 600 : 86400 });
   } catch {}
+  if (!ev.length) { const fb = await fotmobCupDay(env, lg, day); if (fb) ev = fb; else ev.fmDead = true; } // ESPN dead/empty -> FotMob (2026-11-16); both dead -> [] + fmDead flag, never null (4 callers iterate it)
+  if (!ev.fmDead) await env.STATE.put(key, JSON.stringify(ev), { expirationTtl: ev.some((e) => e.st !== "post") || ev.legUnknown ? 600 : 86400 });
   return ev;
 }
 async function nextMatch(env, lg, tid, after) {
@@ -2072,21 +2696,22 @@ async function cupRun__0(env, dry = false, only = null) {
   const slot = Math.floor(now / 300000), list = only ? [...CUPS, ...CUPS_WIN].filter((c) => c.k === only) : [POOL[(2 * slot) % POOL.length], POOL[(2 * slot + 1) % POOL.length]];
   let posted = false;
   for (const C of list) for (const day of days) { BAN_UAE_NT = uaeOk(env, C.k);
-    const ev = await cupDay(env, C.k, day); if (!ev.length) continue;
+    const ev = await cupDay(env, C.k, day); if (ev.fmDead) out.push({ lg: C.k, day, skip: "cupday null" }); if (!ev.length) continue;
     const ko = ev.filter((e) => e.win);
     const anyPop = ev.some((e) => popular(e.home) || popular(e.away));
     // 1) one post per decided tie with a popular team
     for (const e of ko) {
       const W = e.win === "h" ? e.home : e.away, L = e.win === "h" ? e.away : e.home, wid = e.win === "h" ? e.hid : e.aid;
+      const qk = "q:" + e.id, qk2 = "q2:" + C.k + "|" + cupNorm(e.home) + "|" + cupNorm(e.away) + "|" + day; // source-agnostic dedupe: the same tie must not post twice if the source flips ESPN<->FotMob
       if (!C.all && !(popular(W) || popular(L))) continue;
       if (C.slugRe && !C.slugRe.test(e.slug || "")) continue;
-      if (isBanned(`${e.home} ${e.away}`)) { if (!dry) await env.STATE.put("q:" + e.id, "rule", { expirationTtl: 2592000 }); continue; } // never anything with UAE/Israel
+      if (isBanned(`${e.home} ${e.away}`)) { if (!dry) { await env.STATE.put(qk, "rule", { expirationTtl: 2592000 }); await env.STATE.put(qk2, "rule", { expirationTtl: 2592000 }); } continue; } // never anything with UAE/Israel
       if (posted) break; // one post per run (50-subrequest limit; the next run takes the next tie)
-      const qk = "q:" + e.id; if (!dry && (await env.STATE.get(qk))) continue;
-      if (!dry && now - Date.parse(e.date) > 4.5 * 3600000) { await env.STATE.put(qk, "old", { expirationTtl: 2592000 }); continue; } // user rule 2026-10-26: never post stale results (kickoff must be < 4.5h ago)
-      if (/third-place|3rd-place/.test(e.slug || "")) { if (!dry) await env.STATE.put(qk, "3rd", { expirationTtl: 2592000 }); continue; } // a 3rd-place winner did not "qualify"
+      if (!dry && ((await env.STATE.get(qk)) || (await env.STATE.get(qk2)))) continue;
+      if (!dry && now - Date.parse(e.date) > 4.5 * 3600000) { await env.STATE.put(qk, "old", { expirationTtl: 2592000 }); await env.STATE.put(qk2, "old", { expirationTtl: 2592000 }); continue; } // user rule 2026-10-26: never post stale results (kickoff must be < 4.5h ago)
+      if (/third-place|3rd-place/.test(e.slug || "")) { if (!dry) { await env.STATE.put(qk, "3rd", { expirationTtl: 2592000 }); await env.STATE.put(qk2, "3rd", { expirationTtl: 2592000 }); } continue; } // a 3rd-place winner did not "qualify"
       const rAr = (C.rmap && C.rmap[e.slug]) || roundAr(e.slug), fin = rAr === "النهائي", rnd = rAr ? ` (${rAr})` : "";
-      let nx = fin ? null : await nextMatch(env, C.k, wid, e.date);
+      let nx = fin || String(wid).startsWith("fm") ? null : await nextMatch(env, C.k, wid, e.date); // FotMob ids have no ESPN schedule (and could collide with another team's ESPN id)
       if (nx && nx.opp && isBanned(nx.opp)) nx = { banned: 1 }; // next opponent banned: no next-match line (never mention it)
       const mq = (x) => String(x || "").replace(/^(\d+)-(\d+)$/, "$1 مقابل $2"); // "8 مقابل 7": a bare "8-7" is drawn reversed (7-8) by Cloudinary's RTL text layer
       const how = e.pens ? `بركلات الترجيح ${mq(e.pens)} بعد التعادل ${e.agg ? `${e.agg} في مجموع المباراتين` : `${e.hs}-${e.as}`}` : e.ag ? `بقاعدة الهدف خارج الديار (${e.agg})` : e.agg ? `بمجموع المباراتين ${e.agg}` : "";
@@ -2103,7 +2728,7 @@ async function cupRun__0(env, dry = false, only = null) {
         out.push({ kind: "queued", lg: C.k, id: e.id });
       }
       posted = true;
-      if (!dry) await env.STATE.put(qk, "1", { expirationTtl: 2592000 });
+      if (!dry) { await env.STATE.put(qk, "1", { expirationTtl: 2592000 }); await env.STATE.put(qk2, "1", { expirationTtl: 2592000 }); }
     }
     // 2) cup map: once all of the day's matches are over, list every decided tie of the day
     if (false && ko.length >= 2 && anyPop && ev.every((e) => e.st === "post")) { // replaced by bracketRun (once per completed round)
@@ -2240,13 +2865,19 @@ async function fixturesRun(env, dry = false) {
 }
 
 async function coachOf(env, team) {
-  const k = "coach:" + team; const c = await env.STATE.get(k); if (c !== null) return c;
+  const k = "coach2:" + team; const c = await env.STATE.get(k); if (c !== null) return c;
   let name = "";
   try {
     const H = { headers: { "user-agent": "KahwaBot/1.0 (monobb558@gmail.com)" } };
-    const s = await (await fetch(`https://en.wikipedia.org/w/api.php?action=query&format=json&list=search&srlimit=1&srsearch=${encodeURIComponent(team + " football club")}`, H)).json();
-    const title = s.query?.search?.[0]?.title;
-    if (title) {
+    // national teams: the "<team> football club" search returns "List of football clubs in ..." (no manager) — try the national-team page first
+    const isNT = (() => { try { return !!NAT_ISO[teamKey(team).k]; } catch { return false; } })();
+    const queries = isNT ? [team + " national football team", team + " football club"] : [team + " football club"];
+    for (const q of queries) {
+      if (name) break;
+      const s = await (await fetch(`https://en.wikipedia.org/w/api.php?action=query&format=json&list=search&srlimit=3&srsearch=${encodeURIComponent(q)}`, H)).json();
+      const hit = (s.query?.search || []).find((x) => !/^List of/i.test(x.title));
+      const title = hit?.title;
+      if (!title) continue;
       const j = await (await fetch(`https://en.wikipedia.org/w/api.php?action=parse&format=json&prop=wikitext&section=0&redirects=1&page=${encodeURIComponent(title)}`, H)).json();
       const m = (j.parse?.wikitext?.["*"] || "").match(/\|\s*(?:manager|head ?coach|coach)\s*=\s*([^\n]*)/i);
       if (m) { const l = m[1].match(/\[\[([^\]|]+)(?:\|[^\]]*)?\]\]/); name = (l ? l[1] : m[1].replace(/<[^>]*>|\{\{[^}]*\}\}/g, "")).replace(/\s*\(.*?\)\s*/g, "").trim(); }
@@ -2256,6 +2887,40 @@ async function coachOf(env, team) {
   await env.STATE.put(k, name, { expirationTtl: name ? 259200 : 21600 });
   return name;
 }
+const POSRANK = { G: 0, D: 1, M: 2, F: 3 };
+const POSGRP_AR = ["حراسة", "دفاع", "وسط", "هجوم"];
+const groupedLines = (lines, xi) => { const out = []; let g = -1; lines.forEach((ln, i) => { const gi = POSRANK[xi[i].pos] ?? 3; if (gi !== g) { g = gi; out.push(`— ${POSGRP_AR[gi]} —`); } out.push(ln); }); return out.join("\n"); };
+const FMUA = { headers: { "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36", "accept": "application/json" } };
+const ymdShift = (y, n) => ymd(new Date(Date.UTC(+y.slice(0, 4), +y.slice(4, 6) - 1, +y.slice(6, 8)) + n * 86400000));
+async function fotmobReferee(env, home, away, dateYmd) { // -> {name, country, cc} | null; FotMob (free, no key); cached per match in KV 48h; fail-closed null
+  const hk = teamKey(home).k, ak = teamKey(away).k;
+  if (!hk || !ak) return null;
+  const key = `ref:${hk}::${ak}:${dateYmd}`;
+  try { const c = await env.STATE.get(key); if (c) { const j = JSON.parse(c); return j && j.name ? j : null; } } catch {}
+  let ref = null;
+  try {
+    for (const d of [dateYmd, ymdShift(dateYmd, 1), ymdShift(dateYmd, -1)]) {
+      const j = await (await fetch(`https://www.fotmob.com/api/data/matches?date=${d}`, FMUA)).json();
+      let mid = null;
+      for (const lg of (j?.leagues || [])) { for (const m of (lg.matches || [])) { const mh = teamKey(m.home?.name || "").k, ma = teamKey(m.away?.name || "").k; if ((mh === hk && ma === ak) || (mh === ak && ma === hk)) { mid = m.id; break; } } if (mid) break; } // either orientation (a source may list home/away swapped)
+      if (!mid) continue;
+      const det = await (await fetch(`https://www.fotmob.com/api/data/matchDetails?matchId=${mid}`, FMUA)).json();
+      const r = det?.content?.matchFacts?.infoBox?.Referee;
+      if (r?.text) ref = { name: r.text, country: r.country || "", cc: r.countryCode || "" };
+      break;
+    }
+  } catch {}
+  try { await env.STATE.put(key, JSON.stringify(ref || { miss: 1 }), { expirationTtl: 172800 }); } catch {}
+  return ref;
+}
+async function refereeLine(env, home, away, dateYmd) { // -> "⚽ الحكم: سيموني سوزا (إيطاليا)" | ""; fail-closed: omitted when the name cannot be rendered in Arabic
+  const ref = await fotmobReferee(env, home, away, dateYmd);
+  if (!ref || !ref.name) return "";
+  const raw = `⚽ الحكم: ${pl(ref.name, ref.country || "")}${ref.country ? ` (${tr(ref.country)})` : ""}`;
+  const line = await resolve(raw, env);
+  if (!line || /\{\{/.test(line) || /[A-Za-z]/.test(line)) return "";
+  return line;
+}
 async function lineupRun(env, dry = false) {
   const out = [], day = ymd(new Date());
   for (const L of ESPN_LG.filter((x) => !x.src)) {
@@ -2264,19 +2929,26 @@ async function lineupRun(env, dry = false) {
       const mins = (Date.parse(e.date) - Date.now()) / 60000;
       if (e.st !== "pre" || mins > 75 || mins < -5 || !(popular(e.home || "") || popular(e.away || ""))) continue;
       if (!dry && (await env.STATE.get("lu:" + e.id))) continue;
-      let j; try { j = await (await fetch(`https://site.api.espn.com/apis/site/v2/sports/soccer/${L.k}/summary?event=${e.id}`, EH)).json(); } catch { continue; }
-      const ro = (j.rosters || []).map((r) => ({ team: r.team?.displayName, home: r.homeAway === "home", f: r.formation, xi: (r.roster || []).filter((p) => p.starter).map((p) => p.athlete?.displayName) }));
+      const eid = String(e.id).startsWith("fm") ? await espnIdFor(env, L.k, day, e.home, e.away) : e.id; // FotMob-first (2026-11-16): lineups still come from the ESPN summary, so resolve the ESPN event id on demand
+      if (!eid) continue;
+      let j; try { j = await (await fetch(`https://site.api.espn.com/apis/site/v2/sports/soccer/${L.k}/summary?event=${eid}`, EH)).json(); } catch { continue; }
+      const ro = (j.rosters || []).map((r) => ({ team: r.team?.displayName, home: r.homeAway === "home", f: r.formation, xi: (r.roster || []).filter((p) => p.starter).map((p) => ({ n: p.athlete?.displayName, j: p.jersey, pos: (p.athlete?.position || {}).abbreviation || "" })) }));
       if (ro.length !== 2 || ro.some((r) => r.xi.length !== 11)) continue;
       ro.sort((a, b) => b.home - a.home);
-      for (const r of ro) r.coach = await coachOf(env, r.team);
-      const side = (r, ic) => `${ic} ${tr(r.team)}${r.f ? ` (${r.f})` : ""}:\n${r.xi.map((n) => pl(n, r.team)).join("، ")}${r.coach ? `\n🎽 المدرب: ${pl(r.coach, r.team)}` : ""}`;
-      const msg = await resolveCheap(`📋 التشكيلة الرسمية | ${tr(ro[0].team)} × ${tr(ro[1].team)}\n🏆 ${L.ar}\n\n${side(ro[0], "🔵")}\n\n${side(ro[1], "⚪")}\n\n${times3(e.date)}\n\n#[[${tr(ro[0].team)}]] #[[${tr(ro[1].team)}]] #[[${L.ar}]] #التشكيلة_الرسمية ${TAIL}`, env);
-      const im = (await resolveCheap([tr(ro[0].team), tr(ro[1].team), ro[0].xi.map((n) => pl(n, ro[0].team)).join("\n"), ro[1].xi.map((n) => pl(n, ro[1].team)).join("\n"), ro[0].coach ? pl(ro[0].coach, ro[0].team) : "-", ro[1].coach ? pl(ro[1].coach, ro[1].team) : "-"].join("\n@@\n"), env)).split("\n@@\n");
+      for (const r of ro) { r.xi.sort((a, b) => (POSRANK[a.pos] ?? 9) - (POSRANK[b.pos] ?? 9) || (a.j || 99) - (b.j || 99)); r.coach = await coachOf(env, r.team); }
+      const side = (r, ic) => `${ic} ${tr(r.team)}${r.f ? ` (${r.f})` : ""}:\n${r.xi.map((p) => `${p.j}. ${pl(p.n, r.team)}`).join("، ")}${r.coach ? `\n🎽 المدرب: ${pl(r.coach, r.team)}` : ""}`;
+      const refLine = await refereeLine(env, ro[0].team, ro[1].team, ymd(new Date(e.date))); // owner 2026-11-15: referee on the lineup caption (FotMob)
+      const msg = await resolveCheap(`📋 التشكيلة الرسمية | ${tr(ro[0].team)} × ${tr(ro[1].team)}\n🏆 ${L.ar}\n\n${side(ro[0], "🔵")}\n\n${side(ro[1], "⚪")}${refLine ? `\n\n${refLine}` : ""}\n\n${times3(e.date)}\n\n#[[${tr(ro[0].team)}]] #[[${tr(ro[1].team)}]] #[[${L.ar}]] #التشكيلة_الرسمية ${TAIL}`, env);
+      const im = (await resolveCheap([tr(ro[0].team), tr(ro[1].team), ro[0].xi.map((p) => `${p.j}. ${pl(p.n, ro[0].team)}`).join("\n"), ro[1].xi.map((p) => `${p.j}. ${pl(p.n, ro[1].team)}`).join("\n"), ro[0].coach ? pl(ro[0].coach, ro[0].team) : "-", ro[1].coach ? pl(ro[1].coach, ro[1].team) : "-"].join("\n@@\n"), env)).split("\n@@\n");
       const IL = []; const LR = (f) => (f ? " \u202A" + f + "\u202C" : "");
-      xl(IL, `${im[0]}${LR(ro[0].f)}`, csz(im[0], 380, 42), "FFD400", "north_east", 80, 212); xl(IL, `${im[1]}${LR(ro[1].f)}`, csz(im[1], 380, 42), "FFD400", "north_west", 80, 212);
-      xl(IL, im[2], 30, "FFFFFF", "north_east", 80, 296, "_left_line_spacing_-10"); xl(IL, im[3], 30, "FFFFFF", "north_west", 80, 296, "_right_line_spacing_-10");
+      xl(IL, L.ar, 32, "FFD400", "north", 0, 152); // competition name (owner 2026-11-14: world-class cards carry it)
+      const flagL = async (team, gx, y) => { const cr = await crestFor(env, team); if (!cr) return; IL.push(cr.flag ? `l_fetch:${b64u(cr.u)},w_84,h_56,c_fit,r_6/fl_layer_apply,g_north,x_${gx},y_${y}` : `l_fetch:${b64u(cr.u)},w_84,h_84,c_pad,b_rgb:00000000/fl_layer_apply,g_north,x_${gx},y_${y}`); };
+      await flagL(ro[0].team, 270, 176); await flagL(ro[1].team, -270, 176);
+      xl(IL, `${im[0]}${LR(ro[0].f)}`, csz(im[0], 380, 40), "FFD400", "north_east", 80, 240); xl(IL, `${im[1]}${LR(ro[1].f)}`, csz(im[1], 380, 40), "FFD400", "north_west", 80, 240);
+      xl(IL, groupedLines(im[2].split("\n"), ro[0].xi), 24, "FFFFFF", "north_east", 80, 295, "_left_line_spacing_-8"); xl(IL, groupedLines(im[3].split("\n"), ro[1].xi), 24, "FFFFFF", "north_west", 80, 295, "_right_line_spacing_-8");
       if (ro[0].coach) xl(IL, `المدرب: ${im[4]}`, csz(im[4] + "xxxxxxx", 420, 32), "FFD400", "north_east", 80, 908);
       if (ro[1].coach) xl(IL, `المدرب: ${im[5]}`, csz(im[5] + "xxxxxxx", 420, 32), "FFD400", "north_west", 80, 908);
+      xl(IL, `الجزائر ${hhmm(e.date, 1)} | غرينتش ${hhmm(e.date, 0)} | السعودية ${hhmm(e.date, 3)}`, 24, "FFFFFF", "north", 0, 958);
       if (CAF_LG.has(L.k) && CAF_EMB_ON) IL.push(cafMarkL(CAF_LG_KEY[L.k], 88, "north_west", 378, 46)); // official competition logo between the KAHWA badge and the title
       CAP_EXEMPT = isTopMatch(e.home, e.away); const topLu = CAP_EXEMPT, n0 = out.length;
       CAP_TIER = topLu ? "B" : "D"; // second-tier lineups are the first thing dropped near the daily cap
@@ -2486,20 +3158,205 @@ const t2ymdDZ = (ms) => new Date(ms + 3600000).toISOString().slice(0, 10).replac
 const t2pts = (n) => (n === 1 ? "نقطة واحدة" : n === 2 ? "نقطتان" : n >= 3 && n <= 10 ? `${n} نقاط` : `${n} نقطة`);
 const t2hash = (s) => { let h = 0; for (const c of s) h = (h * 31 + c.charCodeAt(0)) >>> 0; return h.toString(36); };
 
+// ---- FotMob fallback for the dead ESPN scoreboard (2026-11-16) ----
+// Live-proven 2026-11-16 ~00:58 CET: site.api.espn.com/.../scoreboard returns nothing usable from the
+// Worker (?job=fixtures -> [] while ESPN lists matches), while standings + statistics endpoints work.
+// FotMob /api/data/matches?date=YYYYMMDD is free + keyless, already proven live via fotmobReferee.
+// The day bundle is fetched ONCE per date and shared by all leagues (fmday:<ymd>, 15 min) so the
+// fallback costs ~2 fetches per tick, not one per league (50-subrequest budget).
+// League names VERIFIED live from FotMob 2026-11-15/16/21/25/26/27, except caf.champions, caf.nations,
+// afc.asian.cup, fifa.worldq.caf (no matches in the sampled windows — fail-closed if a name is wrong).
+// FotMob splits group comps per group ("... Grp. E") and same-named leagues per country, so match by
+// prefix + ccode; "caf.nations" must NOT match the "... Qualification" leagues (exclude, 3rd element).
+const FM_LG = {
+  "eng.1": ["Premier League", "ENG"], "esp.1": ["LaLiga", "ESP"], "ita.1": ["Serie A", "ITA"],
+  "ger.1": ["Bundesliga", "GER"], "fra.1": ["Ligue 1", "FRA"],
+  "uefa.champions": ["Champions League", "INT"], "uefa.europa": ["Europa League", "INT"],
+  "uefa.europa.conf": ["Conference League", "INT"],
+  "uefa.nations": ["UEFA Nations League", "INT"],
+  "caf.nations_qual": ["Africa Cup of Nations Qualification", "INT"],
+  "caf.nations": ["Africa Cup of Nations", "INT", "Africa Cup of Nations Qualification"],
+  "caf.champions": ["CAF Champions League", "INT"], "caf.confed": ["CAF Confed Cup", "INT"],
+  "afc.asian.cup": ["AFC Asian Cup", "INT"], "fifa.worldq.caf": ["World Cup Qualification CAF", "INT"],
+  "eng.fa": ["FA Cup", "ENG"], "eng.league_cup": ["EFL Cup", "ENG"], "esp.copa_del_rey": ["Copa del Rey", "ESP"],
+  "ita.coppa_italia": ["Coppa Italia", "ITA"], "ger.dfb_pokal": ["DFB Pokal", "GER"],
+  "fra.coupe_de_france": ["Coupe de France", "FRA"], "fifa.world": ["World Cup", "INT"], // Coupe de France + World Cup names unverified live (no matches in sampled windows); fail-closed if wrong
+};
+function fmNameOk(n, p) { // strict: exact, " Grp. X", " - ..." qualifier, or " A/B/C/D Grp. N" — NOT "Premier League U18" / "Serie A Femminile"
+  if (n === p) return true;
+  if (!n.startsWith(p)) return false;
+  const r = n.slice(p.length);
+  return r.startsWith(" Grp") || r.startsWith(" -") || /^ [A-D] Grp\./.test(r);
+}
+function fmMatchLeagues(j, lg) { // FotMob leagues of one day bundle that belong to ESPN lg
+  const m = FM_LG[lg]; if (!m) return [];
+  return (j?.leagues || []).filter((L) => L.ccode === m[1] && fmNameOk(L.name || "", m[0]) && !(m[2] && (L.name || "").startsWith(m[2]))).flatMap((L) => L.matches || []);
+}
+async function fmDayBundle(env, ymd) { // FotMob day bundle, cached 15 min under fmday:<ymd> (shared by all leagues)
+  const key = "fmday:" + ymd;
+  try { const c = await env.STATE.get(key, "json"); if (c) return c; } catch {}
+  let j = null;
+  try { const r = await fetch(`https://www.fotmob.com/api/data/matches?date=${ymd}`, FMUA); if (r.ok) j = await r.json(); } catch {}
+  if (j?.leagues) { try { await env.STATE.put(key, JSON.stringify(j), { expirationTtl: 900 }); } catch {} }
+  return j;
+}
+const fmDays = (dates) => { if (!dates.includes("-")) return [dates]; const [a, b] = dates.split("-"), out = [];
+  for (let t = Date.UTC(+a.slice(0, 4), +a.slice(4, 6) - 1, +a.slice(6, 8)); t <= Date.UTC(+b.slice(0, 4), +b.slice(4, 6) - 1, +b.slice(6, 8)); t += 86400000) out.push(new Date(t).toISOString().slice(0, 10).replace(/-/g, "")); return out; };
+async function fotmobDay(env, lg, ymd) { // -> t2Day-shaped events; [] when the league has none that day; null ONLY when FotMob is unreachable
+  let loaded = false; const seen = new Set(), out = [];
+  for (const d of [ymd, ymdShift(ymd, -1)]) { // previous day too: a 23:00Z kickoff is the NEXT Algiers day
+    const j = await fmDayBundle(env, d); if (!j) continue; loaded = true;
+    for (const mt of fmMatchLeagues(j, lg)) {
+      const st = mt.status || {}, ko = Date.parse(st.utcTime || "");
+      if (!ko || t2ymdDZ(ko) !== ymd || seen.has(mt.id)) continue; seen.add(mt.id);
+      const done = !!st.finished;
+      out.push({ id: "fm" + mt.id, ko, st: done ? "post" : st.started ? "in" : "pre", done, name: st.reason?.long || "", teams: [], home: mt.home?.name || "", away: mt.away?.name || "" }); // home/away names: table2Tick stale check resolves them to ESPN ids (FotMob has no ESPN ids)
+    }
+  }
+  return loaded ? out : null;
+}
+async function fotmobEvents(env, lg, dates) { // -> espnEvents-shaped events; [] when none; null ONLY when FotMob is unreachable
+  let loaded = false; const seen = new Set(), out = [];
+  for (const d of fmDays(dates)) {
+    const j = await fmDayBundle(env, d); if (!j) continue; loaded = true;
+    for (const mt of fmMatchLeagues(j, lg)) {
+      const st = mt.status || {}, ko = Date.parse(st.utcTime || "");
+      if (!ko || seen.has(mt.id)) continue; seen.add(mt.id);
+      out.push({ id: "fm" + mt.id, date: new Date(ko).toISOString(), st: st.finished ? "post" : st.started ? "in" : "pre", home: mt.home?.name || "", away: mt.away?.name || "" });
+    }
+  }
+  return loaded ? out : null;
+}
+
+
+// KO cross-check (owner 2026-11-16; Eritrea x Guinea: ESPN said 17:00Z, CAF + FotMob 16:00Z):
+// ESPN is trusted for the MATCH LIST, but its KO time is verified against FotMob's status.utcTime
+// (the absolute field; FotMob's display `time` is utcTime+1h). When they disagree by >5 min the
+// FotMob time wins — in the 16-match Nov 16 cross-check FotMob matched CAF exactly and ESPN was
+// the only dissenter. Fail-closed: FotMob unreachable/empty, or a team unresolvable -> ESPN kept.
+// Runs BEFORE the sb: cache put, so corrected times are what gets cached. Cost: one shared
+// fmday: bundle read per date (cached 15 min), zero extra HTTP when the bundle is warm.
+async function fmKoCheck(env, lg, dates, evs) { // evs: espnEvents-shaped [{home, away, date}]; returns {evs, fixed}
+  let fb = null;
+  try { fb = await fotmobEvents(env, lg, dates); } catch {}
+  if (!fb || !fb.length) return { evs, fixed: 0 };
+  const byKey = new Map();
+  for (const f of fb) {
+    const hk = teamKey(f.home || "").k, ak = teamKey(f.away || "").k;
+    if (!hk || !ak) continue;
+    byKey.set(hk + "|" + ak, f); byKey.set(ak + "|" + hk, f); // either orientation (a source may list home/away swapped)
+  }
+  let fixed = 0;
+  for (const e of evs) {
+    const hk = teamKey(e.home || "").k, ak = teamKey(e.away || "").k;
+    if (!hk || !ak) continue;
+    const f = byKey.get(hk + "|" + ak); if (!f || !f.date) continue;
+    const ek = Date.parse(e.date), fk = Date.parse(f.date);
+    if (!ek || !fk || Math.abs(ek - fk) <= 5 * 60000) continue;
+    e.date = f.date; fixed++;
+  }
+  return { evs, fixed };
+}
+
+// ---- cupDay FotMob fallback (2026-11-16): ESPN scoreboard is dead from the Worker; FotMob day bundles carry the cup ties ----
+const fmCupLogo = (id) => (id ? `https://images.fotmob.com/image_resources/logo/teamlogo/${id}.png` : ""); // verified 200 for 9823 (plain .png and _small.png)
+function fmCupNameOk(n, p) { // fmNameOk + " Final Stage" (UCL/CAF knockout phase is a separate FotMob league name)
+  if (fmNameOk(n, p)) return true;
+  return n.startsWith(p) && n.slice(p.length).startsWith(" Final Stage");
+}
+function fmCupMatchLeagues(j, lg) { // FotMob leagues of one day bundle that belong to ESPN lg (cup version: Final Stage names)
+  const m = FM_LG[lg]; if (!m) return [];
+  return (j?.leagues || []).filter((L) => L.ccode === m[1] && fmCupNameOk(L.name || "", m[0]) && !(m[2] && (L.name || "").startsWith(m[2]))).flatMap((L) => L.matches || []);
+}
+const FM_CUP_SLUGS = { "final": "final", "finals": "final", "1/2": "semifinals", "1/4": "quarterfinals", "1/8": "round-of-16", "1/16": "round-of-32",
+  "1/32": "round-of-64", "1/64": "round-of-128", "semi-finals": "semifinals", "semi-final": "semifinals", "semifinals": "semifinals",
+  "quarter-finals": "quarterfinals", "quarter-final": "quarterfinals", "quarterfinals": "quarterfinals",
+  "bronze": "third-place", "3rd place": "third-place", "third place": "third-place",
+  "16th finals": "round-of-32", "8th finals": "round-of-16", "4th finals": "quarterfinals", "2nd finals": "semifinals",
+  "1st round": "first-round", "2nd round": "second-round", "3rd round": "third-round", "4th round": "fourth-round", "5th round": "fifth-round",
+  "1st preliminary round": "first-preliminary-round", "2nd preliminary round": "second-preliminary-round",
+  "preliminary round": "preliminary-round", "1st qualifying round": "first-qualifying-round",
+  "2nd qualifying round": "second-qualifying-round", "3rd qualifying round": "third-qualifying-round", "qualifying round": "qualifying-round",
+  "1": "first-round", "2": "second-round", "3": "third-round", "4": "fourth-round", "5": "fifth-round",
+  "play-offs": "knockout-round-playoffs", "playoffs": "knockout-round-playoffs", "play-off round": "playoff-round", "playoff round": "playoff-round" };
+function fmCupSlug(stage) { // FotMob tournamentStage -> ESPN season slug ("" when unknown: the tie still posts, just without a round label)
+  const s = String(stage || "").trim().toLowerCase();
+  if (/group/i.test(s)) return "group-stage"; if (/regular/i.test(s)) return "regular-season"; if (/league/i.test(s)) return "league-phase";
+  if (FM_CUP_SLUGS[s]) return FM_CUP_SLUGS[s];
+  const m = s.match(/^(\d+)(?:st|nd|rd|th)\s+round$/); if (m) return { 1: "first-round", 2: "second-round", 3: "third-round", 4: "fourth-round", 5: "fifth-round" }[m[1]] || "";
+  return "";
+}
+async function fmCupLeg(env, lg, stage, mid, cache) { // single-leg tie? true = single, false = two-legged, null = unknown (fetch failed; fail closed, retry next tick)
+  const k = lg + "|" + stage; if (cache.has(k)) return cache.get(k);
+  let v = null; try { v = await env.STATE.get("fmleg:" + k); } catch {}
+  if (v === "1" || v === "2") { cache.set(k, v === "1"); return v === "1"; }
+  try { const r = await fetch(`https://www.fotmob.com/api/data/matchDetails?matchId=${mid}`, FMUA);
+    if (r.ok) { const d = await r.json(); const ib = d?.content?.matchFacts?.infoBox;
+      if (ib && "legInfo" in ib) { const li = ib.legInfo; v = li == null || li.bestOf === 1 ? "1" : typeof li.bestOfNum === "number" ? "2" : null; } }
+  } catch {}
+  if (v) { try { await env.STATE.put("fmleg:" + k, v, { expirationTtl: 30 * 86400 }); } catch {} cache.set(k, v === "1"); return v === "1"; }
+  cache.set(k, null); return null; // failure is cached per-call only (one details fetch per (lg, stage) per call), never in KV
+}
+async function fotmobCupDay(env, lg, day) { // -> cupDay-shaped events; [] when the league has none that day; null ONLY when FotMob is unreachable
+  let loaded = false; const seen = new Set(), out = []; const legCache = new Map(); let legUnknown = false;
+  for (const d of [day, ymdShift(day, -1)]) { // previous day too: a 00:xxZ KO may sit in either bundle (FotMob buckets by UTC date)
+    const j = await fmDayBundle(env, d); if (!j) continue; loaded = true;
+    for (const mt of fmCupMatchLeagues(j, lg)) {
+      const st = mt.status || {}, ko = Date.parse(st.utcTime || "");
+      if (!ko || ymd(new Date(ko)) !== day || seen.has(mt.id)) continue; seen.add(mt.id); // cupDay days are UTC (ESPN scoreboard semantics)
+      const done = !!st.finished, reason = st.reason?.long || "", slug = fmCupSlug(mt.tournamentStage || "");
+      const koGate = done && !/group|regular|league/i.test(slug) && !/postpon|cancel|abandon|suspend|delay/i.test(reason);
+      const hs = mt.home?.score, as = mt.away?.score, hPen = mt.home?.penScore, aPen = mt.away?.penScore, elim = mt.eliminatedTeamId ?? null;
+      const aggRaw = st.aggregatedStr || ""; // "H - A" in current-match home-away order
+      let win = null, agg = "", pens = "", ag = false;
+      if (koGate) {
+        if (hPen != null && aPen != null && hPen !== aPen) { win = hPen > aPen ? "h" : "a"; pens = `${Math.max(hPen, aPen)}-${Math.min(hPen, aPen)}`; } // shootout: most reliable
+        else if (elim != null) { win = elim === mt.home?.id ? "a" : elim === mt.away?.id ? "h" : null; // eliminated team is the loser
+          if (win) { const m = aggRaw.match(/(\d+)\s*-\s*(\d+)/); if (m) { agg = win === "h" ? `${m[1]}-${m[2]}` : `${m[2]}-${m[1]}`; if (m[1] === m[2] && hPen == null && aPen == null) ag = true; } } } // level agg + no pens = away goals (UEFA abolished 2021; CAF still uses them)
+        else if (aggRaw) { const m = aggRaw.match(/(\d+)\s*-\s*(\d+)/); if (m && m[1] !== m[2]) { win = +m[1] > +m[2] ? "h" : "a"; agg = win === "h" ? `${m[1]}-${m[2]}` : `${m[2]}-${m[1]}`; } } // 2nd leg with agg but no elim flag (defensive)
+        else if (hs != null && as != null && hs !== as) { const single = await fmCupLeg(env, lg, mt.tournamentStage || "", mt.id, legCache); // finished, no elim/agg/pens, unequal score: 1st leg or single-leg tie?
+          if (single === true) win = hs > as ? "h" : "a"; else if (single === null) legUnknown = true; } // 2nd leg without agg/elim: win stays null (the score alone cannot decide the tie)
+      }
+      out.push({ id: "fm" + mt.id, date: st.utcTime, st: done ? "post" : st.started ? "in" : "pre", slug,
+        home: mt.home?.name || "", away: mt.away?.name || "", hid: "fm" + (mt.home?.id ?? ""), aid: "fm" + (mt.away?.id ?? ""),
+        hs: hs ?? "", as: as ?? "", hl: fmCupLogo(mt.home?.id), al: fmCupLogo(mt.away?.id),
+        hso: hPen ?? "", aso: aPen ?? "", win, agg: agg.replace(/\.0/g, ""), pens, ag });
+    }
+  }
+  if (!loaded) return null;
+  out.legUnknown = legUnknown; // array property (same tick only; dropped by the JSON cache round-trip, the TTL was already decided)
+  return out;
+}
+
 async function t2Day(env, lg, ymd, ttl) { // events of one day (ESPN single-date scoreboard; date ranges return 400)
   const key = `t2sb:${lg}:${ymd}`;
   if (ttl) { const c = await env.STATE.get(key, "json"); if (c) return c; }
-  try {
-    const r = await fetch(`https://site.api.espn.com/apis/site/v2/sports/soccer/${lg}/scoreboard?dates=${ymd}`, EH); if (!r.ok) return null;
-    const j = await r.json();
-    const ev = (j.events || []).map((e) => { const t = e.status?.type || {}; const cs = e.competitions?.[0]?.competitors || [];
-      return { id: e.id, ko: Date.parse(e.date), st: t.state, done: !!t.completed, name: t.name, teams: cs.map((c) => c.team?.id) }; })
-      .filter((e) => t2ymdDZ(e.ko) === ymd);
-    await env.STATE.put(key, JSON.stringify(ev), { expirationTtl: Math.max(60, ttl || 240) });
-    return ev;
-  } catch { return null; }
+  let ev = null;
+  const fb = await fotmobDay(env, lg, ymd); if (fb) ev = fb; // owner 2026-11-16: FotMob FIRST, ESPN fallback — same flip as espnEvents
+  if (!ev || !ev.length) {
+    try {
+      const r = await fetch(`https://site.api.espn.com/apis/site/v2/sports/soccer/${lg}/scoreboard?dates=${ymd}`, EH); if (r.ok) { const j = await r.json();
+        ev = (j.events || []).map((e) => { const t = e.status?.type || {}; const cs = e.competitions?.[0]?.competitors || [];
+          return { id: e.id, ko: Date.parse(e.date), st: t.state, done: !!t.completed, name: t.name, teams: cs.map((c) => c.team?.id) }; })
+          .filter((e) => t2ymdDZ(e.ko) === ymd); }
+    } catch {}
+  }
+  if (!ev) return null;
+  await env.STATE.put(key, JSON.stringify(ev), { expirationTtl: Math.max(60, ttl || 240) });
+  return ev;
 }
 const t2Terminal = (e) => e.done || /POSTPONED|CANCELED|CANCELLED|ABANDONED|SUSPENDED/i.test(e.name || "");
+
+// Standings-staleness check (was inline in table2Tick): true when ESPN's table has not yet
+// reflected today's finished games. Works with ESPN team ids (e.teams) OR, for FotMob-first
+// events (teams: []), with team names resolved through the table rows (T.rows carry r.en).
+function t2Stale(doneT, T, snap) {
+  if (!snap) return false;
+  const byId = Object.fromEntries(T.rows.map((r) => [r.id, r.P]));
+  const byName = Object.fromEntries(T.rows.map((r) => [teamKey(r.en || "").k, r.id]));
+  const idsOf = (e) => (e.teams && e.teams.length ? e.teams : [byName[teamKey(e.home || "").k], byName[teamKey(e.away || "").k]].filter(Boolean));
+  return doneT.some((e) => idsOf(e).some((id) => id && snap[id] != null && !(byId[id] > snap[id])));
+}
 
 async function t2Standings(env, C) { // -> {rows, sig, psig, n} with clean Arabic names, or {err}
   let j; try { j = await (await fetch(`https://site.api.espn.com/apis/v2/sports/soccer/${C.lg}/standings`, EH)).json(); } catch { return { err: "standings fetch" }; }
@@ -2644,14 +3501,14 @@ async function table2Tick(env, o = {}) {
     for (const C of T2_COMPS.filter((c) => !o.lg || c.lg === o.lg)) {
       if (o.force) { const T = await t2Standings(env, C); if (T.err) { out.push({ lg: C.lg, skip: T.err }); continue; } const F = await t2Form(env, C, T); if (F.bad.length) out.push({ lg: C.lg, formMismatch: F.bad }); await t2Publish(env, C, T, o.kind || "round", true, out, "forced preview"); continue; }
       const today = t2ymdDZ(now), tom = t2ymdDZ(now + 86400000);
-      let evT = await t2Day(env, C.lg, today, 1800); if (!evT) continue;
+      let evT = await t2Day(env, C.lg, today, 1800); if (!evT) { out.push({ lg: C.lg, skip: "t2day null" }); continue; }
       const started = evT.filter((e) => e.ko <= now);
       if (started.length && started.some((e) => !t2Terminal(e))) evT = (await t2Day(env, C.lg, today, 0)) || evT; // live: refresh today
       const hist = JSON.parse((await env.STATE.get(`t2hist:${C.lg}`)) || "[]"), last = hist[0];
       const doneT = evT.filter((e) => e.done), allT = evT.length && evT.every(t2Terminal);
       if (evT.length && allT && doneT.length) { // today's matches are over
         const dayKey = `t2day:${C.lg}:${today}`; if (await env.STATE.get(dayKey)) continue;
-        const evN = await t2Day(env, C.lg, tom, 10800); if (!evN) continue;
+        const evN = await t2Day(env, C.lg, tom, 10800); if (!evN) { out.push({ lg: C.lg, skip: "t2day null (tomorrow)" }); continue; }
         const lastKO = Math.max(...doneT.map((e) => e.ko));
         if (now - lastKO > 14 * 3600000) { if (!dry || o.sim) await env.STATE.put(dayKey, "stale", { expirationTtl: 172800 }); out.push({ lg: C.lg, skip: "stale (>14h after last kickoff), not posted" }); continue; }
         const seenK = `t2seen:${C.lg}:${today}`, seen = +(await env.STATE.get(seenK) || 0);
@@ -2663,7 +3520,7 @@ async function table2Tick(env, o = {}) {
         if (!roundEnds && (C.uefa || env.TABLE_MIDROUND === "false" || doneT.length < 4)) { if (!dry || o.sim) await env.STATE.put(dayKey, "midround-skip", { expirationTtl: 172800 }); continue; }
         const T = await t2Standings(env, C); if (T.err) { out.push({ lg: C.lg, skip: T.err }); if (!dry || o.sim) await env.STATE.put(dayKey, "err:" + T.err, { expirationTtl: 172800 }); continue; }
         const snap = JSON.parse((await env.STATE.get(`t2snap:${C.lg}`)) || "null");
-        if (snap) { const byId = Object.fromEntries(T.rows.map((r) => [r.id, r.P])); const stale = doneT.some((e) => e.teams.some((id) => id && snap[id] != null && !(byId[id] > snap[id])));
+        if (snap) { const stale = t2Stale(doneT, T, snap);
           if (stale) { if (now - seen > 3 * 3600000) { if (!dry || o.sim) await env.STATE.put(dayKey, "espn-not-updated", { expirationTtl: 172800 }); out.push({ lg: C.lg, skip: "ESPN table never reflected today's games" }); } continue; } }
         if (hist.some((h) => h.sig === T.sig)) { if (!dry || o.sim) await env.STATE.put(dayKey, "same-sig", { expirationTtl: 172800 }); continue; } // never an identical repost
         let kind = roundEnds ? "round" : "prov";
@@ -2739,6 +3596,7 @@ const CX_GROUPS = [
   { id: "afcon", lg: "caf.nations", ar: "كأس أمم إفريقيا 2027", sub: "دور المجموعات", logo: "afcon", win: [["2027-06-18", "2027-07-06"]], spots: 2, rr: 1, third: 1, zone: "التأهل إلى ثمن النهائي", qualTo: "ثمن نهائي كأس أمم إفريقيا", minYear: 2027 },
   { id: "asian", lg: "afc.asian.cup", ar: "كأس آسيا 2027", sub: "دور المجموعات", logo: "asian", win: [["2027-01-06", "2027-01-22"]], spots: 2, rr: 1, third: 1, zone: "التأهل إلى ثمن النهائي", qualTo: "ثمن نهائي كأس آسيا", flag: "ASIAN_CUP" },
   { id: "wcq", lg: "fifa.worldq.caf", ar: "تصفيات كأس العالم 2030", sub: "إفريقيا", logo: "wcq", auto: "2027-08-01", spots: 1, rr: 2, arabOnly: 1, notes: 1, zone: "التأهل إلى كأس العالم", qualTo: "كأس العالم 2030", minYear: 2027 },
+  { id: "nations", lg: "uefa.nations", ar: "دوري الأمم الأوروبية", sub: "دور المجموعات", logo: "nations", win: [["2026-09-03", "2026-11-19"]], spots: 2, rr: 2, league: "A", zone: "التأهل إلى ربع النهائي", qualTo: "ربع نهائي دوري الأمم الأوروبية" },
 ];
 // round cards (open draw): slug -> [ties expected, Arabic name of the NEXT round]
 const CX_ROUNDS = [
@@ -2899,12 +3757,15 @@ async function cxStandings(env, C) { // -> {groups:[{name, letter, rows}], year}
   const groups = [];
   for (const ch of j.children || []) {
     const en = ch.standings?.entries || []; if (en.length < 3) continue;
-    const letter = ((ch.name || "").match(/Group\s+([A-L])\b/i) || [])[1]; if (!letter) continue;
+    const gm = (ch.name || "").match(/^Group\s+([A-D])(\d+)$/i); // Nations League style: "Group A1" (league letter + group number)
+    let letter, gname;
+    if (gm) { if (C.league && gm[1].toUpperCase() !== C.league) continue; letter = gm[2]; gname = "المجموعة " + gm[2]; }
+    else { letter = ((ch.name || "").match(/Group\s+([A-L])\b/i) || [])[1]; if (!letter) continue; gname = "المجموعة " + CX_ORD["ABCDEFGHIJKL".indexOf(letter.toUpperCase())]; }
     const rows = en.map((e) => ({ id: String(e.team?.id || ""), en: e.team?.displayName || "", logo: cxEspnLogo(e.team?.logos?.[0]?.href || ""), rank: st(e, "rank"),
       P: st(e, "gamesPlayed"), W: st(e, "wins"), D: st(e, "ties"), L: st(e, "losses"), GF: st(e, "pointsFor"), GA: st(e, "pointsAgainst"), GD: st(e, "pointDifferential"), PTS: st(e, "points"), note: e.note?.description || "" }))
       .sort((a, b) => (a.rank || 99) - (b.rank || 99) || b.PTS - a.PTS || b.GD - a.GD || b.GF - a.GF);
     rows.forEach((r, i) => { r.rank = i + 1; });
-    groups.push({ letter: letter.toUpperCase(), name: "المجموعة " + CX_ORD["ABCDEFGHIJKL".indexOf(letter.toUpperCase())], rows });
+    groups.push({ letter: letter.toUpperCase(), name: gname, rows });
   }
   groups.sort((a, b) => a.letter.localeCompare(b.letter));
   return { groups, year };
@@ -2978,7 +3839,7 @@ function cxClinched(C, g) {
 async function cxGroupTick__0(env, C, now, dry, out, doPost) { // -> "posted" | "" ; light unless doPost
   const st = JSON.parse((await env.STATE.get("cxg:" + C.id)) || "{}"); st.k = st.k || {}; st.q = st.q || {};
   const today = t2ymdDZ(now), yest = t2ymdDZ(now - 86400000), tom = t2ymdDZ(now + 86400000);
-  const evT = await t2Day(env, C.lg, today, 900), evY = await t2Day(env, C.lg, yest, 3600); if (!evT || !evY) return "";
+  const evT = await t2Day(env, C.lg, today, 900), evY = await t2Day(env, C.lg, yest, 3600); if (!evT || !evY) { out.push({ id: C.id, skip: "t2day null" }); return ""; }
   const ev = [...evY, ...evT], done = ev.filter((e) => e.done);
   if (!done.length) return "";
   if (ev.some((e) => e.ko <= now && !t2Terminal(e))) return ""; // a match is live: wait for the matchday
@@ -3063,8 +3924,10 @@ async function cxRoundTies(env, C, now) { // -> {slug: [{id, W, L, wl, ll, sc, k
   const days = [ymd(new Date(now - 86400000)), ymd(new Date(now))];
   if (!acc._bf) { for (let d = 2; d <= 4; d++) days.unshift(ymd(new Date(now - d * 86400000))); acc._bf = 1; dirty = true; } // one-time backfill
   for (const day of days) for (const e of await cupDay(env, C.lg, day)) {
-    if (!C.slugs[e.slug] || !e.win) continue; const list = (acc[e.slug] = acc[e.slug] || []); if (list.some((x) => x.id === e.id)) continue;
-    const h = e.win === "h"; const ws = h ? e.hs : e.as, ls = h ? e.as : e.hs;
+    if (!C.slugs[e.slug] || !e.win) continue; const list = (acc[e.slug] = acc[e.slug] || []);
+    const h = e.win === "h", W = h ? e.home : e.away, L = h ? e.away : e.home; // same tie under its ESPN id and its fm id must not accumulate twice
+    if (list.some((x) => x.id === e.id || (cupNorm(x.W) === cupNorm(W) && cupNorm(x.L) === cupNorm(L)))) continue;
+    const ws = h ? e.hs : e.as, ls = h ? e.as : e.hs;
     list.push({ id: e.id, W: h ? e.home : e.away, L: h ? e.away : e.home, wid: h ? e.hid : e.aid, lid: h ? e.aid : e.hid, wl: h ? e.hl : e.al, ll: h ? e.al : e.hl,
       sc: `${ws}-${ls}${e.pens ? `، ترجيح ${e.pens}` : ""}`, ko: Date.parse(e.date) }); dirty = true;
   }
@@ -3283,8 +4146,8 @@ async function cxPrep(env, now = Date.now()) {
 // - POST /album {key, images[], message, story?, storyKind?, tier?, dry?}  (x-kahwa-key = QUOTA_KEY) — used by the gateway
 //   (cup round albums, spotlight card) and internally (league after-round album = table v2 + scorers).
 // - After a league round: table v2 + top scorers = ONE album (ROUND_ALBUM=true). 00:30-10:30 Algiers -> held to 10:30 (was 09:40 until 2026-10-28, best-times).
-// - TOP kickoff card dropped when that match's lineup card was published (KO_MERGE=true).
-// - Daily feed cap tiers (FB_CAP=35): A never dropped (TOP FT) · R reserved (videos, albums, spotlight) < 35 · B (TOP kickoff/lineup,
+// - TOP kickoff card used to be dropped when that match's lineup card was published (KO_MERGE=true) — REMOVED 2026-11-14 by owner order: kickoff posts even after the lineup card.
+// - Daily feed cap tiers (FB_CAP=50): A never dropped (TOP FT) · R reserved (videos, albums, spotlight) < 50 · B (TOP kickoff/lineup,
 //   cup cards) < 33 · C (others) < 30 · D (second-tier lineups) < 30, and < 27 before 21:00 Algiers.
 // Switches (meta vars): ROUND_ALBUM, KO_MERGE, CAL_ALBUM (the /album endpoint), CAP_TIERS. Each "false" = previous behaviour.
 let CAP_TIER = "";
@@ -3390,15 +4253,18 @@ const GOALBOT = {
     const env = wrapState(env0), ctx = { waitUntil: (p) => ctx0.waitUntil(Promise.resolve(p).catch(() => null).finally(() => kvFlush(env))) }; // DO state store + KV op counter
     await tagsLoad(env).catch(() => null); // hashtag dictionary v2
     const c = event.cron; NM_BUDGET = 5; CLAIM_CRIT = false; CAF_EMB_ON = env0.CAF_MARKS !== "false"; CAF_FORCE_EMB = env0.CAF_EMBLEM === "true";
-    if (c === "*/5 * * * *" && env.TABLE_V2 === "true" && env.TABLE_V2_CRON === "slot" && new Date(event.scheduledTime).getUTCMinutes() % 15 === 10) { ctx.waitUntil(table2Tick(env).finally(() => fpFlush(env))); return; }
-    if (c === "*/5 * * * *" && env.CUPS_X !== "false" && new Date(event.scheduledTime).getUTCMinutes() % 15 === 0) { ctx.waitUntil(cupsTick(env).then((r) => (r.ran ? null : ytRun(env).then(() => lineupRun(env)).then(() => cupRun(env)))).finally(() => fpFlush(env))); return; } // cups automation slot (falls back when idle)
-    if (c === "*/5 * * * *") { ctx.waitUntil(ytRun(env).then(() => lineupRun(env)).then(() => cupRun(env)).finally(() => fpFlush(env))); return; }
-    const hU = new Date(event.scheduledTime).getUTCHours(), daily = c === "0 6,9,10 * * *"; // 2026-10-27 forever: the 3 daily crons merged into one trigger (frees 2 of the 5 free cron slots for kahwa-watchdog)
+    const tU = new Date(event.scheduledTime), mU = tU.getUTCMinutes(), hU = tU.getUTCHours();
+    const m5 = mU % 5 === 0; // 2026-11-10: single "* * * * *" trigger (goalbot consolidated move, Option A) — route by wall-clock time, not by cron string; old cron-string checks kept as OR-fallbacks only
+    const daily = c === "0 6,9,10 * * *" || (mU === 0 && (hU === 6 || hU === 9 || hU === 10)); // daily first: 06:00 fixtures, 09:00 standings+bracket, 10:00 on-this-day+cxPrep
+    ctx.waitUntil(foEvaluate(env).catch(() => null)); // failover liveness check on every tick (tffh copy only; shadow mode logs WOULD POST, armed mode posts via foPost)
     if (c === "0 6 * * *" || (daily && hU === 6)) { ctx.waitUntil(fixturesRun(env)); return; }
     if (c === "0 9 * * *" || (daily && hU === 9)) { ctx.waitUntil(standingsRun(env).then(() => bracketRun(env))); return; }
     if (daily && hU !== 10) return;
     if (c === "0 10 * * *" || daily) { ctx.waitUntil(onThisDayRun(env).then(() => cxPrep(env))); return; } // weekly scorersRun replaced by per-league scorersCard after each round (2026-10-26)
-    ctx.waitUntil(run(env).catch(() => null).then(() => { CLAIM_CRIT = false; return storyDrain(env); }).catch(() => null));
+    if ((c === "*/5 * * * *" || m5) && env.TABLE_V2 === "true" && env.TABLE_V2_CRON === "slot" && mU % 15 === 10) { ctx.waitUntil(table2Tick(env).finally(() => fpFlush(env))); return; }
+    if ((c === "*/5 * * * *" || m5) && env.CUPS_X !== "false" && mU % 15 === 0) { ctx.waitUntil(cupsTick(env).then((r) => (r.ran ? null : ytRun(env).then(() => lineupRun(env)).then(() => cupRun(env)))).finally(() => fpFlush(env))); return; } // cups automation slot (falls back when idle)
+    if (c === "*/5 * * * *" || m5) { ctx.waitUntil(ytRun(env).then(() => lineupRun(env)).then(() => cupRun(env)).finally(() => fpFlush(env))); return; }
+    ctx.waitUntil(run(env).catch(() => null).then(() => kickoffTick(env).catch(() => null)).then(() => { CLAIM_CRIT = false; return storyDrain(env); }).catch(() => null)); // per-minute path: feed goals first, then the ESPN kickoff detector (KO_DETECT=false disables it)
   },
   async _fetchMain(req, env0) { // GET /?dry=1 to preview without posting
     const env = wrapState(env0); NM_BUDGET = 5; CLAIM_CRIT = false;
@@ -3458,6 +4324,13 @@ const GOALBOT = {
       if (!env.QUOTA_KEY || (q.get("k") || req.headers.get("x-kahwa-key")) !== env.QUOTA_KEY.trim()) return new Response("no", { status: 403 });
       if (q.get("act") === "1") return Response.json(await cxActive(env, Date.now()));
       return Response.json(await cupsTick(env, { dry: q.get("dry") !== "0", only: q.get("id") || null, force: true, now: +q.get("now") || 0 })); }
+    if (new URL(req.url).pathname === "/ranking") { // FIFA ranking post (owner 2026-11-15): daily cron-job.org GET ?t=BULLETIN_TOKEN ; dry=1 builds without posting; check=1 reports current vs stored
+      const q = new URL(req.url).searchParams;
+      if (!env.BULLETIN_TOKEN || q.get("t") !== env.BULLETIN_TOKEN) return new Response("no", { status: 403 });
+      if (q.get("check") === "1") { const d = await fifaRankingFetch(env); if (d.err) return Response.json({ ok: false, err: d.err }); const last = JSON.parse((await env.STATE.get("ranking:last")) || "null"); return Response.json({ ok: true, current: d.updated, next: d.next, stored: last, dup: !!(last && last.updated === d.updated.iso), top1: d.rows[0], alg: d.alg, src: d.via, card: rankingCardUrl(d.rows, d.updated) }); }
+      if (q.get("seed") === "1") return Response.json(await rankingSeed(env)); // one-time deploy step: seed ranking:last with the current official release (7 Oct) so the first cron run does not re-post it
+      return Response.json(await rankingTick(env, { dry: q.get("dry") === "1" }));
+    }
     if (new URL(req.url).pathname === "/bulletin" && req.method === "POST") { // daily video bulletin from GitHub Actions
       if (!env.BULLETIN_TOKEN || new URL(req.url).searchParams.get("t") !== env.BULLETIN_TOKEN) return new Response("no", { status: 403 });
       const b = await req.json(); const key = "bul:" + (b.date || new Date().toISOString().slice(0, 10));
@@ -3529,7 +4402,7 @@ const GOALBOT = {
     }
     if (new URL(req.url).searchParams.get("feedplan") === "1") return Response.json(await fpReport(env)); // feed plan shadow report (read-only)
     if (new URL(req.url).searchParams.get("bstat") === "1") return Response.json({ on: env.BUFFER_ON, today: await env.STATE.get("bday:" + new Date().toISOString().slice(0, 10)), lastOk: await env.STATE.get("bok"), lastErr: JSON.parse((await env.STATE.get("berr")) || "null"), skipToday: await env.STATE.get("bskip") });
-    if (new URL(req.url).searchParams.get("zstat") === "1") return Response.json({ on: env.ZERNIO_ON, hasKey: !!env.ZERNIO_KEY, today: await env.STATE.get("zday:" + new Date().toISOString().slice(0, 10)), lastOk: JSON.parse((await env.STATE.get("zok")) || "null"), lastErr: JSON.parse((await env.STATE.get("zerr")) || "null"), skip: await env.STATE.get("zskip") });
+    if (new URL(req.url).searchParams.get("zstat") === "1") return Response.json({ on: env.ZERNIO_ON, hasKey: !!env.ZERNIO_KEY, today: await env.STATE.get("zday:" + new Date().toISOString().slice(0, 10)), lastOk: JSON.parse((await env.STATE.get("zok")) || "null"), lastErr: JSON.parse((await env.STATE.get("zerr")) || "null"), skip: await env.STATE.get("zskip"), livePostWired: FO_LIVE_POST_WIRED && env.FAILOVER_SHADOW === "false" && env.ENABLED === "true" }); // failover indicator: true only when the live-post path is armed AND publishing is on
     if (new URL(req.url).searchParams.get("wstat") === "1") return Response.json({ on: env.WOOP_ON, hasKey: !!env.WOOP_KEY, lastOk: JSON.parse((await env.STATE.get("wok")) || "null"), lastErr: JSON.parse((await env.STATE.get("werr")) || "null"), skip: await env.STATE.get("wskip") });
     if (new URL(req.url).searchParams.get("ztest") === "2") { // non-public create test: schedule a Zernio story for 2027, read it back, delete it (X-Kahwa-Key)
       if (!env.QUOTA_KEY || req.headers.get("x-kahwa-key") !== env.QUOTA_KEY.trim()) return new Response("no", { status: 403 });
@@ -3550,15 +4423,17 @@ const GOALBOT = {
       return Response.json({ q: nq, kind, a: r.got[tn], how: r.how[tn] }); }
     const job = new URL(req.url).searchParams.get("job");
     if (job === "table2") { const q = new URL(req.url).searchParams; return Response.json(await table2Tick(env, { dry: true, force: true, lg: q.get("lg") || "eng.1", kind: q.get("kind") || "round" })); }
-    if (job) { const f = { fixtures: fixturesRun, lineup: lineupRun, standings: (e) => standingsRun(e, true, true), scorers: async (e) => { const o = [], lg = new URL(req.url).searchParams.get("lg"); for (const L of ESPN_LG.filter((x) => LG_LOGO[x.k] && (!lg || x.k === lg))) await scorersCard(e, L, true, o); return o; }, otd: onThisDayRun, cup: (e, d) => cupRun(e, d, new URL(req.url).searchParams.get("lg")), bracket: (e, d) => bracketRun(e, d, new URL(req.url).searchParams.get("lg"), +new URL(req.url).searchParams.get("y") || null) }[job]; if (f) return Response.json(await f(env, true)); }
+    if (job) { const f = { fixtures: fixturesRun, lineup: lineupRun, kickoff: (e) => kickoffTick(e, true), standings: (e) => standingsRun(e, true, true), scorers: async (e) => { const o = [], lg = new URL(req.url).searchParams.get("lg"); for (const L of ESPN_LG.filter((x) => LG_LOGO[x.k] && (!lg || x.k === lg))) await scorersCard(e, L, true, o); return o; }, otd: onThisDayRun, cup: (e, d) => cupRun(e, d, new URL(req.url).searchParams.get("lg")), bracket: (e, d) => bracketRun(e, d, new URL(req.url).searchParams.get("lg"), +new URL(req.url).searchParams.get("y") || null) }[job]; if (f) return Response.json(await f(env, true)); }
     if (new URL(req.url).searchParams.get("yt") === "1") return Response.json(await ytRun(env, true));
     const dry = new URL(req.url).searchParams.get("dry") === "1";
+    if (dry) { const out = await run(env, true); const ko = await kickoffTick(env, true); const fo = await foEvaluate(env, true); return Response.json({ out, kickoff: ko, failover: fo }); } // dry-run shows the kickoff detector + failover liveness check (read-only)
     return Response.json(await run(env, dry));
   },
 };
 const fetchMain = GOALBOT._fetchMain; delete GOALBOT._fetchMain;
 GOALBOT.fetch = async (req, env0, ctx0) => { try { return await fetchMain(req, env0); } finally { try { if (ctx0 && ctx0.waitUntil) ctx0.waitUntil(kvFlush(env0)); } catch {} } }; // KV guard v2: count fetch-path KV ops too
 export default GOALBOT;
+export const __foTest = { foCheck, foEvaluate, foRecord, foPost }; // test/diagnostic hook (tffh copy only): lets a node harness call the failover detector/poster with a mock env; the Worker runtime uses only the default export
 
 // ===================== AUDIT 2026-10-28 (build_audit2.py) =====================
 // (A) TOP / popular teams by TEAM IDENTITY (teamKey + dictionary Arabic name), never by substring.
@@ -3569,7 +4444,7 @@ const TOP_TEAMS = ["Real Madrid", "Barcelona", "Atlético Madrid", "Atletico Mad
   "Manchester United", "Man United", "Man Utd", "Liverpool", "Arsenal", "Chelsea", "Bayern Munich", "Bayern München", "Bayern Munchen", "FC Bayern", "Bayern",
   "Borussia Dortmund", "Dortmund", "Paris Saint-Germain", "Paris Saint Germain", "Paris SG", "PSG", "Inter", "Inter Milan", "Internazionale", "AC Milan",
   "Juventus", "Napoli", "SSC Napoli", "MC Alger", "MC Algiers", "USM Alger", "USM Algiers", "CR Belouizdad", "JS Kabylie", "ES Setif", "ES Sétif",
-  "Algeria", "Morocco", "Egypt", "Argentina", "Brazil", "France", "Spain", "England", "Portugal", "Germany"];
+  "Algeria", "Morocco", "Egypt", "Argentina", "Brazil", "France", "Spain", "England", "Portugal", "Germany", "Belgium", "Italy", "Croatia", "Türkiye", "Turkey", "Netherlands", "Denmark", "Switzerland", "Norway", "Austria", "Poland", "Sweden", "Serbia", "Ukraine", "Wales", "Scotland", "Czech Republic", "Czechia"];
 const POP_TEAMS = [...TOP_TEAMS, "AS Roma", "Roma", "Marseille", "Olympique Marseille", "Olympique de Marseille", "Tottenham", "Tottenham Hotspur", "Spurs",
   "Newcastle", "Newcastle United"];
 const ALG_MEGA = ["MC Alger", "MC Algiers", "USM Alger", "USM Algiers", "CR Belouizdad", "JS Kabylie", "ES Setif", "ES Sétif", "Algeria"];
@@ -3730,7 +4605,7 @@ async function fpReport(env) {
 }
 
 export const setReach = (v) => { REACH_ON = !!v; };
-export { tgNorm, tgChoose, tgRetag, tgSplit, tgIndex, tagsValidate, tagsSelftest, tagsLoad, tagsRoute, tagsState, tagsReset, tagsSet, TAGS_SEED, TG_LATIN_ALLOW, kvbReset, hasBait, reachClean, kvFlush, kvCacheClear, KV_LIMITS, KV_GW_RESERVE, CAF_LG, CAF_LG_NAMES, CAF_LOGO_KEYS, CAF_OFFICIAL, cafEmbL, cafMarkL, cafLayerId, cxLogoL, xl, xurlBig, csz, isTopTeam, isTopMatch, isPopTeam, topLine, popular, leagueAr, capUndo, fpPlan, fpMegaFrom, fpFlush, fpNote, fpDaily, fpReport, fpQuiet, fpAlign, fpIsNU, FP, TOP_RE, send2, publishAlbum, albDrain, albQueue, holdUntil, capAllowed, dayCap, threeClockOk, luKey, t2RoundAlbum, scorersCapture, dzHM, asList, crestFor, crestMatch, crestList, cardCrests, crestLayers, NAT_ISO, sha16, claimOnce, unclaim, evKey, zernioFind, ytRun, fixturesRun, onThisDayRun, spHandle, spDecide, spFresh, postStory, storyDrain, ftStar, playerPk, ppLayers, portraitFor, getLastSc, SP, spDO, isBanned, uaeOk, uaeLive, wrapState, kcHandle, kvUsage, KV_ONLY, _setBanUae, run, bufferPost, bufferPost0, zernioPost, woopPost, shapelessPost, hermosoPost, classifyFbErr, pubHealth, cxSetBudget, cxTsdbCrest, cupsTick, cxActive, cxGroupTick, cxRoundTick, cxFinalTick, cxFinalPost, cxRoundTies, cxMatchCard, cxMatchLayers, cxStandings, cxCards, cxGroupLayers, cxChain, cxNames, cxWikiBoxes, cxClinched, cxCrestPrep, cxPrep, cxComps, CX_GROUPS, CX_ROUNDS, CX_FINALS, CUPS_WIN, bracketRun, cupDay, cupRun, cupNote, cupSide, roundAr, table2Tick, t2Form, t2Standings, t2Layers, t2Render, t2Caption, T2_COMPS, teamKey, playerKey, toArabic, resolve, resolveCheap, cardUrl, scorersBlock, parseScore, tr, pl, teamLookup, playerLookup, guardText, guardImageUrl, translitName, phonOK, resolveNames, tagify, bigTeam };
+export { tgNorm, tgChoose, tgRetag, tgSplit, tgIndex, tagsValidate, tagsSelftest, tagsLoad, tagsRoute, tagsState, tagsReset, tagsSet, TAGS_SEED, TG_LATIN_ALLOW, kvbReset, hasBait, reachClean, kvFlush, kvCacheClear, KV_LIMITS, KV_GW_RESERVE, CAF_LG, CAF_LG_NAMES, CAF_LOGO_KEYS, CAF_OFFICIAL, cafEmbL, cafMarkL, cafLayerId, cxLogoL, xl, xurlBig, csz, isTopTeam, isTopMatch, isPopTeam, topLine, popular, leagueAr, capUndo, fpPlan, fpMegaFrom, fpFlush, fpNote, fpDaily, fpReport, fpQuiet, fpAlign, fpIsNU, FP, TOP_RE, send2, publishAlbum, albDrain, albQueue, holdUntil, capAllowed, dayCap, threeClockOk, luKey, t2RoundAlbum, scorersCapture, dzHM, asList, crestFor, crestMatch, crestList, cardCrests, crestLayers, NAT_ISO, sha16, claimOnce, unclaim, evKey, zernioFind, ytRun, fixturesRun, onThisDayRun, spHandle, spDecide, spFresh, postStory, storyDrain, ftStar, playerPk, ppLayers, portraitFor, getLastSc, SP, spDO, isBanned, uaeOk, uaeLive, wrapState, kcHandle, kvUsage, KV_ONLY, _setBanUae, run, bufferPost, bufferPost0, zernioPost, woopPost, shapelessPost, hermosoPost, classifyFbErr, pubHealth, cxSetBudget, cxTsdbCrest, cupsTick, cxActive, cxGroupTick, cxRoundTick, cxFinalTick, cxFinalPost, cxRoundTies, cxMatchCard, cxMatchLayers, cxStandings, cxCards, cxGroupLayers, cxChain, cxNames, cxWikiBoxes, cxClinched, cxCrestPrep, cxPrep, cxComps, CX_GROUPS, CX_ROUNDS, CX_FINALS, CUPS_WIN, bracketRun, cupDay, cupRun, cupNote, cupSide, roundAr, table2Tick, t2Form, t2Standings, t2Layers, t2Render, t2Caption, T2_COMPS, teamKey, playerKey, toArabic, resolve, resolveCheap, cardUrl, scorersBlock, espnScorersFallback, parseScore, tr, pl, teamLookup, playerLookup, guardText, guardImageUrl, translitName, phonOK, resolveNames, tagify, bigTeam, coachOf, groupedLines, POSRANK, POSGRP_AR, koDtLine, espnStatsFor, statsCardUrl, fifaRankingFetch, fifaRankingFetchFifa, fifaRankingFetchWiki, fifaIsoDate, fotmobReferee, refereeLine, rankingCardUrl, rankingCaption, rankingTick, rankingSeed, fifaRowAr, fifaDateStr, kickoffTick, koDecide, koGatePass, koCaption, koFetchDay, koKey, koPublish };
 export const getCard = () => CARD;
 export const setClaimCrit = (v) => { CLAIM_CRIT = !!v; };
 export const getKvLvl = () => KV_LVL;
@@ -3743,4 +4618,3 @@ async function cupRun(...a) { try { return await cupRun__0(...a); } finally { BA
 async function bracketRun(...a) { try { return await bracketRun__0(...a); } finally { BAN_UAE_NT = false; } }
 async function cxGroupTick(env, C, ...a) { BAN_UAE_NT = uaeOk(env, C && (C.id || C.lg)); try { return await cxGroupTick__0(env, C, ...a); } finally { BAN_UAE_NT = false; } }
 async function cxCupJob(env, j, ...a) { BAN_UAE_NT = uaeOk(env, j && j.C && j.C.k); try { return await cxCupJob__0(env, j, ...a); } finally { BAN_UAE_NT = false; } }
-
