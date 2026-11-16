@@ -680,8 +680,7 @@ function statsCardUrl(type, c) {
   const rows = [["الاستحواذ (%)", c.stats.home.poss, c.stats.away.poss], ["التسديدات", c.stats.home.shots, c.stats.away.shots], ["على المرمى", c.stats.home.onTarget, c.stats.away.onTarget], ["التمريرات", c.stats.home.passes, c.stats.away.passes], ["دقة التمرير (%)", c.stats.home.passPct, c.stats.away.passPct], ["الركنيات", c.stats.home.corners, c.stats.away.corners]];
   rows.forEach(([label, h, a], r) => { const y0 = 455 + r * 75; t(label, 30, "FFFFFF", "north", 0, y0 + 22); t(String(h), 40, "FFFFFF", "north", -395, y0 + 17); t(String(a), 40, "FFFFFF", "north", 395, y0 + 17); });
   if (c.caf && CAF_EMB_ON) L.push(cafMarkL(c.caf === true ? "" : c.caf, 70, "north", 0, 920));
-  t("أخبار الكرة لحظة بلحظة | قهوة سبور", 24, "FFFFFF", "north", 0, 1010);
-  return `https://res.cloudinary.com/rilfrzt6/image/upload/${L.join("/")}/q_87/kahwa_br/kahwa_stats_pro3.jpg`;
+  return `https://res.cloudinary.com/rilfrzt6/image/upload/${L.join("/")}/q_87/kahwa_br/kahwa_stats_pro3_ftr.jpg`;
 }
 // ---------- FIFA ranking (owner 2026-11-15: post the ranking every time FIFA
 // publishes a new one; Momo waits for the OFFICIAL 18 Nov 2026 release, NOT
@@ -2402,6 +2401,7 @@ async function espnEvents(env, lg, dates, ttl = 3600) {
         return { id: e.id, date: e.date, st: e.status?.type?.state, home: h?.team?.displayName, away: a?.team?.displayName }; });
     } catch { ev = null; }
     if (ev && ev.length) { const ck = await fmKoCheck(env, lg, dates, ev); ev = ck.evs; } // ESPN fallback still FotMob-verified (same guard, reversed direction)
+    if (ev && ev.length && !fb) { const tk = await tsdbKoCheck(env, ev); ev = tk.evs; } // FotMob DEAD (null = unreachable): ESPN is the sole source — verify KO vs TheSportsDB (§5, free key 123, fail-closed)
   }
   if (!ev) return [];
   await env.STATE.put(key, JSON.stringify(ev), { expirationTtl: ttl });
@@ -3229,6 +3229,85 @@ async function fotmobEvents(env, lg, dates) { // -> espnEvents-shaped events; []
 }
 
 
+// ---- TheSportsDB KO verifier (§5, 2026-11-16; runs ONLY on the FotMob-dead path) ----
+// When FotMob is unreachable, ESPN is the sole source for the scoreboard — and ESPN has
+// proven wrong KO times (Eritrea x Guinea: ESPN 17:00Z, true 16:00Z per CAF + FotMob).
+// TheSportsDB v1, free public key 123, is the verifier: searchevents.php answered the
+// exact case live from the VM (strTimestamp "2026-11-16T16:00:00", correct).
+// Rules: crowdsourced -> verifier only, NEVER sole source; fail-closed (down / 429 /
+// empty / no name match -> ESPN kept + koUnverified: true, never blocks a post).
+// NEVER eventsday (free cap = 3 rows). 30 req/min free; verifier-only volume is a
+// handful of calls/day. Key 123 is PUBLIC — hardcoded in the URL path, never in any
+// secret store. strTimestamp has no TZ suffix — it is UTC (parse with an explicit "Z").
+// NOTE: searchevents returns {"event": [...]} (singular key), eventsround returns
+// {"events": [...]} — both shapes are accepted. A reverse-order query returns the
+// OTHER leg (Guinea_vs_Eritrea -> the Nov 12 match), so dateEvent MUST equal the
+// fixture date. The round bundle (eventsround.php?id=5520&r=4&s=2027, AFCON Qual) is
+// the documented backup if searchevents proves flaky — NOT implemented here.
+const TSDB_ALIAS = { // teamKey-normalised variant -> canonical key (both directions match)
+  "ivory coast": "cote d ivoire", "cote divoire": "cote d ivoire",
+  "dr congo": "congo dr", "democratic republic of congo": "congo dr", "congo democratic republic": "congo dr",
+  "south korea": "korea republic", "korea": "korea republic", "republic of korea": "korea republic",
+  "cabo verde": "cape verde", "united states of america": "united states", "usa": "united states",
+};
+const TSDB_QUERY = { // canonical key -> the spelling TheSportsDB itself uses in search (verified live:
+  "cote d ivoire": "Ivory Coast", // "Cote_d_Ivoire_vs_Gambia" returns 0 rows; "Ivory_Coast_vs_Gambia" returns the match
+  "congo dr": "DR Congo", "korea republic": "South Korea", "cape verde": "Cape Verde",
+};
+const tsdbKey = (s) => { const k = teamKey(s).k; return TSDB_ALIAS[k] || k; }; // espnIdFor-style: teamKey first, alias layer on top
+const tsdbQueryName = (s) => TSDB_QUERY[tsdbKey(s)] || s;
+function tsdbParseKo(e) { // -> KO ms (UTC) or 0; strTimestamp "2026-11-16T16:00:00" has no suffix — it IS UTC
+  const ts = String(e.strTimestamp || "").trim();
+  if (ts) { const ms = Date.parse(/[Zz]$|[+-]\d{2}:?\d{2}$/.test(ts) ? ts : ts + "Z"); if (ms) return ms; }
+  const d = String(e.dateEvent || "").trim(), t = String(e.strTime || "00:00:00").slice(0, 8);
+  if (/^\d{4}-\d{2}-\d{2}$/.test(d)) { const ms = Date.parse(`${d}T${t}Z`); if (ms) return ms; }
+  return 0;
+}
+function tsdbMatchEvent(list, home, away, date) { // the entry whose dateEvent == fixture date and both names match (either order)
+  const hk = tsdbKey(home), ak = tsdbKey(away);
+  for (const e of list || []) {
+    if (String(e.dateEvent || "") !== date) continue;
+    const eh = tsdbKey(e.strHomeTeam || ""), ea = tsdbKey(e.strAwayTeam || "");
+    if ((eh === hk && ea === ak) || (eh === ak && ea === hk)) return e;
+  }
+  return null;
+}
+async function tsdbSearch(env, home, away, date) { // -> {ko, cached} or null; null = unverified, never throws
+  const slug = `${tsdbKey(home).replace(/ /g, "_")}_vs_${tsdbKey(away).replace(/ /g, "_")}`;
+  const ck = `tsdb:ev:${slug}:${date}`;
+  try { const c = await env.STATE.get(ck, "json"); if (c && c.ko) return { ko: Date.parse(c.ko), cached: true }; } catch {}
+  try { if (await env.STATE.get("tsdb:cool")) return null; } catch {} // 429 cooldown: stop calling TSDB for 60 s
+  const q = (a, b) => `${tsdbQueryName(a).replace(/ /g, "_")}_vs_${tsdbQueryName(b).replace(/ /g, "_")}`;
+  for (const e of [q(home, away), q(away, home)]) { // either team order (a source may list home/away swapped)
+    let j = null;
+    try {
+      const r = await fetch(`https://www.thesportsdb.com/api/v1/json/123/searchevents.php?e=${encodeURIComponent(e)}`, EH);
+      if (r.status === 429) { try { await env.STATE.put("tsdb:cool", "1", { expirationTtl: 60 }); } catch {} return null; }
+      if (!r.ok) return null;
+      j = await r.json();
+    } catch { return null; }
+    const m = tsdbMatchEvent(j.event || j.events, home, away, date);
+    if (m) { const ko = tsdbParseKo(m); if (!ko) return null;
+      try { await env.STATE.put(ck, JSON.stringify({ ko: new Date(ko).toISOString(), src: "tsdb", at: Date.now() }), { expirationTtl: 86400 }); } catch {}
+      return { ko, cached: false }; }
+  }
+  return null;
+}
+async function tsdbKoCheck(env, evs) { // evs: espnEvents-shaped [{home, away, date}]; returns {evs, disputed, unverified}
+  let disputed = 0, unverified = 0;
+  for (const e of evs) {
+    if (!e || !e.home || !e.away || !e.date) continue;
+    const hk = teamKey(e.home), ak = teamKey(e.away);
+    if (hk.women || ak.women || hk.youth || ak.youth) continue; // TSDB search cannot tell women's/youth fixtures apart — skip, ESPN stands unflagged
+    const date = String(e.date).slice(0, 10);
+    const r = await tsdbSearch(env, e.home, e.away, date);
+    if (!r || !r.ko) { e.koUnverified = true; unverified++; continue; }
+    const ek = Date.parse(e.date), tk = r.ko;
+    if (!ek || !tk || Math.abs(ek - tk) <= 5 * 60000) continue; // agrees (5-min tolerance, same as fmKoCheck)
+    e.date = new Date(tk).toISOString(); e.koDisputed = true; disputed++; // TSDB wins, but flagged — a human can see the disagreement
+  }
+  return { evs, disputed, unverified };
+}
 // KO cross-check (owner 2026-11-16; Eritrea x Guinea: ESPN said 17:00Z, CAF + FotMob 16:00Z):
 // ESPN is trusted for the MATCH LIST, but its KO time is verified against FotMob's status.utcTime
 // (the absolute field; FotMob's display `time` is utcTime+1h). When they disagree by >5 min the
