@@ -140,8 +140,17 @@ const FEEDS = {
     { name: "بي بي سي سبورت", url: "https://feeds.bbci.co.uk/sport/rss.xml", type: "rss" },
   ],
   tech: [
-    { name: "TechCrunch", url: "https://techcrunch.com/feed/", type: "rss" },
+    // Feed order swapped 2026-11-16 (D9, Voholabs-for-Haya): Ars Technica
+    // FIRST so Haya picks carry an image and the voho_photo_probe can
+    // fire. TechCrunch RSS is 100% imageless (0 image URLs in 20 items),
+    // and pickFreshItem takes candidates ONLY from feed 1, so with
+    // TechCrunch first every Haya pick was imageless and the probe could
+    // never fire (0/16 Haya picks had an image, Nov 14-16 tail).
+    // Ars Technica items carry media:content images; TechCrunch still
+    // corroborates as feed 2. No other page changes (news/sports order
+    // untouched).
     { name: "Ars Technica", url: "https://feeds.arstechnica.com/arstechnica/index", type: "rss" },
+    { name: "TechCrunch", url: "https://techcrunch.com/feed/", type: "rss" },
   ],
 };
 
