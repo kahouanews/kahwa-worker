@@ -50,9 +50,9 @@ BURST_MAX_PER_CALL = "2"        # max posts per /burst call (CPU: ~2–4 ms per 
 # leg (revised order 2026-11-08 — Groq signup is blocked; Groq is
 # the aspirational #1 and retakes the top the day a signup
 # succeeds). Z.ai is #1 on paper only — PROTOTYPE-ONLY, test-first
-# behind ZAI_TEST_ENABLED="true". LLM_START_LEG (a leg id, testing
-# only — leave unset in production) starts the walk at one leg.
-LLM_START_LEG = ""           # testing only; "" = top of the chain
+# behind ZAI_TEST_ENABLED="true".
+# NOTE 2026-11-17: LLM_START_LEG var removed (binding slot freed for
+# the new legs; the walk always starts at the top of the chain).
 # Groq (ranks 7–9, IF signup ever unblocks): 30 RPM, 1,000 req/day,
 # 200,000 tokens/day PER MODEL, no card — 300 posts/day = 30% of
 # RPD / ~45% of TPD on ONE model. Production default within Groq
@@ -126,7 +126,6 @@ VOHO_CHANNEL_ID_HAYA = "cmw73lbhw054eroivq6270uw0"
 WOOP_TEST_ENABLED = "true"
 WOOPSOCIAL_ACCOUNT_ID_SPORTS = "193159089465851904"
 WOOPSOCIAL_ACCOUNT_ID_NEWS = "193290403296837632"
-BUFFER_CHANNEL_ID_NEWS = ""
 BUFFER_CHANNEL_ID_SPORTS = ""
 BUFFER_CHANNEL_ID_HAYA = ""
 STATUS200_ENDPOINT = "https://status200uploads.com/api/v2/posts"
@@ -193,10 +192,10 @@ LLM_NIM_MODEL = "deepseek-ai/deepseek-v4.1-flash"
 # since 7 Oct 2026; Large 3 deprecated 31 Oct. The old key expires
 # 2026-12-01 — renew ONLY if the owner wants this leg alive.
 # LLM7 (rank 11): 100k tokens/24h, 1 req/s, 60/min, 250/hour; key
-# expires 2026-12-01. Model is a var — set from the project's lane
-# config at deploy; empty = leg skipped.
+# expires 2026-12-01. NOTE 2026-11-17: LLM_LLM7_MODEL var removed
+# (binding slot freed); the leg uses its hardcoded empty model
+# default, so it is skipped.
 LLM_LLM7_ENDPOINT = "https://api.llm7.io/v1/chat/completions"
-LLM_LLM7_MODEL = ""
 # OVH (rank 11, TEST-FIRST): keyless, 2 RPM anonymous. Model switched
 # 2026-11-10 (LLM revive): Qwen3.5-397B-A17B is a reasoning model that
 # returns no content within the 30 s per-leg timeout (verified live);
@@ -285,7 +284,9 @@ FB_PAGE_ID_TECH = "REPLACE_WITH_TECH_PAGE_ID"
 #   HERMOSO_KEY          Hermoso API key — scheduler rank 9, TEST-FIRST ONLY
 #                        (used only when HERMOSO_TEST_ENABLED="true")
 #   GEMINI_API_KEY       Google AI Studio key (free tier) — ranks 0–1, PRODUCTION PRIMARY
-#   ITERACOMPUTE_API_KEY REMOVED 2026-11-11 (hopeless-legs PR) — rank 6, 13-day bridge only
+#   ITERACOMPUTE_API_KEY IteraCompute key "kahwa-auto" — rank 19, model Auto, verified live 2026-11-17 (last-4 7f48); 30M free tokens/mo, $0, resets 1 Dec 2026. CAUTION: FREE PROMO ENDS Nov 24, 2026 00:00 Pacific — re-check / demote if it ends without renewal. (Old rank-6 leg removed 2026-11-11; this is a NEW leg under the new key/promo.)
+#   NUMES_API_KEY        Numes key "kahwa-nume" (Inference) — rank 20, model moonshotai/kimi-k3.1-pro (UNVERIFIED best guess — confirm via live GET /models with the key, or Momo reading numes.ai/models; correct with NO deploy via KV "kahwa:llm-models" {"numes": "<exact id>"})
+#   COARENA_API_KEY      Coarena key — rank 21, model gpt-6-luna, $1/day, 10 RPM, concurrency 2; NON-SENSITIVE public text only (Coarena stores data for training)
 #   HETZNER_API_KEY      REMOVED 2026-11-11 (hopeless-legs PR) — rank 7, no new keys issued
 #   NIM_API_KEY          NVIDIA NIM key (build.nvidia.com) — rank 2, existing connected leg, immediate bridge/first failover (key validity unverified — verify at deploy; never the named production primary)
 #   MISTRAL_API_KEY      Mistral key — rank 10, legacy last-resort

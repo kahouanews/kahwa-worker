@@ -879,16 +879,76 @@ function llmLegs(env, overrides) {
     { id: "openrouter-ling", rank: 18, status: "legacy", kind: "openai",
       endpoint: v("LLM_OPENROUTER_ENDPOINT", "https://openrouter.ai/api/v1/chat/completions"),
       model: mh("openrouter-ling", "inclusionai/ling-3.2-flash:free"), key: env.OPENROUTER_API_KEY },
+    // IteraCompute — Auto (routes Qwen3.8-27B + DeepSeek V4.1).
+    // Key "kahwa-auto" verified live 2026-11-17 (Infisical kahwa-news
+    // dev, last-4 7f48); GET /v1/models re-verified 2026-11-17: HTTP 200,
+    // 33 models, "Auto" present. Plan: Auto · Free — 30,000,000 free
+    // tokens/month, $0, resets 1 Dec 2026. CAUTION: the FREE PROMO ENDS
+    // Nov 24, 2026 00:00 Pacific — free allowance after that date is
+    // uncertain; re-check / demote if the promo ends without renewal.
+    // Rank 19 (vacant: Cohere demoted to rank 27 on 2026-11-13).
+    // Old rank-6 IteraCompute leg removed 2026-11-11 (hopeless-legs PR)
+    // — this is a NEW leg under the new key/promo, not a revival.
+    // Secret ITERACOMPUTE_API_KEY added 2026-11-17 (3 empty vars freed
+    // first: LLM_LLM7_MODEL + LLM_START_LEG + BUFFER_CHANNEL_ID_NEWS).
+    // Endpoint + model are hardcoded defaults via v()/mh(): no new var.
+    { id: "iteracompute", rank: 19, status: "proven", kind: "openai",
+      endpoint: v("LLM_ITERACOMPUTE_ENDPOINT", "https://api.iteracompute.com/v1/chat/completions"),
+      model: mh("iteracompute", "Auto"), key: env.ITERACOMPUTE_API_KEY },
+    // Numes — Kimi K3.1 Pro (free, per Numes' own X posts 2026-11-12:
+    // free Kimi K3.1 Pro, GLM 5.3, DeepSeek V4.1 Flash).
+    // ENDPOINT VERIFIED 2026-11-17 from Numes' own docs
+    // (numes.ai/docs/api-reference/overview): base
+    // https://api.numes.ai/api/v1, POST /chat/completions, OpenAI
+    // shape + OpenRouter conventions, Inference key kind. MODEL
+    // UNVERIFIED: keyless GET /v1/models returns 403 "Your request
+    // was blocked" (bot wall) and the docs list no model ids, so
+    // "moonshotai/kimi-k3.1-pro" is a BEST GUESS from the docs'
+    // {author}/{slug} id shape — confirm with a live GET /models
+    // using the key, or Momo reading numes.ai/models on his phone.
+    // If the id is wrong the leg fails safe (breaker + walker move
+    // on); correct it with NO deploy via the KV override
+    // "kahwa:llm-models" {"numes": "<exact id>"} (mh() lets the KV
+    // override win). Fallbacks, same caveat: "z-ai/glm-5.3",
+    // "deepseek/deepseek-v4.1-flash". Rank 20 (vacant: BeatAPI
+    // removed 2026-11-14). No testFlag: no new *_TEST_ENABLED var
+    // is possible at the 64-binding cap, so status "test-first" is
+    // informational only — the leg is gated by the missing key until
+    // the secret is added, then by the breaker. Secret NUMES_API_KEY
+    // added 2026-11-17 (key "kahwa-nume", created by Momo on his phone).
+    { id: "numes", rank: 20, status: "test-first", kind: "openai",
+      endpoint: v("LLM_NUMES_ENDPOINT", "https://api.numes.ai/api/v1/chat/completions"),
+      model: mh("numes", "moonshotai/kimi-k3.1-pro"), key: env.NUMES_API_KEY },
+    // Coarena — gpt-6-luna (VERIFIED LIVE 2026-11-17: GET /limits 200,
+    // POST /chat/completions 200, model returned as requested, no
+    // substitution; reply content confirmed at the worker's 150-token
+    // budget — at max_tokens 16 the reply is null because the model
+    // spends all 16 tokens on reasoning). Rank 21 (io.net's old slot).
+    // Free tier LIVE limits (tighter than docs): $1/day, 10 RPM/key,
+    // concurrency 2, resets 00:00 UTC — late-chain fallback only.
+    // NON-SENSITIVE PUBLIC NEWS TEXT ONLY: Coarena stores all
+    // requests/responses and may use them in training datasets.
+    // Key: Infisical kahwa-news/dev COARENA_API_KEY (last4 cb85,
+    // created 2026-11-15; if 30-day, expires ~2026-12-15).
+    // Secret COARENA_API_KEY added 2026-11-17.
+    // Hardcoded model via mh(): no new var (64-binding cap). Endpoint
+    // via v() with hardcoded default — the var does not exist yet and
+    // the default is used (same pattern as the Fanar leg).
+    { id: "coarena", rank: 21, status: "proven", kind: "openai",
+      endpoint: v("LLM_COARENA_ENDPOINT", "https://coarena.ai/api/v1/chat/completions"),
+      model: mh("coarena", "gpt-6-luna"), key: env.COARENA_API_KEY },
     // REMOVED 2026-11-11 (cleanup PR): rank 18 SambaNova — known-dead
     // (402 / free tier dead since Aug/Sep 2026); its vars were already
     // removed 2026-11-10. Ranks are not renumbered.
-    // Rank 19 (Cohere) — DEMOTED 2026-11-13 to rank 27 (last-resort, llm-chain audit:
+    // Rank 19 REUSED 2026-11-17 by IteraCompute (above). Cohere was
+    // DEMOTED 2026-11-13 to rank 27 (last-resort, llm-chain audit:
     // trial keys are evaluation-only, barred from production/commercial use). Entry moved below.
-    // REMOVED 2026-11-14 (dormant-legs package, approved by Momo): rank 20 BeatAPI — limited-time, 1 RPM, no key, empty endpoint/model. Ranks are not renumbered.
+    // Rank 20 REUSED 2026-11-17 by Numes (above). BeatAPI was REMOVED
+    // 2026-11-14 (dormant-legs package, approved by Momo): limited-time, 1 RPM, no key, empty endpoint/model.
     // REMOVED 2026-11-11 (hopeless-legs PR): rank 21 io.net —
     // no verified free tier (official page publishes no free
     // amount; do NOT attach a payment method). Its vars were
-    // removed with the leg. Ranks are not renumbered.
+    // removed with the leg. Rank 21 REUSED 2026-11-17 by Coarena (above).
     // REMOVED 2026-11-14 (dormant-legs package, approved by Momo): rank 22 Manus — kind "none", no call shape. Ranks are not renumbered.
     // REMOVED 2026-11-11 (cleanup PR): ranks 23 HF Inference (free
     // credit $0 since 7 Oct 2026) and 24 GitHub Models (retired
