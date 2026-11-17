@@ -868,6 +868,17 @@ function llmLegs(env, overrides) {
     { id: "openrouter", rank: 17, status: "legacy", kind: "openai",
       endpoint: v("LLM_OPENROUTER_ENDPOINT", "https://openrouter.ai/api/v1/chat/completions"),
       model: m("openrouter", "LLM_OPENROUTER_MODEL", ""), key: env.OPENROUTER_API_KEY },
+    // OpenRouter #2 — Ling 3.2 Flash :free (verified $0, 1M ctx, vision,
+    // live on openrouter.ai/api/v1/models 2026-11-17). Same key/endpoint
+    // as the ERNIE leg; rank 18 (vacant since SambaNova's removal).
+    // CAUTION (2026-11-14): Ling returned NULL content in the live test
+    // that picked ERNIE — unproven as a Worker leg. It sits AFTER ERNIE
+    // so it only fires when ERNIE fails, and null content fails over
+    // (validLlmText) — it can never poison output. Hardcoded model via
+    // mh(): no new var (worker is at the 64-binding cap).
+    { id: "openrouter-ling", rank: 18, status: "legacy", kind: "openai",
+      endpoint: v("LLM_OPENROUTER_ENDPOINT", "https://openrouter.ai/api/v1/chat/completions"),
+      model: mh("openrouter-ling", "inclusionai/ling-3.2-flash:free"), key: env.OPENROUTER_API_KEY },
     // REMOVED 2026-11-11 (cleanup PR): rank 18 SambaNova — known-dead
     // (402 / free tier dead since Aug/Sep 2026); its vars were already
     // removed 2026-11-10. Ranks are not renumbered.
