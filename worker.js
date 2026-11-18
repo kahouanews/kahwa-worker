@@ -806,8 +806,10 @@ function llmLegs(env, overrides) {
       model: m("zai", "LLM_ZAI_MODEL", "glm-4.7-flash"), key: env.ZAI_API_KEY },
     // Workers AI: gpt-oss-120b fits (~4,841 neurons/day of the
     // 10,000/day pool); alternates GLM-4.7-Flash / Gemma-4-26b
-    // (~1,700/day). Qwen3.8-27B does NOT fit (~13,541/day) —
-    // NEVER use it here.
+    // (~1,700/day). CORRECTION 2026-11-18: the old "~13,541/day"
+    // Qwen3.8-27B estimate was wrong — live probe (PROBE-2026-11-18)
+    // measured 41.17 Neurons/call ≈ 2,060/day ≈ 21% of the pool.
+    // Qwen3.8-27B now has its own leg at rank 19 (below).
     { id: "workers-ai", rank: 5, status: "proven", kind: "workers-ai",
       model: m("workers-ai", "LLM_WORKERS_AI_MODEL", "@cf/openai/gpt-oss-120b"), key: null },
     // REMOVED 2026-11-11 (hopeless-legs PR): rank 6 IteraCompute —
@@ -875,6 +877,24 @@ function llmLegs(env, overrides) {
     { id: "openrouter-ling", rank: 18, status: "legacy", kind: "openai",
       endpoint: v("LLM_OPENROUTER_ENDPOINT", "https://openrouter.ai/api/v1/chat/completions"),
       model: mh("openrouter-ling", "inclusionai/ling-3.2-flash:free"), key: env.OPENROUTER_API_KEY },
+    // Workers AI — Qwen3.8-27B (ADDED 2026-11-18, owner order: the
+    // IteraCompute free promo ends 2026-11-24 00:00 Pacific; this is
+    // the stronger free replacement, probed live 2026-11-18: HTTP 200,
+    // 7.0 s, correct Arabic headline, 41.17 Neurons/call ≈ 2,060/day
+    // ≈ 21% of the 10,000/day free pool). env.AI binding (already in
+    // wrangler.toml [ai]) — no key, no token: the kahwa-guard token
+    // 401s on ai/run (no Workers AI permission) and the Global API Key
+    // must never be a worker secret. In-leg fallbacks, same free pool:
+    // qwen3-30b-a3b-fp8 (15.01 N/call) → llama-3.3-70b-instruct-fp8-fast
+    // (6.43 N/call). Daily exhaustion (error 3036 / 429) is shared
+    // across all three models, so the leg stops at the first such
+    // error. Parsing: workersAIText already reads
+    // choices[0].message.content first (qwen3.8-27b returns no
+    // result.response). Primary model is KV-overridable via mh()
+    // ("kahwa:llm-models" {"workers-ai-qwen": "<id>"}).
+    { id: "workers-ai-qwen", rank: 19, status: "proven", kind: "workers-ai",
+      model: mh("workers-ai-qwen", "@cf/qwen/qwen3.8-27b"),
+      models: ["@cf/qwen/qwen3-30b-a3b-fp8", "@cf/meta/llama-3.3-70b-instruct-fp8-fast"], key: null },
     // IteraCompute — Auto (routes Qwen3.8-27B + DeepSeek V4.1).
     // Key "kahwa-auto" verified live 2026-11-17 (Infisical kahwa-news
     // dev, last-4 7f48); GET /v1/models re-verified 2026-11-17: HTTP 200,
@@ -882,13 +902,14 @@ function llmLegs(env, overrides) {
     // tokens/month, $0, resets 1 Dec 2026. CAUTION: the FREE PROMO ENDS
     // Nov 24, 2026 00:00 Pacific — free allowance after that date is
     // uncertain; re-check / demote if the promo ends without renewal.
-    // Rank 19 (vacant: Cohere demoted to rank 27 on 2026-11-13).
+    // Rank 20 (was 19; moved 2026-11-18 when the Workers AI Qwen leg
+    // took 19).
     // Old rank-6 IteraCompute leg removed 2026-11-11 (hopeless-legs PR)
     // — this is a NEW leg under the new key/promo, not a revival.
     // Secret ITERACOMPUTE_API_KEY added 2026-11-17 (3 empty vars freed
     // first: LLM_LLM7_MODEL + LLM_START_LEG + BUFFER_CHANNEL_ID_NEWS).
     // Endpoint + model are hardcoded defaults via v()/mh(): no new var.
-    { id: "iteracompute", rank: 19, status: "proven", kind: "openai",
+    { id: "iteracompute", rank: 20, status: "proven", kind: "openai",
       endpoint: v("LLM_ITERACOMPUTE_ENDPOINT", "https://api.iteracompute.com/v1/chat/completions"),
       model: mh("iteracompute", "Auto"), key: env.ITERACOMPUTE_API_KEY },
     // Numes — Kimi K3.1 Pro (free, per Numes' own X posts 2026-11-12:
@@ -906,20 +927,23 @@ function llmLegs(env, overrides) {
     // on); correct it with NO deploy via the KV override
     // "kahwa:llm-models" {"numes": "<exact id>"} (mh() lets the KV
     // override win). Fallbacks, same caveat: "z-ai/glm-5.3",
-    // "deepseek/deepseek-v4.1-flash". Rank 20 (vacant: BeatAPI
-    // removed 2026-11-14). No testFlag: no new *_TEST_ENABLED var
+    // "deepseek/deepseek-v4.1-flash". Rank 21 (was 20; moved
+    // 2026-11-18 when the Workers AI Qwen leg took 19; BeatAPI's
+    // old slot was 20). No testFlag: no new *_TEST_ENABLED var
     // is possible at the 64-binding cap, so status "test-first" is
     // informational only — the leg is gated by the missing key until
     // the secret is added, then by the breaker. Secret NUMES_API_KEY
     // added 2026-11-17 (key "kahwa-nume", created by Momo on his phone).
-    { id: "numes", rank: 20, status: "test-first", kind: "openai",
+    { id: "numes", rank: 21, status: "test-first", kind: "openai",
       endpoint: v("LLM_NUMES_ENDPOINT", "https://api.numes.ai/api/v1/chat/completions"),
       model: mh("numes", "moonshotai/kimi-k3.1-pro"), key: env.NUMES_API_KEY },
     // Coarena — gpt-6-luna (VERIFIED LIVE 2026-11-17: GET /limits 200,
     // POST /chat/completions 200, model returned as requested, no
     // substitution; reply content confirmed at the worker's 150-token
     // budget — at max_tokens 16 the reply is null because the model
-    // spends all 16 tokens on reasoning). Rank 21 (io.net's old slot).
+    // spends all 16 tokens on reasoning). Rank 22 (was 21; moved
+    // 2026-11-18 when the Workers AI Qwen leg took 19; io.net's old
+    // slot was 21).
     // Free tier LIVE limits (tighter than docs): $1/day, 10 RPM/key,
     // concurrency 2, resets 00:00 UTC — late-chain fallback only.
     // NON-SENSITIVE PUBLIC NEWS TEXT ONLY: Coarena stores all
@@ -930,21 +954,24 @@ function llmLegs(env, overrides) {
     // Hardcoded model via mh(): no new var (64-binding cap). Endpoint
     // via v() with hardcoded default — the var does not exist yet and
     // the default is used (same pattern as the Fanar leg).
-    { id: "coarena", rank: 21, status: "proven", kind: "openai",
+    { id: "coarena", rank: 22, status: "proven", kind: "openai",
       endpoint: v("LLM_COARENA_ENDPOINT", "https://coarena.ai/api/v1/chat/completions"),
       model: mh("coarena", "gpt-6-luna"), key: env.COARENA_API_KEY },
     // REMOVED 2026-11-11 (cleanup PR): rank 18 SambaNova — known-dead
     // (402 / free tier dead since Aug/Sep 2026); its vars were already
     // removed 2026-11-10. Ranks are not renumbered.
-    // Rank 19 REUSED 2026-11-17 by IteraCompute (above). Cohere was
+    // Rank 19 REUSED 2026-11-17 by IteraCompute, then 2026-11-18 by
+    // workers-ai-qwen (above); IteraCompute moved to rank 20. Cohere was
     // DEMOTED 2026-11-13 to rank 27 (last-resort, llm-chain audit:
     // trial keys are evaluation-only, barred from production/commercial use). Entry moved below.
-    // Rank 20 REUSED 2026-11-17 by Numes (above). BeatAPI was REMOVED
+    // Rank 20 REUSED 2026-11-17 by Numes, then 2026-11-18 by
+    // IteraCompute (above); Numes moved to rank 21. BeatAPI was REMOVED
     // 2026-11-14 (dormant-legs package, approved by Momo): limited-time, 1 RPM, no key, empty endpoint/model.
     // REMOVED 2026-11-11 (hopeless-legs PR): rank 21 io.net —
     // no verified free tier (official page publishes no free
     // amount; do NOT attach a payment method). Its vars were
-    // removed with the leg. Rank 21 REUSED 2026-11-17 by Coarena (above).
+    // removed with the leg. Rank 21 REUSED 2026-11-17 by Coarena,
+    // then 2026-11-18 by Numes (above); Coarena moved to rank 22.
     // REMOVED 2026-11-14 (dormant-legs package, approved by Momo): rank 22 Manus — kind "none", no call shape. Ranks are not renumbered.
     // REMOVED 2026-11-11 (cleanup PR): ranks 23 HF Inference (free
     // credit $0 since 7 Oct 2026) and 24 GitHub Models (retired
@@ -1130,7 +1157,7 @@ async function callLLM(env, item) {
     try {
       if (leg.kind === "openai") res = await callOpenAIChat(env, leg.endpoint, leg.key, leg.model, item);
       else if (leg.kind === "gemini") res = await callGemini(env, leg.key, leg.model, item);
-      else res = await callWorkersAI(env, leg.model, item);
+      else res = await callWorkersAI(env, leg.model, item, leg.models);
     } catch (e) {
       res = { ok: false, status: 0 };
       log("llm_error", { leg: leg.id, reason: String(e?.name || e).slice(0, 80) });
@@ -1269,24 +1296,31 @@ function workersAIText(out) {
 // Workers AI branch (env.AI binding). Returns the same result
 // shape as callOpenAIChat. Exhaustion surfaces as error 3036 /
 // HTTP 429 "Account limited" — daily exhaustion, reset 00:00 UTC.
-async function callWorkersAI(env, model, item) {
-  try {
-    const out = await env.AI.run(model, {
-      messages: [
-        { role: "system", content: LLM_SYSTEM_PROMPT },
-        { role: "user", content: `العنوان: ${item.title}\nالنص: ${firstSentence(item.description, 500)}\nالمصدر: ${item.sourceName}` },
-      ],
-      max_tokens: 150,
-    });
-    const text = workersAIText(out);
-    return validLlmText(text)
-      ? { ok: true, text }
-      : { ok: false, status: 200, invalidText: true };
-  } catch (e) {
-    const msg = String(e?.message || e);
-    const dailyExhausted = /3036|429|limit/i.test(msg);
-    return { ok: false, status: dailyExhausted ? 429 : 0, dailyExhausted, resetAt: dailyExhausted ? nextMidnightUtcMs(Date.now()) : 0 };
+// In-leg fallbacks (2026-11-18): `fallbacks` is tried in order after
+// the primary model; daily exhaustion is shared across all models in
+// the same free pool, so the first such error stops the loop.
+async function callWorkersAI(env, model, item, fallbacks) {
+  let last = { ok: false, status: 0 };
+  for (const m of [model, ...(fallbacks || [])]) {
+    try {
+      const out = await env.AI.run(m, {
+        messages: [
+          { role: "system", content: LLM_SYSTEM_PROMPT },
+          { role: "user", content: `العنوان: ${item.title}\nالنص: ${firstSentence(item.description, 500)}\nالمصدر: ${item.sourceName}` },
+        ],
+        max_tokens: 150,
+      });
+      const text = workersAIText(out);
+      if (validLlmText(text)) return { ok: true, text };
+      last = { ok: false, status: 200, invalidText: true };
+    } catch (e) {
+      const msg = String(e?.message || e);
+      const dailyExhausted = /3036|429|limit/i.test(msg);
+      last = { ok: false, status: dailyExhausted ? 429 : 0, dailyExhausted, resetAt: dailyExhausted ? nextMidnightUtcMs(Date.now()) : 0 };
+      if (dailyExhausted) break;
+    }
   }
+  return last;
 }
 
 // One OpenAI-compatible chat-completions call with caller-supplied
@@ -1490,23 +1524,38 @@ async function callGeminiRaw(env, apiKey, model, messages, maxTokens, temperatur
 
 // One Workers AI call with caller-supplied messages. Timeout 30 s.
 // Same return shape as callOpenAIChatRaw. Never throws past the caller.
-async function callWorkersAIRaw(env, model, messages, maxTokens, temperature) {
+// In-leg fallbacks (2026-11-18): `fallbacks` is tried in order after
+// the primary model. reasoning_effort "low" is retried once without
+// it when the run throws (some Workers AI models reject the option).
+async function callWorkersAIRaw(env, model, messages, maxTokens, temperature, fallbacks) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), LLM_CHAT_TIMEOUT_MS);
   try {
-    const out = await Promise.race([
-      // reasoning_effort "low" (v3): gpt-oss-120b is a reasoning
-      // model; low effort leaves more of the token budget for the
-      // actual answer — the brain's replies are thousands of tokens
-      // of JSON. Verified live via REST 2026-11-10 (reasoning low +
-      // max_tokens 4000 returned a correct JSON answer).
-      env.AI.run(model, { messages, max_tokens: maxTokens, temperature, reasoning_effort: "low" }),
-      new Promise((_, rej) => ctrl.signal.addEventListener("abort", () => rej(new Error("timeout")), { once: true })),
-    ]);
-    const text = workersAIText(out);
-    return validChatText(text)
-      ? { ok: true, text }
-      : { ok: false, status: 200 };
+    for (const m of [model, ...(fallbacks || [])]) {
+      let out = null;
+      for (const opts of [{ reasoning_effort: "low" }, {}]) {
+        try {
+          out = await Promise.race([
+            // reasoning_effort "low" (v3): gpt-oss-120b is a reasoning
+            // model; low effort leaves more of the token budget for the
+            // actual answer — the brain's replies are thousands of tokens
+            // of JSON. Verified live via REST 2026-11-10 (reasoning low +
+            // max_tokens 4000 returned a correct JSON answer).
+            env.AI.run(m, { messages, max_tokens: maxTokens, temperature, ...opts }),
+            new Promise((_, rej) => ctrl.signal.addEventListener("abort", () => rej(new Error("timeout")), { once: true })),
+          ]);
+          break;
+        } catch (e) {
+          if (String(e?.message || e) === "timeout") throw e;
+          out = null; // retry without reasoning_effort, then next model
+        }
+      }
+      if (!out) continue;
+      const text = workersAIText(out);
+      if (validChatText(text)) return { ok: true, text };
+      // Invalid text on this model: try the next fallback model.
+    }
+    return { ok: false, status: 200 };
   } catch {
     return { ok: false, status: 0 };
   } finally {
@@ -1608,7 +1657,7 @@ async function callLLMChat(env, messages, opts) {
     try {
       if (leg.kind === "openai") res = await callOpenAIChatRaw(env, leg.endpoint, leg.key, leg.model, messages, maxTokens, temperature);
       else if (leg.kind === "gemini") res = await callGeminiRaw(env, leg.key, leg.model, messages, maxTokens, temperature);
-      else res = await callWorkersAIRaw(env, leg.model, messages, maxTokens, temperature);
+      else res = await callWorkersAIRaw(env, leg.model, messages, maxTokens, temperature, leg.models);
     } catch (e) {
       res = { ok: false, status: 0 };
       log("llm_chat_error", { leg: leg.id, reason: String(e?.name || e).slice(0, 80) });
