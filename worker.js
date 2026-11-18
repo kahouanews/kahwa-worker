@@ -565,10 +565,10 @@ async function fetchFeed(feed) {
 //   2026-11-08, no phone/card). CAVEATS: limits are per-project,
 //   console-only, NOT guaranteed; Google no longer publishes
 //   per-model free-tier numbers (check AI Studio).
-//   Rank 1 — Gemini Gemma 4 (gemma-4-31b-it), DEMOTED 2026-11-16:
-//   30 RPM / 16k TPM / 14,400 RPD = 48x the 300/day workload on
-//   paper, but unusable as primary while it 500s. Leg KEPT INTACT
-//   so it can be re-promoted if Google fixes the 31B. Limits
+//   Rank 1 — Gemini Gemma 4 (gemma-4-31b-it): REMOVED 2026-11-18
+//   (owner order — cancelled, weaker than the main brain, no
+//   automatic role). Was DEMOTED 2026-11-16 for chronic 500s.
+//   Historical limits (kept for the record):
 //   VERIFIED in our own AI Studio 2026-11-08 ~00:17 CET: Gemma 4
 //   30 RPM / 16K TPM / 14.4K RPD; Flash-Lite 15 / 250K / 500;
 //   Flash 5 / 250K / 20. Live smoke test PASSED 2026-11-08
@@ -776,16 +776,12 @@ function llmLegs(env, overrides) {
     // NOT a leg (20 RPD — fails outright at 300/day).
     { id: "gemini-flashlite", rank: 0, status: "proven", kind: "gemini",
       model: m("gemini-flashlite", "LLM_GEMINI_FLASHLITE_MODEL", "gemini-3.5-flash-lite"), key: env.GEMINI_API_KEY },
-    // DEMOTED 2026-11-16 (fix2-gemma-rank0) — Gemini Gemma 4
-    // (gemma-4-31b-it): 30 RPM / 16k TPM / 14,400 RPD on paper,
-    // but chronic 500s make it unusable as primary. Leg KEPT
-    // INTACT (definition + code) so it can be re-promoted if
-    // Google fixes the 31B. Key "kahwa-worker" on tffh (AI Studio,
-    // Default Gemini Project, Free tier). Limits VERIFIED in our
-    // own AI Studio 2026-11-08 (Gemma 4 30/16K/14.4K) — but
-    // per-project, console-only, NOT guaranteed.
-    { id: "gemini-gemma", rank: 1, status: "proven", kind: "gemini",
-      model: m("gemini-gemma", "LLM_GEMINI_GEMMA_MODEL", "gemma-4-31b-it"), key: env.GEMINI_API_KEY },
+    // REMOVED 2026-11-18 (owner order — Gemma 4 31B cancelled:
+    // weaker than the main brain, no automatic role). Was rank 1,
+    // gemma-4-31b-it, status "proven", key GEMINI_API_KEY.
+    // Definition deleted (was DEMOTED 2026-11-16 for chronic
+    // 500s; limits were 30 RPM / 16k TPM / 14,400 RPD on paper).
+    // Re-add only on a new owner order. Ranks are not renumbered.
     // Fanar (QCRI/HBKU) — TOP Arabic leg (Fanar-C-2-27B). GATED:
     // test-first (FANAR_TEST_ENABLED; var absent = off). Keys
     // deactivate after 90 days idle — keep-alive required.
@@ -3435,7 +3431,7 @@ async function healthCheck(env) {
   // when its key secret is set (and, for test-first legs, its flag
   // is on; for Workers AI, the AI binding exists). Known-dead legs
   // count too: they are wired, they just fail fast when tried.
-  // Gemini Gemma 4 is the production primary (rank 0); Groq
+  // Gemini Flash-Lite 3.5 is the production primary (rank 0); Groq
   // (ranks 7–9) is the aspirational #1, skipped while its signup
   // is blocked. Z.ai is paper #1 / prototype-only and counts only behind
   // ZAI_TEST_ENABLED="true". Mistral and the other old legs are
