@@ -874,9 +874,18 @@ function llmLegs(env, overrides) {
     // so it only fires when ERNIE fails, and null content fails over
     // (validLlmText) — it can never poison output. Hardcoded model via
     // mh(): no new var (worker is at the 64-binding cap).
+    // FIX (2026-11-18, B2 followup): Ling is a hybrid-reasoning model with
+    // thinking ON by default; at max_tokens 150 it spent the whole budget
+    // thinking and returned NULL content. OpenRouter's reasoning docs +
+    // live /models metadata confirm reasoning.effort "none" is accepted
+    // for this exact model (mandatory: false, default_enabled: true) and
+    // disables reasoning entirely, so the 150-token budget goes to visible
+    // text. Sent via leg.reasoning -> callOpenAIChat. Smoke test pending
+    // the OpenRouter daily-quota reset (Thu 2026-11-19 01:00 CET).
     { id: "openrouter-ling", rank: 18, status: "legacy", kind: "openai",
       endpoint: v("LLM_OPENROUTER_ENDPOINT", "https://openrouter.ai/api/v1/chat/completions"),
-      model: mh("openrouter-ling", "inclusionai/ling-3.2-flash:free"), key: env.OPENROUTER_API_KEY },
+      model: mh("openrouter-ling", "inclusionai/ling-3.2-flash:free"), key: env.OPENROUTER_API_KEY,
+      reasoning: { effort: "none" } },
     // Workers AI — Qwen3.8-27B (ADDED 2026-11-18, owner order: the
     // IteraCompute free promo ends 2026-11-24 00:00 Pacific; this is
     // the stronger free replacement, probed live 2026-11-18: HTTP 200,
@@ -1155,7 +1164,7 @@ async function callLLM(env, item) {
 
     let res;
     try {
-      if (leg.kind === "openai") res = await callOpenAIChat(env, leg.endpoint, leg.key, leg.model, item);
+      if (leg.kind === "openai") res = await callOpenAIChat(env, leg.endpoint, leg.key, leg.model, item, leg.reasoning);
       else if (leg.kind === "gemini") res = await callGemini(env, leg.key, leg.model, item);
       else res = await callWorkersAI(env, leg.model, item, leg.models);
     } catch (e) {
@@ -1191,11 +1200,14 @@ async function callLLM(env, item) {
 // One OpenAI-compatible chat-completions call. Timeout 8 s.
 // Returns { ok: true, text } or { ok: false, status, retryAfter,
 // dailyExhausted, resetAt }. Never throws past the caller.
+// Optional 6th arg `reasoning`: a per-leg OpenRouter `reasoning` object
+// (e.g. { effort: "none" }) spread into the request body only when
+// provided — legs without it send a byte-identical body to before.
 // dailyExhausted is true only on a 429 whose
 // x-ratelimit-remaining-requests header is 0 (the day's request
 // budget is spent — retrying today is pointless); a plain 429 is
 // an RPM/TPM hit and the leg stays eligible after backoff.
-async function callOpenAIChat(env, endpoint, apiKey, model, item) {
+async function callOpenAIChat(env, endpoint, apiKey, model, item, reasoning) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), LLM_TIMEOUT_MS);
   try {
@@ -1215,6 +1227,7 @@ async function callOpenAIChat(env, endpoint, apiKey, model, item) {
         ],
         max_tokens: 150,
         temperature: 0.3,
+        ...(reasoning ? { reasoning } : {}),
       }),
     });
     if (!res.ok) {
