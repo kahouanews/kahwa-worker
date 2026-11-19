@@ -3749,9 +3749,14 @@ async function healthCheck(env) {
 // scheduled() — typical cost is ~0.1 ms per page, dedup short-circuit).
 // fetch(): the GLUE.md §3.1 contract — all endpoints require the
 //   KAHWA_GLUE_TRIGGER_KEY Bearer secret, EXCEPT POST /run (which
-//   uses WORKER_ADMIN_KEY):
+//   uses WORKER_ADMIN_KEY) and GET /breaking-check (which uses
+//   WORKER_ADMIN_KEY via ?t=, the goalbot ?t=BULLETIN_TOKEN pattern):
 //   GET  /health     — watchdog heartbeat (GLUE shape + diagnostics)
 //   GET  /slot-check — T+30 backup check (cron-job.org or self-cron)
+//   GET  /breaking-check — HTTP trigger for the breaking robot
+//                          (cron-job.org every 5 min; the account is
+//                          at the 5/5 Free cron-trigger cap, so the
+//                          */5 trigger cannot land)
 //   POST /mark-done  — CircleCI reports a finished slot (KV write)
 //   GET  /slot-state — read-only KV lookup (CircleCI slot gate)
 //   GET  /sweep      — retry + reconciliation pass
@@ -3975,10 +3980,25 @@ async function sweepRecover(env, date, jobs) {
 // backbone is polled every tick; slots A + B rotate one feed per
 // tick (each every 15 min); FotMob rotates one league per tick
 // (each every 30 min).
-// Caps: at most BREAKING_MAX_PER_DAY breaking posts/day, day
-// window 07:00-22:00 UTC (same as slots). Kill switch:
-// BREAKING_ENABLED="true" (plain var, default false) AND the
-// master publishing switch (PUBLISHING_ENABLED + DRY_RUN).
+// Caps: at most BREAKING_MAX_PER_DAY ordinary breaking posts/day
+// (10, owner 19 Nov 2026 — was 5). NO day window: the robot runs
+// around the clock (owner 19 Nov 2026 — night stories count
+// too). Kill switch: BREAKING_ENABLED="true" (plain var,
+// default false) AND the master publishing switch
+// (PUBLISHING_ENABLED + DRY_RUN).
+// Budget (cap-exhaustion fix, owner 19 Nov 2026): the day is split
+// into four 6-hour UTC blocks (00-06, 06-12, 12-18, 18-24) with
+// WEIGHTED ordinary slots (owner 19 Nov 2026 — most breaking news
+// happens in the day, the night is quiet): deep night 1, morning
+// 3, afternoon 3, evening 2 (BREAKING_BLOCK_SLOTS = [1,3,3,2]),
+// plus BREAKING_FLEX_BASE (1) shared flex slot that grows with
+// the unspent slots of earlier blocks (rollover) — so a morning
+// burst can never spend the night's slots. A MAJOR story (score >=
+// BREAKING_MAJOR_MIN_SCORE, 75) bypasses block/flex/daily and is
+// governed only by its own small cap (BREAKING_MAJOR_MAX_PER_DAY,
+// 3/day). The old single daily counter (brk:count:sports:<date>)
+// is retired; counts live in the existing KAHWA_STATE KV
+// namespace — no new var, no new secret, no wrangler.toml change.
 // Content rule (SPORTS): the GOALBOT rule — only Israel + UAE
 // are banned. Morocco and Algeria MUST be nameable: AFCON
 // coverage without them is impossible, and the goalbot already
@@ -4019,11 +4039,33 @@ const BREAKING_FOTMOB_LEAGUES = [
   { name: "FotMob Ligue 1", id: 53 }, { name: "FotMob UCL", id: 42 },
 ];
 const BREAKING_MAX_AGE_MIN = 30;
-const BREAKING_MAX_PER_DAY = 5;
-const BREAKING_DAY_START_UTC = 7;
-const BREAKING_DAY_END_UTC = 22;
-const BREAKING_COUNT_KEY = (date) => `brk:count:sports:${date}`;
+const BREAKING_MAX_PER_DAY = 10; // owner 19 Nov 2026 (was 5)
+// No day window (owner 19 Nov 2026): the robot runs around the
+// clock — the old BREAKING_DAY_START_UTC / BREAKING_DAY_END_UTC
+// constants are removed, not just unused.
+// Budget (cap-exhaustion fix, owner 19 Nov 2026): the day is split
+// into four 6-hour UTC blocks with WEIGHTED ordinary slots (owner
+// 19 Nov 2026 — most breaking news happens in the day, the night
+// is quiet): B0 deep night (00-06 UTC) 1, B1 morning (06-12) 3,
+// B2 afternoon (12-18) 3, B3 evening (18-24) 2 — 9 block slots +
+// BREAKING_FLEX_BASE (1) shared flex slot = 10 ordinary/day,
+// unchanged. BREAKING_FLEX_BASE shared flex slots grow with the
+// unspent slots of earlier blocks (rollover, capped by the daily
+// total). A MAJOR story (score >= BREAKING_MAJOR_MIN_SCORE)
+// bypasses block/flex/daily and has its own small daily cap.
+// Counts live in the existing KAHWA_STATE KV namespace — no new
+// var, no new secret, no wrangler.toml change.
+const BREAKING_BLOCK_HOURS = 6;
+const BREAKING_BLOCK_SLOTS = [1, 3, 3, 2];
+const BREAKING_FLEX_BASE = 1;
+const BREAKING_MAJOR_MIN_SCORE = 75;
+const BREAKING_MAJOR_MAX_PER_DAY = 3;
+const BREAKING_BLOCK_COUNT_KEY = (date, block) => `brk:count:sports:${date}:b${block}`;
+const BREAKING_FLEX_COUNT_KEY = (date) => `brk:flex:sports:${date}`;
+const BREAKING_MAJOR_COUNT_KEY = (date) => `brk:major:sports:${date}`;
 const BREAKING_RECORD_KEY = (date, hash) => `brk:sports:${date}:${hash}`;
+// UTC hour -> 6-hour block (0: 00-06, 1: 06-12, 2: 12-18, 3: 18-24).
+function breakingBlockOf(hourUtc) { return Math.floor(hourUtc / BREAKING_BLOCK_HOURS); }
 
 // Sports content rule (goalbot rule): only Israel + UAE banned.
 const SPORTS_BANNED_NAMES = ["uae", "الإمارات", "الامارات", "israel", "إسرائيل", "اسرائيل"];
@@ -4269,38 +4311,84 @@ async function pickBreakingItem(env, date, nowMs) {
   return { picked: { ...best, title }, seen, unimportant };
 }
 
-async function runBreaking(env) {
+// Breaking budget: which lane, if any, may post this item?
+// Reads the four block counts + flex + major counts for today in
+// one parallel batch. Deterministic: same counts + same score +
+// same hour -> same lane. Rollover: unspent slots of EARLIER
+// blocks become flex capacity, so a quiet morning's slots are not
+// wasted — but a burst can never spend a LATER block's slots.
+async function breakingBudget(env, date, block) {
+  const keys = [0, 1, 2, 3].map((b) => BREAKING_BLOCK_COUNT_KEY(date, b));
+  keys.push(BREAKING_FLEX_COUNT_KEY(date), BREAKING_MAJOR_COUNT_KEY(date));
+  const raws = await Promise.all(keys.map((k) => env.KAHWA_STATE.get(k).catch(() => null)));
+  const blocks = raws.slice(0, 4).map((r) => Number(r || 0));
+  const flex = Number(raws[4] || 0);
+  const major = Number(raws[5] || 0);
+  const ordinaryTotal = blocks.reduce((a, b) => a + b, 0) + flex;
+  const unspentPast = blocks.slice(0, block).reduce((a, c, i) => a + Math.max(0, BREAKING_BLOCK_SLOTS[i] - c), 0);
+  const flexCap = BREAKING_FLEX_BASE + unspentPast;
+  return { blocks, flex, major, ordinaryTotal, flexCap, block };
+}
+
+// Lane for a picked item (score >= BREAKING_MIN_SCORE, fresh).
+// MAJOR first (score >= 75, own cap 3/day, bypasses everything);
+// then the current block's slots; then flex (shared, rollover,
+// daily total backstop). Returns "block" | "flex" | "major" | null.
+function breakingLaneFor(score, budget) {
+  if (score >= BREAKING_MAJOR_MIN_SCORE && budget.major < BREAKING_MAJOR_MAX_PER_DAY) return "major";
+  if (budget.blocks[budget.block] < BREAKING_BLOCK_SLOTS[budget.block]) return "block";
+  if (budget.flex < budget.flexCap && budget.ordinaryTotal < BREAKING_MAX_PER_DAY) return "flex";
+  return null;
+}
+
+async function runBreaking(env, opts = {}) {
   const nowMs = Date.now();
   const now = new Date(nowMs);
   const date = algiersDate(now);
-  const base = { breaking: true, at_utc: now.toISOString() };
-  if ((env.BREAKING_ENABLED || "false") !== "true") {
+  // Preview mode (GET /breaking-check while BREAKING_ENABLED is
+  // off): poll + score + draft and report what WOULD post, without
+  // posting. The caller forces the dry-run env (see the endpoint);
+  // preview only bypasses the BREAKING_ENABLED gate here.
+  const preview = opts.preview === true;
+  const base = { breaking: true, at_utc: now.toISOString(), ...(preview ? { preview: true } : {}) };
+  if (!preview && (env.BREAKING_ENABLED || "false") !== "true") {
     log("breaking_skip", { ...base, reason: "BREAKING_ENABLED off" });
     return { ok: false, reason: "breaking disabled" };
   }
-  const hourUtc = now.getUTCHours();
-  if (hourUtc < BREAKING_DAY_START_UTC || hourUtc >= BREAKING_DAY_END_UTC) {
-    log("breaking_skip", { ...base, reason: "outside day window" });
-    return { ok: false, reason: "outside day window" };
-  }
-  const countRaw = await env.KAHWA_STATE.get(BREAKING_COUNT_KEY(date)).catch(() => null);
-  const count = Number(countRaw || 0);
-  if (count >= BREAKING_MAX_PER_DAY) {
-    log("breaking_skip", { ...base, reason: "daily cap reached", count });
-    return { ok: false, reason: "daily cap reached" };
-  }
+  // Budget (cap-exhaustion fix): the cap check happens AFTER the
+  // pick, not before — a MAJOR story must be found even on a tick
+  // where the ordinary budget is exhausted, so the tick always
+  // polls. The LLM is only called when a lane exists (a post will
+  // actually happen); a capped ordinary item costs one poll, no LLM.
+  const block = breakingBlockOf(now.getUTCHours());
   const { picked, seen, unimportant } = await pickBreakingItem(env, date, nowMs);
   if (!picked) {
     log("breaking_none", { ...base, unimportant: unimportant || 0 });
     return { ok: false, reason: "no fresh breaking item" };
   }
-  log("breaking_pick", { ...base, score: picked.score, reasons: (picked.scoreReasons || []).join(","), source: picked.sourceName, age_min: Math.round(picked.ageMin * 10) / 10 });
+  const budget = await breakingBudget(env, date, block);
+  const lane = breakingLaneFor(picked.score, budget);
+  log("breaking_pick", { ...base, score: picked.score, reasons: (picked.scoreReasons || []).join(","), source: picked.sourceName, age_min: Math.round(picked.ageMin * 10) / 10, lane: lane || "none", block, ordinary_total: budget.ordinaryTotal, major: budget.major });
+  if (!lane) {
+    log("breaking_skip", { ...base, reason: "daily cap reached", block, ordinary_total: budget.ordinaryTotal, major: budget.major });
+    return { ok: false, reason: "daily cap reached" };
+  }
   const recordKey = BREAKING_RECORD_KEY(date, picked.hash);
   const res = await postPickedItem(env, "sports", date, picked, seen, recordKey,
     { ...base, story_hash: picked.hash }, 1,
     { systemPrompt: LLM_SYSTEM_PROMPT_SPORTS, bannedCheck: containsBannedSports, breakingRewrite: true });
   if (res.ok && res.reason !== "dry-run") {
-    await env.KAHWA_STATE.put(BREAKING_COUNT_KEY(date), String(count + 1), { expirationTtl: KV_TTL_SEEN_S }).catch(() => {});
+    // Real post only: increment the lane's own counter (a dry-run /
+    // preview never consumes budget). Same read-increment pattern as
+    // the old single counter; the 5-min cadence makes concurrent
+    // ticks unlikely.
+    const laneKey = lane === "major" ? BREAKING_MAJOR_COUNT_KEY(date)
+      : lane === "flex" ? BREAKING_FLEX_COUNT_KEY(date)
+      : BREAKING_BLOCK_COUNT_KEY(date, block);
+    const laneCount = lane === "major" ? budget.major
+      : lane === "flex" ? budget.flex
+      : budget.blocks[block];
+    await env.KAHWA_STATE.put(laneKey, String(laneCount + 1), { expirationTtl: KV_TTL_SEEN_S }).catch(() => {});
   }
   return res;
 }
@@ -4442,6 +4530,39 @@ export default {
       ctx.waitUntil(runSlot(env, p.page, p.slot, "slot-check", p.date));
       const status = live ? "backup-started" : "backup-skipped-dry-run";
       return Response.json({ slot: p.slot, date: p.date, page: p.page, status, leg: "workers", post_id: null });
+    }
+
+    // --- GET /breaking-check: HTTP trigger for the breaking robot
+    // (cron-job.org every 5 min). The Workers Free account is at the
+    // 5/5 cron-trigger cap (code 10072), so the */5 trigger cannot
+    // land — this endpoint IS the trigger. Auth: ?t=<WORKER_ADMIN_KEY>
+    // (same secret as POST /run; goalbot ?t=BULLETIN_TOKEN pattern).
+    // Unauthenticated calls do NOTHING (401, no fetch, no LLM, no
+    // KV). While BREAKING_ENABLED is off the sweep runs in PREVIEW
+    // mode: it polls + scores + drafts and reports what WOULD post,
+    // without posting (the env override forces the dry-run path in
+    // postPickedItem, exactly like POST /run's dryRun override).
+    // When the flags are live, the real sweep runs and may post.
+    // Synchronous like POST /run and /chat — the caller needs the
+    // result back (feeds ~1-8 s + one LLM call ~2-10 s, inside
+    // cron-job.org's 30 s request timeout).
+    if (request.method === "GET" && url.pathname === "/breaking-check") {
+      if (!env.WORKER_ADMIN_KEY || url.searchParams.get("t") !== env.WORKER_ADMIN_KEY) {
+        return Response.json({ ok: false, error: "unauthorized" }, { status: 401 });
+      }
+      const preview = (env.BREAKING_ENABLED || "false") !== "true";
+      const runEnv = preview ? { ...env, DRY_RUN: "true", PUBLISHING_ENABLED: "false" } : env;
+      const res = await runBreaking(runEnv, preview ? { preview: true } : {});
+      const ran = res.reason !== "daily cap reached";
+      return Response.json({
+        ok: res.ok,
+        ran,
+        posted: res.reason === "posted",
+        preview,
+        reason: res.reason,
+        ...(res.postId ? { post_id: res.postId } : {}),
+        ...(res.message ? { message: res.message } : {}),
+      });
     }
 
     // --- POST /mark-done: CircleCI reports a finished slot ---
