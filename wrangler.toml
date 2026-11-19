@@ -130,8 +130,6 @@ VOHO_CHANNEL_ID_SPORTS = "cmwgp6afx0743lmau7nud1ns7"  # Voholabs channel for Kah
 WOOP_TEST_ENABLED = "true"
 WOOPSOCIAL_ACCOUNT_ID_SPORTS = "193159089465851904"
 WOOPSOCIAL_ACCOUNT_ID_NEWS = "193290403296837632"
-BUFFER_CHANNEL_ID_SPORTS = ""
-BUFFER_CHANNEL_ID_HAYA = ""
 STATUS200_ENDPOINT = "https://status200uploads.com/api/v2/posts"
 AMPLI_ENDPOINT = "https://www.useampli.com/api/v1/posts"
 # Workers AI (rank 4): gpt-oss-120b "@cf/openai/gpt-oss-120b"
