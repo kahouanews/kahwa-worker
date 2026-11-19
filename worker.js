@@ -3190,6 +3190,18 @@ async function pickFreshItem(env, page, date, extraSeen = new Set()) {
   return { picked: null, reason: "no fresh clean item", seen, feedsChecked: feeds.length };
 }
 
+// --- Haya HC pinger (Hermes T2, radical-2 2026-11-19) ---
+// Ping key for haya-0800 (not a secret): 2f5c74cde011967010ad4824ea575c808ce69bf4
+// Prefer env.HAYA_HC_CHECK_UUID (plain var in wrangler.toml); fall back to the literal.
+// Best-effort: a ping failure never fails the slot.
+async function hcPingHaya(env, ok, detail) {
+  const uuid = env.HAYA_HC_CHECK_UUID || "2f5c74cde011967010ad4824ea575c808ce69bf4";
+  const url = ok ? `https://hc-ping.com/${uuid}` : `https://hc-ping.com/${uuid}/fail`;
+  try {
+    await fetch(url, { method: "POST", body: ok ? undefined : String(detail || "slot failed").slice(0, 200),
+      headers: { "User-Agent": "kahwa-worker/1.0" }, signal: AbortSignal.timeout(8000) });
+  } catch { /* ping is best-effort; never fail the slot on a ping error */ }
+}
 // Build the text for a picked item and publish it (or dry-run it),
 // recording the outcome under recordKey (a slot key or a burst key).
 // Claim-before-post + fail-closed on claim failure, exactly like
@@ -3273,6 +3285,11 @@ async function postPickedItem(env, page, date, picked, seen, recordKey, base, at
   // with no further scheduler change (gated by VOHO_TEST_ENABLED +
   // PUBLISHING_ENABLED + DRY_RUN as always).
   const fb = await publishViaScheduler(env, page, category, message, picked.hash, picked.image || undefined);
+  // Haya HC pinger (Hermes T2, radical-2 2026-11-19): ping haya-0800 on the
+  // 08:00 Algiers slot only (base.slot === 1; burst calls pass slot:"burst"
+  // and are excluded). Best-effort; unreachable while publishing is OFF
+  // (dry-run early return), so this changes zero live behaviour today.
+  if (page === "haya" && base && base.slot === 1) await hcPingHaya(env, fb.ok, fb.code || fb.reason);
   if (!fb.ok) {
     if (fb.isBlock) {
       await env.KAHWA_STATE.put("kahwa:fb_block", JSON.stringify({ reason: "error 368", until: now + KV_TTL_FB_BLOCK_S * 1000 }), { expirationTtl: KV_TTL_FB_BLOCK_S }).catch(() => {});
