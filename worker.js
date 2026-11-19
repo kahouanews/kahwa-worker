@@ -3749,9 +3749,14 @@ async function healthCheck(env) {
 // scheduled() — typical cost is ~0.1 ms per page, dedup short-circuit).
 // fetch(): the GLUE.md §3.1 contract — all endpoints require the
 //   KAHWA_GLUE_TRIGGER_KEY Bearer secret, EXCEPT POST /run (which
-//   uses WORKER_ADMIN_KEY):
+//   uses WORKER_ADMIN_KEY) and GET /breaking-check (which uses
+//   WORKER_ADMIN_KEY via ?t=, the goalbot ?t=BULLETIN_TOKEN pattern):
 //   GET  /health     — watchdog heartbeat (GLUE shape + diagnostics)
 //   GET  /slot-check — T+30 backup check (cron-job.org or self-cron)
+//   GET  /breaking-check — HTTP trigger for the breaking robot
+//                          (cron-job.org every 5 min; the account is
+//                          at the 5/5 Free cron-trigger cap, so the
+//                          */5 trigger cannot land)
 //   POST /mark-done  — CircleCI reports a finished slot (KV write)
 //   GET  /slot-state — read-only KV lookup (CircleCI slot gate)
 //   GET  /sweep      — retry + reconciliation pass
@@ -3975,10 +3980,12 @@ async function sweepRecover(env, date, jobs) {
 // backbone is polled every tick; slots A + B rotate one feed per
 // tick (each every 15 min); FotMob rotates one league per tick
 // (each every 30 min).
-// Caps: at most BREAKING_MAX_PER_DAY breaking posts/day, day
-// window 07:00-22:00 UTC (same as slots). Kill switch:
-// BREAKING_ENABLED="true" (plain var, default false) AND the
-// master publishing switch (PUBLISHING_ENABLED + DRY_RUN).
+// Caps: at most BREAKING_MAX_PER_DAY breaking posts/day (10,
+// owner 19 Nov 2026 — was 5). NO day window: the robot runs
+// around the clock (owner 19 Nov 2026 — night stories count
+// too). Kill switch: BREAKING_ENABLED="true" (plain var,
+// default false) AND the master publishing switch
+// (PUBLISHING_ENABLED + DRY_RUN).
 // Content rule (SPORTS): the GOALBOT rule — only Israel + UAE
 // are banned. Morocco and Algeria MUST be nameable: AFCON
 // coverage without them is impossible, and the goalbot already
@@ -4019,9 +4026,10 @@ const BREAKING_FOTMOB_LEAGUES = [
   { name: "FotMob Ligue 1", id: 53 }, { name: "FotMob UCL", id: 42 },
 ];
 const BREAKING_MAX_AGE_MIN = 30;
-const BREAKING_MAX_PER_DAY = 5;
-const BREAKING_DAY_START_UTC = 7;
-const BREAKING_DAY_END_UTC = 22;
+const BREAKING_MAX_PER_DAY = 10; // owner 19 Nov 2026 (was 5)
+// No day window (owner 19 Nov 2026): the robot runs around the
+// clock — the old BREAKING_DAY_START_UTC / BREAKING_DAY_END_UTC
+// constants are removed, not just unused.
 const BREAKING_COUNT_KEY = (date) => `brk:count:sports:${date}`;
 const BREAKING_RECORD_KEY = (date, hash) => `brk:sports:${date}:${hash}`;
 
@@ -4269,20 +4277,22 @@ async function pickBreakingItem(env, date, nowMs) {
   return { picked: { ...best, title }, seen, unimportant };
 }
 
-async function runBreaking(env) {
+async function runBreaking(env, opts = {}) {
   const nowMs = Date.now();
   const now = new Date(nowMs);
   const date = algiersDate(now);
-  const base = { breaking: true, at_utc: now.toISOString() };
-  if ((env.BREAKING_ENABLED || "false") !== "true") {
+  // Preview mode (GET /breaking-check while BREAKING_ENABLED is
+  // off): poll + score + draft and report what WOULD post, without
+  // posting. The caller forces the dry-run env (see the endpoint);
+  // preview only bypasses the BREAKING_ENABLED gate here.
+  const preview = opts.preview === true;
+  const base = { breaking: true, at_utc: now.toISOString(), ...(preview ? { preview: true } : {}) };
+  if (!preview && (env.BREAKING_ENABLED || "false") !== "true") {
     log("breaking_skip", { ...base, reason: "BREAKING_ENABLED off" });
     return { ok: false, reason: "breaking disabled" };
   }
-  const hourUtc = now.getUTCHours();
-  if (hourUtc < BREAKING_DAY_START_UTC || hourUtc >= BREAKING_DAY_END_UTC) {
-    log("breaking_skip", { ...base, reason: "outside day window" });
-    return { ok: false, reason: "outside day window" };
-  }
+  // No day window (owner 19 Nov 2026): the robot runs around the
+  // clock; the 10/day cap is the only time-based bound.
   const countRaw = await env.KAHWA_STATE.get(BREAKING_COUNT_KEY(date)).catch(() => null);
   const count = Number(countRaw || 0);
   if (count >= BREAKING_MAX_PER_DAY) {
@@ -4442,6 +4452,39 @@ export default {
       ctx.waitUntil(runSlot(env, p.page, p.slot, "slot-check", p.date));
       const status = live ? "backup-started" : "backup-skipped-dry-run";
       return Response.json({ slot: p.slot, date: p.date, page: p.page, status, leg: "workers", post_id: null });
+    }
+
+    // --- GET /breaking-check: HTTP trigger for the breaking robot
+    // (cron-job.org every 5 min). The Workers Free account is at the
+    // 5/5 cron-trigger cap (code 10072), so the */5 trigger cannot
+    // land — this endpoint IS the trigger. Auth: ?t=<WORKER_ADMIN_KEY>
+    // (same secret as POST /run; goalbot ?t=BULLETIN_TOKEN pattern).
+    // Unauthenticated calls do NOTHING (401, no fetch, no LLM, no
+    // KV). While BREAKING_ENABLED is off the sweep runs in PREVIEW
+    // mode: it polls + scores + drafts and reports what WOULD post,
+    // without posting (the env override forces the dry-run path in
+    // postPickedItem, exactly like POST /run's dryRun override).
+    // When the flags are live, the real sweep runs and may post.
+    // Synchronous like POST /run and /chat — the caller needs the
+    // result back (feeds ~1-8 s + one LLM call ~2-10 s, inside
+    // cron-job.org's 30 s request timeout).
+    if (request.method === "GET" && url.pathname === "/breaking-check") {
+      if (!env.WORKER_ADMIN_KEY || url.searchParams.get("t") !== env.WORKER_ADMIN_KEY) {
+        return Response.json({ ok: false, error: "unauthorized" }, { status: 401 });
+      }
+      const preview = (env.BREAKING_ENABLED || "false") !== "true";
+      const runEnv = preview ? { ...env, DRY_RUN: "true", PUBLISHING_ENABLED: "false" } : env;
+      const res = await runBreaking(runEnv, preview ? { preview: true } : {});
+      const ran = res.reason !== "daily cap reached";
+      return Response.json({
+        ok: res.ok,
+        ran,
+        posted: res.reason === "posted",
+        preview,
+        reason: res.reason,
+        ...(res.postId ? { post_id: res.postId } : {}),
+        ...(res.message ? { message: res.message } : {}),
+      });
     }
 
     // --- POST /mark-done: CircleCI reports a finished slot ---
