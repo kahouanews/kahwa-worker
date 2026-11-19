@@ -3980,12 +3980,23 @@ async function sweepRecover(env, date, jobs) {
 // backbone is polled every tick; slots A + B rotate one feed per
 // tick (each every 15 min); FotMob rotates one league per tick
 // (each every 30 min).
-// Caps: at most BREAKING_MAX_PER_DAY breaking posts/day (10,
-// owner 19 Nov 2026 — was 5). NO day window: the robot runs
+// Caps: at most BREAKING_MAX_PER_DAY ordinary breaking posts/day
+// (10, owner 19 Nov 2026 — was 5). NO day window: the robot runs
 // around the clock (owner 19 Nov 2026 — night stories count
 // too). Kill switch: BREAKING_ENABLED="true" (plain var,
 // default false) AND the master publishing switch
 // (PUBLISHING_ENABLED + DRY_RUN).
+// Budget (cap-exhaustion fix, owner 19 Nov 2026): the day is split
+// into four 6-hour UTC blocks (00-06, 06-12, 12-18, 18-24), each
+// with BREAKING_BLOCK_SLOTS (2) ordinary slots, plus
+// BREAKING_FLEX_BASE (2) shared flex slots that grow with the
+// unspent slots of earlier blocks (rollover) — so a morning burst
+// can never spend the night's slots. A MAJOR story (score >=
+// BREAKING_MAJOR_MIN_SCORE, 75) bypasses block/flex/daily and is
+// governed only by its own small cap (BREAKING_MAJOR_MAX_PER_DAY,
+// 3/day). The old single daily counter (brk:count:sports:<date>)
+// is retired; counts live in the existing KAHWA_STATE KV
+// namespace — no new var, no new secret, no wrangler.toml change.
 // Content rule (SPORTS): the GOALBOT rule — only Israel + UAE
 // are banned. Morocco and Algeria MUST be nameable: AFCON
 // coverage without them is impossible, and the goalbot already
@@ -4030,8 +4041,25 @@ const BREAKING_MAX_PER_DAY = 10; // owner 19 Nov 2026 (was 5)
 // No day window (owner 19 Nov 2026): the robot runs around the
 // clock — the old BREAKING_DAY_START_UTC / BREAKING_DAY_END_UTC
 // constants are removed, not just unused.
-const BREAKING_COUNT_KEY = (date) => `brk:count:sports:${date}`;
+// Budget (cap-exhaustion fix, owner 19 Nov 2026): the day is split
+// into four 6-hour UTC blocks. Each block has BREAKING_BLOCK_SLOTS
+// ordinary slots; BREAKING_FLEX_BASE shared flex slots grow with
+// the unspent slots of earlier blocks (rollover, capped by the
+// daily total). A MAJOR story (score >= BREAKING_MAJOR_MIN_SCORE)
+// bypasses block/flex/daily and has its own small daily cap.
+// Counts live in the existing KAHWA_STATE KV namespace — no new
+// var, no new secret, no wrangler.toml change.
+const BREAKING_BLOCK_HOURS = 6;
+const BREAKING_BLOCK_SLOTS = 2;
+const BREAKING_FLEX_BASE = 2;
+const BREAKING_MAJOR_MIN_SCORE = 75;
+const BREAKING_MAJOR_MAX_PER_DAY = 3;
+const BREAKING_BLOCK_COUNT_KEY = (date, block) => `brk:count:sports:${date}:b${block}`;
+const BREAKING_FLEX_COUNT_KEY = (date) => `brk:flex:sports:${date}`;
+const BREAKING_MAJOR_COUNT_KEY = (date) => `brk:major:sports:${date}`;
 const BREAKING_RECORD_KEY = (date, hash) => `brk:sports:${date}:${hash}`;
+// UTC hour -> 6-hour block (0: 00-06, 1: 06-12, 2: 12-18, 3: 18-24).
+function breakingBlockOf(hourUtc) { return Math.floor(hourUtc / BREAKING_BLOCK_HOURS); }
 
 // Sports content rule (goalbot rule): only Israel + UAE banned.
 const SPORTS_BANNED_NAMES = ["uae", "الإمارات", "الامارات", "israel", "إسرائيل", "اسرائيل"];
@@ -4277,6 +4305,36 @@ async function pickBreakingItem(env, date, nowMs) {
   return { picked: { ...best, title }, seen, unimportant };
 }
 
+// Breaking budget: which lane, if any, may post this item?
+// Reads the four block counts + flex + major counts for today in
+// one parallel batch. Deterministic: same counts + same score +
+// same hour -> same lane. Rollover: unspent slots of EARLIER
+// blocks become flex capacity, so a quiet morning's slots are not
+// wasted — but a burst can never spend a LATER block's slots.
+async function breakingBudget(env, date, block) {
+  const keys = [0, 1, 2, 3].map((b) => BREAKING_BLOCK_COUNT_KEY(date, b));
+  keys.push(BREAKING_FLEX_COUNT_KEY(date), BREAKING_MAJOR_COUNT_KEY(date));
+  const raws = await Promise.all(keys.map((k) => env.KAHWA_STATE.get(k).catch(() => null)));
+  const blocks = raws.slice(0, 4).map((r) => Number(r || 0));
+  const flex = Number(raws[4] || 0);
+  const major = Number(raws[5] || 0);
+  const ordinaryTotal = blocks.reduce((a, b) => a + b, 0) + flex;
+  const unspentPast = blocks.slice(0, block).reduce((a, c) => a + Math.max(0, BREAKING_BLOCK_SLOTS - c), 0);
+  const flexCap = BREAKING_FLEX_BASE + unspentPast;
+  return { blocks, flex, major, ordinaryTotal, flexCap, block };
+}
+
+// Lane for a picked item (score >= BREAKING_MIN_SCORE, fresh).
+// MAJOR first (score >= 75, own cap 3/day, bypasses everything);
+// then the current block's slots; then flex (shared, rollover,
+// daily total backstop). Returns "block" | "flex" | "major" | null.
+function breakingLaneFor(score, budget) {
+  if (score >= BREAKING_MAJOR_MIN_SCORE && budget.major < BREAKING_MAJOR_MAX_PER_DAY) return "major";
+  if (budget.blocks[budget.block] < BREAKING_BLOCK_SLOTS) return "block";
+  if (budget.flex < budget.flexCap && budget.ordinaryTotal < BREAKING_MAX_PER_DAY) return "flex";
+  return null;
+}
+
 async function runBreaking(env, opts = {}) {
   const nowMs = Date.now();
   const now = new Date(nowMs);
@@ -4291,26 +4349,40 @@ async function runBreaking(env, opts = {}) {
     log("breaking_skip", { ...base, reason: "BREAKING_ENABLED off" });
     return { ok: false, reason: "breaking disabled" };
   }
-  // No day window (owner 19 Nov 2026): the robot runs around the
-  // clock; the 10/day cap is the only time-based bound.
-  const countRaw = await env.KAHWA_STATE.get(BREAKING_COUNT_KEY(date)).catch(() => null);
-  const count = Number(countRaw || 0);
-  if (count >= BREAKING_MAX_PER_DAY) {
-    log("breaking_skip", { ...base, reason: "daily cap reached", count });
-    return { ok: false, reason: "daily cap reached" };
-  }
+  // Budget (cap-exhaustion fix): the cap check happens AFTER the
+  // pick, not before — a MAJOR story must be found even on a tick
+  // where the ordinary budget is exhausted, so the tick always
+  // polls. The LLM is only called when a lane exists (a post will
+  // actually happen); a capped ordinary item costs one poll, no LLM.
+  const block = breakingBlockOf(now.getUTCHours());
   const { picked, seen, unimportant } = await pickBreakingItem(env, date, nowMs);
   if (!picked) {
     log("breaking_none", { ...base, unimportant: unimportant || 0 });
     return { ok: false, reason: "no fresh breaking item" };
   }
-  log("breaking_pick", { ...base, score: picked.score, reasons: (picked.scoreReasons || []).join(","), source: picked.sourceName, age_min: Math.round(picked.ageMin * 10) / 10 });
+  const budget = await breakingBudget(env, date, block);
+  const lane = breakingLaneFor(picked.score, budget);
+  log("breaking_pick", { ...base, score: picked.score, reasons: (picked.scoreReasons || []).join(","), source: picked.sourceName, age_min: Math.round(picked.ageMin * 10) / 10, lane: lane || "none", block, ordinary_total: budget.ordinaryTotal, major: budget.major });
+  if (!lane) {
+    log("breaking_skip", { ...base, reason: "daily cap reached", block, ordinary_total: budget.ordinaryTotal, major: budget.major });
+    return { ok: false, reason: "daily cap reached" };
+  }
   const recordKey = BREAKING_RECORD_KEY(date, picked.hash);
   const res = await postPickedItem(env, "sports", date, picked, seen, recordKey,
     { ...base, story_hash: picked.hash }, 1,
     { systemPrompt: LLM_SYSTEM_PROMPT_SPORTS, bannedCheck: containsBannedSports, breakingRewrite: true });
   if (res.ok && res.reason !== "dry-run") {
-    await env.KAHWA_STATE.put(BREAKING_COUNT_KEY(date), String(count + 1), { expirationTtl: KV_TTL_SEEN_S }).catch(() => {});
+    // Real post only: increment the lane's own counter (a dry-run /
+    // preview never consumes budget). Same read-increment pattern as
+    // the old single counter; the 5-min cadence makes concurrent
+    // ticks unlikely.
+    const laneKey = lane === "major" ? BREAKING_MAJOR_COUNT_KEY(date)
+      : lane === "flex" ? BREAKING_FLEX_COUNT_KEY(date)
+      : BREAKING_BLOCK_COUNT_KEY(date, block);
+    const laneCount = lane === "major" ? budget.major
+      : lane === "flex" ? budget.flex
+      : budget.blocks[block];
+    await env.KAHWA_STATE.put(laneKey, String(laneCount + 1), { expirationTtl: KV_TTL_SEEN_S }).catch(() => {});
   }
   return res;
 }
