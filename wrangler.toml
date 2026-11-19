@@ -30,6 +30,7 @@ keep_vars = true
 [vars]
 PUBLISHING_ENABLED = "false"   # master kill switch: "true" only when the owner turns publishing on
 DRY_RUN = "true"               # "true" = log what would be posted, post nothing (even if publishing is on)
+BREAKING_ENABLED = "false"  # breaking sports robot (PR #34): "true" only when the owner approves live breaking posts
 WORKER_ENABLED = "true"        # "false" = Worker does nothing at all (second kill switch)
 HAYA_POST_ENABLED = "true"    # "false" = Haya (tech) slots are CHECK-ONLY: the Worker never posts for Haya (GLUE.md §1.2 — no verified Haya publish step). Flip to "true" only when a Haya publish step is confirmed and the owner approves.
 HAYA_HC_CHECK_UUID = "2f5c74cde011967010ad4824ea575c808ce69bf4"  # Hermes T2 (radical-2 2026-11-19): Healthchecks ping key for haya-0800 — NOT a secret; plain var so the Worker can ping it. Keep in sync with the literal fallback in hcPingHaya (worker.js).
@@ -368,6 +369,7 @@ FB_PAGE_ID_TECH = "REPLACE_WITH_TECH_PAGE_ID"
 [triggers]
 crons = [
   "30 * * * *",
+  "*/5 * * * *",
 ]
 
 # --- KV (dedup + state) -------------------------------------------------

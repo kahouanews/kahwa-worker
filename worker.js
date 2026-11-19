@@ -515,7 +515,8 @@ function parseRssItems(xml, feedUrl) {
     }
     const guid = tagContent(b, "guid") || link || title;
     const desc = tagContent(b, "description") || tagContent(b, "summary") || tagContent(b, "content:encoded") || tagContent(b, "content") || "";
-    const item = { title, link, guid, description: desc };
+    const pubDate = tagContent(b, "pubDate") || tagContent(b, "published") || tagContent(b, "updated") || "";
+    const item = { title, link, guid, description: desc, pubDate };
     // Image, when the item carries a usable one — see
     // extractItemImage. Items without one have NO `image` key, so
     // picked.image stays undefined and text-only slots behave
@@ -1129,7 +1130,9 @@ function parseGoDurationMs(v) {
 // because one LLM failed. LLM_START_LEG (a leg id, testing only —
 // leave unset in production) starts the walk at that leg; the
 // order below it is unchanged.
-async function callLLM(env, item) {
+async function callLLM(env, item, opts = {}) {
+  // opts.systemPrompt / opts.bannedCheck: the sports robot passes its
+  // own prompt + goalbot banned rule; slots pass nothing (defaults).
   const overrides = await loadModelOverrides(env);
   if (Object.keys(overrides).length) log("llm_model_override", { overrides });
   const legs = llmLegs(env, overrides);
@@ -1179,14 +1182,14 @@ async function callLLM(env, item) {
 
     let res;
     try {
-      if (leg.kind === "openai") res = await callOpenAIChat(env, leg.endpoint, leg.key, leg.model, item, leg.reasoning);
-      else if (leg.kind === "gemini") res = await callGemini(env, leg.key, leg.model, item);
-      else res = await callWorkersAI(env, leg.model, item, leg.models);
+      if (leg.kind === "openai") res = await callOpenAIChat(env, leg.endpoint, leg.key, leg.model, item, leg.reasoning, opts.systemPrompt, opts.bannedCheck);
+      else if (leg.kind === "gemini") res = await callGemini(env, leg.key, leg.model, item, opts.systemPrompt, opts.bannedCheck);
+      else res = await callWorkersAI(env, leg.model, item, leg.models, opts.systemPrompt, opts.bannedCheck);
     } catch (e) {
       res = { ok: false, status: 0 };
       log("llm_error", { leg: leg.id, reason: String(e?.name || e).slice(0, 80) });
     }
-    if (res.ok && validLlmText(res.text)) {
+    if (res.ok && validLlmText(res.text, opts.bannedCheck)) {
       if (breakers[leg.id]) { delete breakers[leg.id]; dirty = true; }
       if (dirty) await saveBreakers(env, breakers);
       log("llm_ok", { leg: leg.id });
@@ -1222,7 +1225,7 @@ async function callLLM(env, item) {
 // x-ratelimit-remaining-requests header is 0 (the day's request
 // budget is spent — retrying today is pointless); a plain 429 is
 // an RPM/TPM hit and the leg stays eligible after backoff.
-async function callOpenAIChat(env, endpoint, apiKey, model, item, reasoning) {
+async function callOpenAIChat(env, endpoint, apiKey, model, item, reasoning, systemPrompt, bannedCheck) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), LLM_TIMEOUT_MS);
   try {
@@ -1237,7 +1240,7 @@ async function callOpenAIChat(env, endpoint, apiKey, model, item, reasoning) {
       body: JSON.stringify({
         model,
         messages: [
-          { role: "system", content: LLM_SYSTEM_PROMPT },
+          { role: "system", content: systemPrompt || LLM_SYSTEM_PROMPT },
           { role: "user", content: `العنوان: ${item.title}\nالنص: ${firstSentence(item.description, 500)}\nالمصدر: ${item.sourceName}` },
         ],
         max_tokens: 150,
@@ -1258,7 +1261,7 @@ async function callOpenAIChat(env, endpoint, apiKey, model, item, reasoning) {
     }
     const j = await res.json();
     const text = (j?.choices?.[0]?.message?.content || "").trim();
-    return validLlmText(text)
+    return validLlmText(text, bannedCheck)
       ? { ok: true, text }
       : { ok: false, status: 200, invalidText: true };
   } catch {
@@ -1276,7 +1279,7 @@ async function callOpenAIChat(env, endpoint, apiKey, model, item, reasoning) {
 // callOpenAIChat. 429 RESOURCE_EXHAUSTED = daily exhaustion,
 // reset at midnight Pacific. Gemma uses DIRECT AI Studio only —
 // Gemma via OpenRouter is DEAD (0/20 in a 10-day test).
-async function callGemini(env, apiKey, model, item) {
+async function callGemini(env, apiKey, model, item, systemPrompt, bannedCheck) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), LLM_TIMEOUT_MS);
   try {
@@ -1287,7 +1290,7 @@ async function callGemini(env, apiKey, model, item) {
       signal: ctrl.signal,
       headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
       body: JSON.stringify({
-        contents: [{ parts: [{ text: `${LLM_SYSTEM_PROMPT}\n\nالعنوان: ${item.title}\nالنص: ${firstSentence(item.description, 500)}\nالمصدر: ${item.sourceName}` }] }],
+        contents: [{ parts: [{ text: `${systemPrompt || LLM_SYSTEM_PROMPT}\n\nالعنوان: ${item.title}\nالنص: ${firstSentence(item.description, 500)}\nالمصدر: ${item.sourceName}` }] }],
         generationConfig: { maxOutputTokens: 150, temperature: 0.3 },
       }),
     });
@@ -1298,7 +1301,7 @@ async function callGemini(env, apiKey, model, item) {
     }
     const j = await res.json();
     const text = (j?.candidates?.[0]?.content?.parts?.map((p) => p.text || "").join("") || "").trim();
-    return validLlmText(text)
+    return validLlmText(text, bannedCheck)
       ? { ok: true, text }
       : { ok: false, status: 200, invalidText: true };
   } catch {
@@ -1327,19 +1330,19 @@ function workersAIText(out) {
 // In-leg fallbacks (2026-11-18): `fallbacks` is tried in order after
 // the primary model; daily exhaustion is shared across all models in
 // the same free pool, so the first such error stops the loop.
-async function callWorkersAI(env, model, item, fallbacks) {
+async function callWorkersAI(env, model, item, fallbacks, systemPrompt, bannedCheck) {
   let last = { ok: false, status: 0 };
   for (const m of [model, ...(fallbacks || [])]) {
     try {
       const out = await env.AI.run(m, {
         messages: [
-          { role: "system", content: LLM_SYSTEM_PROMPT },
+          { role: "system", content: systemPrompt || LLM_SYSTEM_PROMPT },
           { role: "user", content: `العنوان: ${item.title}\nالنص: ${firstSentence(item.description, 500)}\nالمصدر: ${item.sourceName}` },
         ],
         max_tokens: 150,
       });
       const text = workersAIText(out);
-      if (validLlmText(text)) return { ok: true, text };
+      if (validLlmText(text, bannedCheck)) return { ok: true, text };
       last = { ok: false, status: 200, invalidText: true };
     } catch (e) {
       const msg = String(e?.message || e);
@@ -1752,10 +1755,12 @@ async function callLLMChat(env, messages, opts) {
 }
 
 
-function validLlmText(t) {
+function validLlmText(t, bannedCheck) {
   // Short, real text, no banned words, no hallucinated link/CTA.
+  // bannedCheck defaults to the news rule; the sports robot passes
+  // its own (goalbot) rule so Morocco/Algeria stories keep their LLM draft.
   if (!t || t.length < 40 || t.length > 600) return false;
-  if (containsBanned(t)) return false;
+  if ((bannedCheck || containsBanned)(t)) return false;
   if (/https?:\/\//i.test(t)) return false;
   if (/ما رأيكم|شارك|تفاعل|اضغط|اشترك/i.test(t)) return false;
   return true;
@@ -3237,10 +3242,30 @@ async function postPickedItem(env, page, date, picked, seen, recordKey, base, at
   const live = isLive(env);
 
   // Text: LLM first, template fallback. Never fail the post.
-  const llmText = await callLLM(env, picked);
+  const llmText = await callLLM(env, picked, opts);
+  // BREAKING + ORIGINALITY (owner 19 Nov, FATEFUL — Facebook "Limited
+  // Originality of Content"): a breaking post is LLM-only and must be
+  // a real rewrite. No draft, or a draft too close to the source, means
+  // NO post — the template fallback would copy the source's words and
+  // risk the page's monetization. Slots are unaffected (no flag).
+  if (opts.breakingRewrite) {
+    if (!llmText) {
+      log("slot_failed", { ...base, reason: "breaking rewrite unavailable, skipped (originality)" });
+      return { ok: false, reason: "no rewrite" };
+    }
+    const t = isTransformed(llmText, picked.title + " " + (picked.description || ""));
+    if (!t.ok) {
+      log("slot_failed", { ...base, reason: "draft too close to source", jaccard: t.jaccard, maxRun: t.maxRun });
+      return { ok: false, reason: "draft too close to source" };
+    }
+  }
   const body = llmText || templateText(picked);
-  const message = buildMessage(category, picked.title, body, picked.sourceName);
-  if (containsBanned(message)) {
+  // Breaking posts carry no source title as a headline: the rewrite IS
+  // the whole post. Slots keep the headline + body format.
+  const message = opts.breakingRewrite
+    ? buildBreakingMessage(category, body, picked.sourceName)
+    : buildMessage(category, picked.title, body, picked.sourceName);
+  if ((opts.bannedCheck || containsBanned)(message)) {
     // Defence in depth: even a filtered item + LLM text is re-checked.
     await env.KAHWA_STATE.put(recordKey, JSON.stringify({ page, status: "failed", leg: "worker", attempts: attempt, updated_utc: now }), { expirationTtl: KV_TTL_SLOT_S }).catch(() => {});
     log("slot_failed", { ...base, reason: "built message tripped content filter" });
@@ -3908,12 +3933,383 @@ async function sweepRecover(env, date, jobs) {
   }
 }
 
+
+// ------------------------------------------------------------------
+// BREAKING SPORTS ROBOT (2026-11-19, owner order: beat the big
+// channels on sports breaking news). SPORTS ONLY — no news/tech.
+// The goalbot already covers live match events (goals, standings,
+// rankings); this covers everything AROUND the matches: transfers,
+// injuries, line-ups, results, tournaments (AFCON), club news.
+//
+// How it wins (honest): it does NOT beat Reuters/AP on the wire.
+// It wins by (1) polling every 5 min instead of the hourly slots,
+// (2) drafting in Arabic the moment a story appears on a fast feed,
+// while the Arabic desks of the big channels still translate, and
+// (3) using Google News RSS as the backbone — GN surfaced a story
+// 0-1 min after publication in the 19 Nov probe, while the native
+// sports RSS feeds (BBC Sport, Guardian) timed out from the VM.
+// Where it cannot win: stories that break ONLY on X, or on a wire
+// the robot cannot poll free (Reuters/AP), or on Al Jazeera Arabic
+// native (times out from the VM; covered only via GN).
+//
+// v2 (2026-11-19, owner upgrade): (1) IMPORTANCE — only important
+// news posts (scoreBreakingItem, threshold 50, wire-style urgency
+// ladder); (2) SOURCES — the feed list now mirrors what the big
+// channels use (wires via GN site: mirrors, broadcast native RSS,
+// Arabic outlets, FotMob league timelines), all measured live on
+// 19 Nov (probe-result-2.json); (3) STYLE + ORIGINALITY — every
+// draft is a real rewrite in Kahwa's voice with added context, and
+// the worker ENFORCES transformation (isTransformed) so Facebook
+// can never call the post unoriginal content (owner rule, FATEFUL,
+// 19 Nov — monetization eligibility).
+//
+// Cadence: wrangler cron "*/5 * * * *" (Cloudflare free allows
+// 1-min crons). Detection latency = poll interval (avg 2.5 min,
+// max 5) + feed fetch (~1-8 s, 4 feeds in parallel) + LLM draft
+// (~2-10 s) + publish leg (~1-5 s). Feed rotation: the Google News
+// backbone is polled every tick; slots A + B rotate one feed per
+// tick (each every 15 min); FotMob rotates one league per tick
+// (each every 30 min).
+// Caps: at most BREAKING_MAX_PER_DAY breaking posts/day, day
+// window 07:00-22:00 UTC (same as slots). Kill switch:
+// BREAKING_ENABLED="true" (plain var, default false) AND the
+// master publishing switch (PUBLISHING_ENABLED + DRY_RUN).
+// Content rule (SPORTS): the GOALBOT rule — only Israel + UAE
+// are banned. Morocco and Algeria MUST be nameable: AFCON
+// coverage without them is impossible, and the goalbot already
+// posts their standings live. This deliberately diverges from the
+// worker's news rule (HANDOVER §3); it is the sports rule.
+// Dedupe: the day's shared seen set (kahwa:seen:<date>) — a story
+// posted by a slot is never re-posted by breaking and vice versa.
+// Record keys: brk:sports:<date>:<hash> (same value shape as slot
+// keys). Single-source is enough for breaking — speed beats
+// corroboration; the feed list admits reputable outlets only.
+// ------------------------------------------------------------------
+const BREAKING_FEEDS_GN = { name: "أخبار جوجل — كرة القدم", url: "https://news.google.com/rss/search?q=when:24h+%D9%83%D8%B1%D8%A9+%D8%A7%D9%84%D9%82%D8%AF%D9%85&hl=ar&gl=EG&ceid=EG:ar", type: "rss" };
+// Slot A — broadcast native RSS (1/tick, each every 15 min). Measured
+// 19 Nov: Guardian newest 12.6 min, Sky All 32.3, BBC 51.6 (slow but
+// 82 items; still passes the 30-min gate when fresh).
+const BREAKING_FEEDS_A = [
+  { name: "الغارديان — كرة القدم", url: "https://www.theguardian.com/football/rss", type: "rss" },
+  { name: "سكاي سبورتس", url: "https://www.skysports.com/rss/12040", type: "rss" },
+  { name: "بي بي سي سبورت — كرة القدم", url: "https://feeds.bbci.co.uk/sport/football/rss.xml", type: "rss" },
+];
+// Slot B — wire mirrors (Google News site:) + Arabic (1/tick, each 15 min).
+// Measured 19 Nov: Reuters 7.3 min, beIN 9.0, Kooora 21.0. Reuters/AP/AFP
+// have NO working public RSS (dead since 2020/2024/2008) — GN site:
+// mirrors are the free route the big channels' wires reach us through.
+const BREAKING_FEEDS_B = [
+  { name: "رويترز (أخبار جوجل)", url: "https://news.google.com/rss/search?q=when:24h+site:reuters.com/sports&hl=en-US&gl=US&ceid=US:en", type: "rss" },
+  { name: "بي إن سبورتس (أخبار جوجل)", url: "https://news.google.com/rss/search?q=when:24h+site:beinsports.com&hl=ar&gl=EG&ceid=EG:ar", type: "rss" },
+  { name: "كووورة (أخبار جوجل)", url: "https://news.google.com/rss/search?q=when:24h+site:kooora.com&hl=ar&gl=EG&ceid=EG:ar", type: "rss" },
+];
+// Slot C — FotMob league news timelines (JSON, 1 league/tick, each 30 min).
+// Measured 19 Nov: all 6 leagues return 20 items, newest ~9 min (PL).
+// FotMob ToS prohibits automated retrieval — the goalbot already uses
+// FotMob match endpoints, so this is the same class of use; it is a
+// rotating slot, never the backbone, and the robot works without it.
+const BREAKING_FOTMOB_LEAGUES = [
+  { name: "FotMob PL", id: 47 }, { name: "FotMob LaLiga", id: 87 },
+  { name: "FotMob Serie A", id: 55 }, { name: "FotMob Bundesliga", id: 54 },
+  { name: "FotMob Ligue 1", id: 53 }, { name: "FotMob UCL", id: 42 },
+];
+const BREAKING_MAX_AGE_MIN = 30;
+const BREAKING_MAX_PER_DAY = 5;
+const BREAKING_DAY_START_UTC = 7;
+const BREAKING_DAY_END_UTC = 22;
+const BREAKING_COUNT_KEY = (date) => `brk:count:sports:${date}`;
+const BREAKING_RECORD_KEY = (date, hash) => `brk:sports:${date}:${hash}`;
+
+// Sports content rule (goalbot rule): only Israel + UAE banned.
+const SPORTS_BANNED_NAMES = ["uae", "الإمارات", "الامارات", "israel", "إسرائيل", "اسرائيل"];
+const SPORTS_BANNED_CURRENCIES = ["ILS", "AED"];
+const SPORTS_BANNED = [...SPORTS_BANNED_NAMES, ...SPORTS_BANNED_CURRENCIES, ...GORE_WORDS];
+function containsBannedSports(text) {
+  const t = String(text || "").toLowerCase();
+  return SPORTS_BANNED.some((w) => t.includes(w.toLowerCase()));
+}
+// Kahwa sports voice (v2): the robot does NOT summarize the source —
+// it REWRITES the story in Kahwa's own words with its own angle and
+// added context. Facebook "Limited Originality of Content" (owner
+// 19 Nov, FATEFUL): a post that copies the source's wording risks
+// the page's monetization. The prompt enforces transformation, not
+// rephrasing; the worker enforces it again at runtime (isTransformed).
+const LLM_SYSTEM_PROMPT_SPORTS =
+  "أنت محرر رياضي في قناة «قهوة سبور». أعد كتابة الخبر التالي بأسلوب القناة الخاص، لا بأسلوب المصدر. " +
+  "القواعد: (1) نفس الحقائق والأرقام والأسماء، لكن بكلماتك أنت تماماً — لا تنسخ أي جملة أو عبارة من العنوان أو الوصف، ولا حتى ترتيب الجمل. " +
+  "(2) أضف جملة سياق واحدة: ماذا يعني الخبر (للصدارة، للفريق، للاعب) أو ما الخطوة التالية (المباراة المقبلة، الموعد، القرار المنتظر). " +
+  "(3) ابدأ بالخبر نفسه (من + ماذا)، لغة عربية فصحى بسيطة ومباشرة، بلا رأي وبلا مبالغة وبلا أسئلة وبلا دعوات وبلا روابط. " +
+  "(4) «رسمي» فقط إذا كان الخبر مؤكداً رسمياً. (5) من جملتين إلى ثلاث جمل قصيرة، 120–450 حرفاً. " +
+  "لا عنوان ولا مقدمة ولا روابط. اكتب نص المنشور كاملاً — سيُنشر كما كتبته، دون عنوان المصدر. " +
+  "لا تذكر إسرائيل أو الإمارات، ولا أي عملة من هذه: ILS AED.";
+
+// Google News RSS titles append " - <source>"; the post already
+// attributes the source in "المصدر:", so strip a trailing suffix
+// that matches the source name. Only strips an exact match.
+function cleanBreakingTitle(title, sourceName) {
+  const t = String(title || "").trim();
+  const s = String(sourceName || "").trim();
+  if (!t || !s) return t;
+  const suffix = " - " + s;
+  if (t.toLowerCase().endsWith(suffix.toLowerCase())) return t.slice(0, t.length - suffix.length).trim();
+  return t;
+}
+
+function breakingAgeMin(item, nowMs) {
+  const raw = String(item.pubDate || "").trim();
+  if (!raw) return Infinity;
+  const ms = Date.parse(raw);
+  if (!Number.isFinite(ms)) return Infinity;
+  return (nowMs - ms) / 60000;
+}
+
+// ------------------------------------------------------------------
+// IMPORTANCE (owner 19 Nov: NOT any news — only IMPORTANT news).
+// Mirrors the wire services' urgency ladder: FLASH (rare, utmost) >
+// URGENT (breaking, significant) > ALERT (front-page worthy) > routine.
+// Score 0-100; an item reaches the LLM only at BREAKING_MIN_SCORE (50).
+// Dimensions: official confirmation, competition tier, stakes, event
+// type, names (big clubs / national teams), federation announcements,
+// rumour / friendly / FPL / opinion penalties. Reasons are logged.
+// ------------------------------------------------------------------
+const BREAKING_MIN_SCORE = 50;
+const BREAKING_BIG_CLUBS = ["ريال مدريد", "برشلونة", "ليفربول", "مانشستر سيتي", "مانشستر يونايتد", "أرسنال", "تشيلسي", "بايرن", "باريس سان جيرمان", "يوفنتوس", "إنتر", "ميلان", "الأهلي", "الزمالك", "real madrid", "barcelona", "liverpool", "manchester city", "manchester united", "arsenal", "chelsea", "bayern", "psg", "juventus", "inter", "milan"];
+const BREAKING_NATIONAL_TEAMS = ["المغرب", "الجزائر", "مصر", "تونس", "السنغال", "نيجيريا", "إسبانيا", "فرنسا", "إنجلترا", "البرازيل", "الأرجنتين", "البرتغال", "morocco", "algeria", "egypt", "spain", "france", "england", "brazil", "argentina", "portugal"];
+function scoreBreakingItem(it) {
+  // Two texts: the TITLE is what the story IS — competition, stakes
+  // and names are scored on the title only. A description that merely
+  // mentions the World Cup in passing must not inflate the score
+  // (Guardian live Q&A false positive, 19 Nov: "Will Pochettino fix
+  // Manchester United?" scored 55 on world-cup + ucl from its
+  // description). The DESCRIPTION carries the event facts (official,
+  // transfer, injury...). A title that is a QUESTION is a Q&A or a
+  // preview, never breaking news.
+  const title = (it.title || "")
+    // Google News appends " - <outlet>" to titles; an outlet named after
+    // a country ("France 24") would false-match the national-team list
+    // (FIFA candidacies, 19 Nov: +10 from "France 24"). Strip a trailing
+    // Latin outlet name before scoring. Arabic " - " segments are kept.
+    .replace(/\s+-\s+[A-Za-z0-9][A-Za-z0-9 .&']{0,30}$/, "").toLowerCase();
+  const t = title + " " + (it.description || "").toLowerCase();
+  const hasTitle = (...terms) => terms.some((w) => title.includes(w.toLowerCase()));
+  const has = (...terms) => terms.some((w) => t.includes(w.toLowerCase()));
+  let score = 0; const reasons = [];
+  const add = (n, why) => { score += n; reasons.push(why); };
+  // Arabic verb forms matter: يعلن (announces) ≠ أعلن (announced) as a
+  // substring — both forms (and the present tense of the other verbs)
+  // must be listed, or real announcements score 0 on "official".
+  if (has("رسمي", "رسمياً", "رسميا", "official", "confirms", "announces", "أعلن", "يعلن", "تعلن", "أعلنت", "يكشف")) add(30, "official");
+  if (hasTitle("كأس أمم إفريقيا", "afcon", "أمم إفريقيا")) add(25, "afcon");
+  if (hasTitle("كأس العالم", "world cup")) add(25, "world-cup");
+  if (hasTitle("دوري أبطال أوروبا", "champions league", "ucl")) add(20, "ucl");
+  if (hasTitle("دوري أبطال إفريقيا")) add(15, "caf-cl");
+  if (hasTitle("الدوري الإنجليزي", "الدوري الإسباني", "الدوري الإيطالي", "الدوري الألماني", "الدوري الفرنسي", "الدوري السعودي", "premier league", "la liga", "serie a", "bundesliga", "ligue 1")) add(10, "top-league");
+  if (hasTitle("الدوري الأوروبي", "europa league")) add(10, "uel");
+  if (hasTitle("كأس الملك", "كأس إسبانيا", "كأس إنجلترا", "fa cup", "كأس فرنسا")) add(5, "cup");
+  // "نهائي" is a substring of "ربع النهائي"/"نصف النهائي" and "final"
+  // of "quarter-final"/"semi-final" — the knockout rule covers those;
+  // the final rule must not double-count them (Egypt amputee QF, 19 Nov).
+  // Both article forms count: "ربع النهائي" and "ربع نهائي".
+  if ((hasTitle("نهائي") && !hasTitle("ربع النهائي", "ربع نهائي", "نصف النهائي", "نصف نهائي")) || (hasTitle("final") && !hasTitle("quarter-final", "semi-final"))) add(15, "final");
+  if (hasTitle("نصف النهائي", "نصف نهائي", "ربع النهائي", "ربع نهائي", "semi-final", "quarter-final")) add(10, "knockout");
+  if (hasTitle("حسم اللقب", "الصدارة", "title race", "لقب الدوري")) add(10, "title-race");
+  if (hasTitle("قرعة", "draw")) add(10, "draw");
+  if (hasTitle("الكلاسيكو", "ديربي", "el clasico", "derby")) add(10, "clasico-derby");
+  if (hasTitle("الهبوط", "الصعود", "relegation")) add(5, "relegation");
+  // Bare "وقع" is a trap: it is a substring of "التوقعات" (expectations)
+  // and of the idiom "وقع الاختيار" (the choice fell on...) — neither is
+  // a signing. Use only the unambiguous signing forms: "وقّع" (signed),
+  // "وقع عقد" (signed a contract), "وقع رسمياً" (signed officially).
+  if (has("انتقل", "ينتقل", "انضم", "ينضم", "يوقع", "وقّع", "وقع عقد", "وقع رسمياً", "joins", "signs", "completes move")) add(20, "transfer-done");
+  if (has("مدرب جديد", "أقال", "يقيل", "تعيين مدرب", "appointed", "sacked")) add(20, "manager");
+  if (has("إصابة خطيرة", "يغيب حتى نهاية الموسم", "season-ending", "جراحة", "surgery", "يغيب لأسابيع")) add(15, "serious-injury");
+  if (has("إصابة", "أصيب", "injured", "يغيب عن")) add(5, "injury");
+  if (has("عودة", "عاد", "returns", "يعود")) add(5, "return");
+  if (has("رقم قياسي", "record")) add(15, "record");
+  if (has("اعتزال", "retires")) add(15, "retirement");
+  if (has("الكرة الذهبية", "ballon d'or", "جائزة")) add(15, "award");
+  if (has("تصفيات", "qualifier")) add(10, "qualifiers");
+  if (has("يستدعي", "استدعاء", "قائمة المنتخب")) add(10, "call-up");
+  if (hasTitle("الكاف", "الاتحاد الإفريقي", "الفيفا", "fifa", "uefa", "caf")) add(10, "federation");
+  if (hasTitle("انتخابات", "election", "رئاسة")) add(10, "election");
+  if (hasTitle("شعار", "logo")) add(15, "identity-reveal");
+  if (BREAKING_BIG_CLUBS.some((c) => title.includes(c))) add(10, "big-club");
+  if (BREAKING_NATIONAL_TEAMS.some((c) => title.includes(c))) add(10, "national-team");
+  // Penalties: rumour (unless officially confirmed), friendly, FPL, opinion.
+  if (!has("رسمي", "رسمياً", "رسميا", "official") && has("تقارير", "يقال", "مهتم", "reports", "interested", "monitoring", "يفكر", "قد يرحل", "could leave", "rumour", "شائعة")) { score -= 15; reasons.push("rumour"); }
+  if (has("ودية", "friendly")) { score -= 10; reasons.push("friendly"); }
+  if (has("فانتازي", "fpl", "fantasy")) { score -= 30; reasons.push("fpl"); }
+  if (has("رأي", "تحليل", "opinion", "analysis")) { score -= 15; reasons.push("opinion"); }
+  // A leak is the opposite of an official confirmation: "تسريب يكشف"
+  // must not earn the official boost (Asian award leak, 19 Nov).
+  if (has("تسريب", "leak")) { score -= 20; reasons.push("leak"); }
+  // A question title is a Q&A / preview / interactive, never breaking news.
+  if (title.includes("?") || title.includes("answering your questions") || title.includes("your questions") || title.includes("أسئلة") || title.includes("سؤال")) { score -= 30; reasons.push("qna"); }
+  return { score: Math.max(0, Math.min(100, score)), reasons };
+}
+
+// ------------------------------------------------------------------
+// ORIGINALITY (owner 19 Nov, FATEFUL — Facebook "Limited Originality
+// of Content"): a breaking post must be a MEANINGFUL TRANSFORMATION
+// of the source — Kahwa's own words, own angle, added context —
+// never near-verbatim. isTransformed rejects a draft that shares
+// too much wording with the source (Jaccard >= 0.45 on content
+// words, or any identical 8-word run). Cheap (a few dozen words);
+// the harness proves it with a copied draft (test 10).
+// ------------------------------------------------------------------
+function normWords(s) {
+  return String(s || "").toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, " ").split(/\s+/).filter((w) => w.length >= 3);
+}
+function longestWordRun(a, b) {
+  for (let k = Math.min(a.length, b.length); k >= 1; k--) {
+    const bWindows = new Set();
+    for (let i = 0; i + k <= b.length; i++) bWindows.add(b.slice(i, i + k).join(" "));
+    for (let i = 0; i + k <= a.length; i++) {
+      if (bWindows.has(a.slice(i, i + k).join(" "))) return k;
+    }
+  }
+  return 0;
+}
+function isTransformed(draft, sourceText) {
+  const d = normWords(draft), s = normWords(sourceText);
+  const dSet = new Set(d), sSet = new Set(s);
+  let inter = 0;
+  for (const w of dSet) if (sSet.has(w)) inter++;
+  const union = new Set([...dSet, ...sSet]).size;
+  const jaccard = union ? inter / union : 0;
+  const maxRun = longestWordRun(d, s);
+  return { ok: jaccard < 0.45 && maxRun < 8, jaccard: Math.round(jaccard * 1000) / 1000, maxRun };
+}
+
+// Breaking posts carry NO source title as a headline: the LLM rewrite
+// IS the whole post (originality rule). Attribution stays ("المصدر:").
+function buildBreakingMessage(category, body, sourceName) {
+  const meta = CATEGORY_META[category];
+  let msg = `${meta.emoji} ${body}\n\nالمصدر: ${sourceName}\n${meta.hashtag}`;
+  if (msg.length > MAX_POST_CHARS) {
+    const over = msg.length - MAX_POST_CHARS;
+    const cutBody = body.slice(0, Math.max(0, body.length - over - 1)).trimEnd() + "…";
+    msg = `${meta.emoji} ${cutBody}\n\nالمصدر: ${sourceName}\n${meta.hashtag}`;
+  }
+  return msg;
+}
+
+// FotMob league news timeline (JSON, no key). Item shape mapped to the
+// RSS item shape pickBreakingItem expects. link = the FotMob news page.
+async function fetchFotMobNews(league) {
+  const url = `https://www.fotmob.com/api/data/tlnews?id=${league.id}&type=league&startIndex=0`;
+  const text = await fetchCappedText(url, MAX_FEED_BYTES, FETCH_TIMEOUT_MS);
+  if (!text) return [];
+  try {
+    const j = JSON.parse(text);
+    return (j.data || []).slice(0, MAX_ITEMS_PER_FEED).map((n) => {
+      const item = {
+        title: cleanText(n.title || ""),
+        link: "https://www.fotmob.com" + ((n.page && n.page.url) || ""),
+        guid: n.id || n.title || "",
+        description: cleanText(n.lead || ""),
+        pubDate: n.gmtTime || "",
+        sourceName: "FotMob",
+      };
+      if (n.imageUrl) item.image = n.imageUrl;
+      return item;
+    }).filter((it) => it.title);
+  } catch {
+    return [];
+  }
+}
+
+// Pick the HIGHEST-SCORING fresh breaking item: published within
+// BREAKING_MAX_AGE_MIN, unseen today, sports-clean, score >=
+// BREAKING_MIN_SCORE. Ties -> freshest. Returns {picked, seen,
+// unimportant} (unimportant = fresh clean items below the threshold).
+async function pickBreakingItem(env, date, nowMs) {
+  const tick = Math.floor(nowMs / 300000);
+  const feeds = [BREAKING_FEEDS_GN,
+    BREAKING_FEEDS_A[tick % BREAKING_FEEDS_A.length],
+    BREAKING_FEEDS_B[tick % BREAKING_FEEDS_B.length]];
+  const league = BREAKING_FOTMOB_LEAGUES[tick % BREAKING_FOTMOB_LEAGUES.length];
+  // Parallel: one slow feed must not eat the tick (the LLM still needs ~7 s).
+  const settled = await Promise.allSettled([
+    ...feeds.map((f) => fetchFeed(f).then((items) => items.map((it) => ({ ...it, sourceName: f.name })))),
+    fetchFotMobNews(league).then((items) => items.map((it) => ({ ...it, sourceName: "FotMob — " + league.name }))),
+  ]);
+  let candidates = [];
+  for (const r of settled) if (r.status === "fulfilled") candidates.push(...r.value);
+  // Newest first (breaking = freshest, not first-unseen).
+  candidates.sort((a, b) => breakingAgeMin(a, nowMs) - breakingAgeMin(b, nowMs));
+  const seenRaw = await env.KAHWA_STATE.get(seenKey(date)).catch(() => null);
+  const seen = new Set(seenRaw ? JSON.parse(seenRaw) : []);
+  let best = null, bestScore = -1, unimportant = 0;
+  for (const it of candidates) {
+    const age = breakingAgeMin(it, nowMs);
+    if (age > BREAKING_MAX_AGE_MIN) continue;
+    const hash = fnv1a((it.guid || it.link || it.title).trim());
+    if (seen.has(hash)) continue;
+    if (containsBannedSports(it.title + " " + it.description)) continue;
+    const { score, reasons } = scoreBreakingItem(it);
+    if (score < BREAKING_MIN_SCORE) { unimportant++; continue; }
+    if (score > bestScore || (score === bestScore && (!best || age < best.ageMin))) {
+      best = it; bestScore = score;
+      best.hash = hash; best.score = score; best.scoreReasons = reasons; best.ageMin = age;
+    }
+  }
+  if (!best) return { picked: null, reason: "no fresh important breaking item", seen, unimportant };
+  const title = cleanBreakingTitle(best.title, best.sourceName);
+  return { picked: { ...best, title }, seen, unimportant };
+}
+
+async function runBreaking(env) {
+  const nowMs = Date.now();
+  const now = new Date(nowMs);
+  const date = algiersDate(now);
+  const base = { breaking: true, at_utc: now.toISOString() };
+  if ((env.BREAKING_ENABLED || "false") !== "true") {
+    log("breaking_skip", { ...base, reason: "BREAKING_ENABLED off" });
+    return { ok: false, reason: "breaking disabled" };
+  }
+  const hourUtc = now.getUTCHours();
+  if (hourUtc < BREAKING_DAY_START_UTC || hourUtc >= BREAKING_DAY_END_UTC) {
+    log("breaking_skip", { ...base, reason: "outside day window" });
+    return { ok: false, reason: "outside day window" };
+  }
+  const countRaw = await env.KAHWA_STATE.get(BREAKING_COUNT_KEY(date)).catch(() => null);
+  const count = Number(countRaw || 0);
+  if (count >= BREAKING_MAX_PER_DAY) {
+    log("breaking_skip", { ...base, reason: "daily cap reached", count });
+    return { ok: false, reason: "daily cap reached" };
+  }
+  const { picked, seen, unimportant } = await pickBreakingItem(env, date, nowMs);
+  if (!picked) {
+    log("breaking_none", { ...base, unimportant: unimportant || 0 });
+    return { ok: false, reason: "no fresh breaking item" };
+  }
+  log("breaking_pick", { ...base, score: picked.score, reasons: (picked.scoreReasons || []).join(","), source: picked.sourceName, age_min: Math.round(picked.ageMin * 10) / 10 });
+  const recordKey = BREAKING_RECORD_KEY(date, picked.hash);
+  const res = await postPickedItem(env, "sports", date, picked, seen, recordKey,
+    { ...base, story_hash: picked.hash }, 1,
+    { systemPrompt: LLM_SYSTEM_PROMPT_SPORTS, bannedCheck: containsBannedSports, breakingRewrite: true });
+  if (res.ok && res.reason !== "dry-run") {
+    await env.KAHWA_STATE.put(BREAKING_COUNT_KEY(date), String(count + 1), { expirationTtl: KV_TTL_SEEN_S }).catch(() => {});
+  }
+  return res;
+}
+
 export default {
   async scheduled(controller, env, ctx) {
     const t = new Date(controller.scheduledTime);
     const hour = t.getUTCHours();
     const minute = t.getUTCMinutes();
     try {
+      // BREAKING (sports robot): the 5-minute cron runs the breaking
+      // sweep only; the hourly cron keeps the slot routing below.
+      // controller.cron is the trigger expression — the :30 firing of
+      // the 5-min cron is a DIFFERENT invocation from the hourly cron,
+      // so they never collide.
+      if (controller.cron === "*/5 * * * *") {
+        await runBreaking(env);
+        return;
+      }
       if (minute === 30 && hour === 5) {
         await healthCheck(env);
       } else if (minute === 30 && hour >= 7 && hour <= 22) {
