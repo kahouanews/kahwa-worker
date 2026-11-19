@@ -1780,14 +1780,19 @@ function templateText(item) {
   return body;
 }
 
+// Scheduled slot posts carry NO source-credit line either (owner rule,
+// 19 Nov 2026): the news is a public fact, not one outlet's property.
+// A "المصدر:" line is reserved for exclusive posts only; there is no
+// exclusive path yet, so no post carries one today. sourceName stays in
+// the signature for that future exclusive path.
 function buildMessage(category, headline, body, sourceName) {
   const meta = CATEGORY_META[category];
-  let msg = `${meta.emoji} ${headline}\n\n${body}\n\nالمصدر: ${sourceName}\n${meta.hashtag}`;
+  let msg = `${meta.emoji} ${headline}\n\n${body}\n\n${meta.hashtag}`;
   if (msg.length > MAX_POST_CHARS) {
-    // Trim the body first; headline + attribution stay intact.
+    // Trim the body first; headline stays intact.
     const over = msg.length - MAX_POST_CHARS;
     const cutBody = body.slice(0, Math.max(0, body.length - over - 1)).trimEnd() + "…";
-    msg = `${meta.emoji} ${headline}\n\n${cutBody}\n\nالمصدر: ${sourceName}\n${meta.hashtag}`;
+    msg = `${meta.emoji} ${headline}\n\n${cutBody}\n\n${meta.hashtag}`;
   }
   return msg;
 }
@@ -4043,8 +4048,9 @@ const LLM_SYSTEM_PROMPT_SPORTS =
   "لا عنوان ولا مقدمة ولا روابط. اكتب نص المنشور كاملاً — سيُنشر كما كتبته، دون عنوان المصدر. " +
   "لا تذكر إسرائيل أو الإمارات، ولا أي عملة من هذه: ILS AED.";
 
-// Google News RSS titles append " - <source>"; the post already
-// attributes the source in "المصدر:", so strip a trailing suffix
+// Google News RSS titles append " - <source>"; strip a trailing suffix
+// that matches the source name (the title feeds scoring + the LLM prompt,
+// never the post — breaking posts carry no source-credit line).
 // that matches the source name. Only strips an exact match.
 function cleanBreakingTitle(title, sourceName) {
   const t = String(title || "").trim();
@@ -4181,15 +4187,19 @@ function isTransformed(draft, sourceText) {
   return { ok: jaccard < 0.45 && maxRun < 8, jaccard: Math.round(jaccard * 1000) / 1000, maxRun };
 }
 
-// Breaking posts carry NO source title as a headline: the LLM rewrite
-// IS the whole post (originality rule). Attribution stays ("المصدر:").
+// Breaking posts carry NO source title as a headline and NO source-credit
+// line: the LLM rewrite IS the whole post (originality rule — a fact
+// belongs to no outlet). A "المصدر:" line is reserved for exclusive posts
+// only (owner rule, 19 Nov 2026); the robot has no exclusive path yet, so
+// no breaking post carries one today. sourceName stays in the signature
+// for that future exclusive path.
 function buildBreakingMessage(category, body, sourceName) {
   const meta = CATEGORY_META[category];
-  let msg = `${meta.emoji} ${body}\n\nالمصدر: ${sourceName}\n${meta.hashtag}`;
+  let msg = `${meta.emoji} ${body}\n\n${meta.hashtag}`;
   if (msg.length > MAX_POST_CHARS) {
     const over = msg.length - MAX_POST_CHARS;
     const cutBody = body.slice(0, Math.max(0, body.length - over - 1)).trimEnd() + "…";
-    msg = `${meta.emoji} ${cutBody}\n\nالمصدر: ${sourceName}\n${meta.hashtag}`;
+    msg = `${meta.emoji} ${cutBody}\n\n${meta.hashtag}`;
   }
   return msg;
 }
