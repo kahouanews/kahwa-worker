@@ -500,7 +500,8 @@ function parseRssItems(xml, feedUrl) {
     }
     const guid = tagContent(b, "guid") || link || title;
     const desc = tagContent(b, "description") || tagContent(b, "summary") || tagContent(b, "content:encoded") || tagContent(b, "content") || "";
-    const item = { title, link, guid, description: desc };
+    const pubDate = tagContent(b, "pubDate") || tagContent(b, "published") || tagContent(b, "updated") || "";
+    const item = { title, link, guid, description: desc, pubDate };
     // Image, when the item carries a usable one — see
     // extractItemImage. Items without one have NO `image` key, so
     // picked.image stays undefined and text-only slots behave
@@ -1114,7 +1115,9 @@ function parseGoDurationMs(v) {
 // because one LLM failed. LLM_START_LEG (a leg id, testing only —
 // leave unset in production) starts the walk at that leg; the
 // order below it is unchanged.
-async function callLLM(env, item) {
+async function callLLM(env, item, opts = {}) {
+  // opts.systemPrompt / opts.bannedCheck: the sports robot passes its
+  // own prompt + goalbot banned rule; slots pass nothing (defaults).
   const overrides = await loadModelOverrides(env);
   if (Object.keys(overrides).length) log("llm_model_override", { overrides });
   const legs = llmLegs(env, overrides);
@@ -1164,14 +1167,14 @@ async function callLLM(env, item) {
 
     let res;
     try {
-      if (leg.kind === "openai") res = await callOpenAIChat(env, leg.endpoint, leg.key, leg.model, item, leg.reasoning);
-      else if (leg.kind === "gemini") res = await callGemini(env, leg.key, leg.model, item);
-      else res = await callWorkersAI(env, leg.model, item, leg.models);
+      if (leg.kind === "openai") res = await callOpenAIChat(env, leg.endpoint, leg.key, leg.model, item, leg.reasoning, opts.systemPrompt, opts.bannedCheck);
+      else if (leg.kind === "gemini") res = await callGemini(env, leg.key, leg.model, item, opts.systemPrompt, opts.bannedCheck);
+      else res = await callWorkersAI(env, leg.model, item, leg.models, opts.systemPrompt, opts.bannedCheck);
     } catch (e) {
       res = { ok: false, status: 0 };
       log("llm_error", { leg: leg.id, reason: String(e?.name || e).slice(0, 80) });
     }
-    if (res.ok && validLlmText(res.text)) {
+    if (res.ok && validLlmText(res.text, opts.bannedCheck)) {
       if (breakers[leg.id]) { delete breakers[leg.id]; dirty = true; }
       if (dirty) await saveBreakers(env, breakers);
       log("llm_ok", { leg: leg.id });
@@ -1207,7 +1210,7 @@ async function callLLM(env, item) {
 // x-ratelimit-remaining-requests header is 0 (the day's request
 // budget is spent — retrying today is pointless); a plain 429 is
 // an RPM/TPM hit and the leg stays eligible after backoff.
-async function callOpenAIChat(env, endpoint, apiKey, model, item, reasoning) {
+async function callOpenAIChat(env, endpoint, apiKey, model, item, reasoning, systemPrompt, bannedCheck) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), LLM_TIMEOUT_MS);
   try {
@@ -1222,7 +1225,7 @@ async function callOpenAIChat(env, endpoint, apiKey, model, item, reasoning) {
       body: JSON.stringify({
         model,
         messages: [
-          { role: "system", content: LLM_SYSTEM_PROMPT },
+          { role: "system", content: systemPrompt || LLM_SYSTEM_PROMPT },
           { role: "user", content: `العنوان: ${item.title}\nالنص: ${firstSentence(item.description, 500)}\nالمصدر: ${item.sourceName}` },
         ],
         max_tokens: 150,
@@ -1243,7 +1246,7 @@ async function callOpenAIChat(env, endpoint, apiKey, model, item, reasoning) {
     }
     const j = await res.json();
     const text = (j?.choices?.[0]?.message?.content || "").trim();
-    return validLlmText(text)
+    return validLlmText(text, bannedCheck)
       ? { ok: true, text }
       : { ok: false, status: 200, invalidText: true };
   } catch {
@@ -1261,7 +1264,7 @@ async function callOpenAIChat(env, endpoint, apiKey, model, item, reasoning) {
 // callOpenAIChat. 429 RESOURCE_EXHAUSTED = daily exhaustion,
 // reset at midnight Pacific. Gemma uses DIRECT AI Studio only —
 // Gemma via OpenRouter is DEAD (0/20 in a 10-day test).
-async function callGemini(env, apiKey, model, item) {
+async function callGemini(env, apiKey, model, item, systemPrompt, bannedCheck) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), LLM_TIMEOUT_MS);
   try {
@@ -1272,7 +1275,7 @@ async function callGemini(env, apiKey, model, item) {
       signal: ctrl.signal,
       headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
       body: JSON.stringify({
-        contents: [{ parts: [{ text: `${LLM_SYSTEM_PROMPT}\n\nالعنوان: ${item.title}\nالنص: ${firstSentence(item.description, 500)}\nالمصدر: ${item.sourceName}` }] }],
+        contents: [{ parts: [{ text: `${systemPrompt || LLM_SYSTEM_PROMPT}\n\nالعنوان: ${item.title}\nالنص: ${firstSentence(item.description, 500)}\nالمصدر: ${item.sourceName}` }] }],
         generationConfig: { maxOutputTokens: 150, temperature: 0.3 },
       }),
     });
@@ -1283,7 +1286,7 @@ async function callGemini(env, apiKey, model, item) {
     }
     const j = await res.json();
     const text = (j?.candidates?.[0]?.content?.parts?.map((p) => p.text || "").join("") || "").trim();
-    return validLlmText(text)
+    return validLlmText(text, bannedCheck)
       ? { ok: true, text }
       : { ok: false, status: 200, invalidText: true };
   } catch {
@@ -1312,19 +1315,19 @@ function workersAIText(out) {
 // In-leg fallbacks (2026-11-18): `fallbacks` is tried in order after
 // the primary model; daily exhaustion is shared across all models in
 // the same free pool, so the first such error stops the loop.
-async function callWorkersAI(env, model, item, fallbacks) {
+async function callWorkersAI(env, model, item, fallbacks, systemPrompt, bannedCheck) {
   let last = { ok: false, status: 0 };
   for (const m of [model, ...(fallbacks || [])]) {
     try {
       const out = await env.AI.run(m, {
         messages: [
-          { role: "system", content: LLM_SYSTEM_PROMPT },
+          { role: "system", content: systemPrompt || LLM_SYSTEM_PROMPT },
           { role: "user", content: `العنوان: ${item.title}\nالنص: ${firstSentence(item.description, 500)}\nالمصدر: ${item.sourceName}` },
         ],
         max_tokens: 150,
       });
       const text = workersAIText(out);
-      if (validLlmText(text)) return { ok: true, text };
+      if (validLlmText(text, bannedCheck)) return { ok: true, text };
       last = { ok: false, status: 200, invalidText: true };
     } catch (e) {
       const msg = String(e?.message || e);
@@ -1737,10 +1740,12 @@ async function callLLMChat(env, messages, opts) {
 }
 
 
-function validLlmText(t) {
+function validLlmText(t, bannedCheck) {
   // Short, real text, no banned words, no hallucinated link/CTA.
+  // bannedCheck defaults to the news rule; the sports robot passes
+  // its own (goalbot) rule so Morocco/Algeria stories keep their LLM draft.
   if (!t || t.length < 40 || t.length > 600) return false;
-  if (containsBanned(t)) return false;
+  if ((bannedCheck || containsBanned)(t)) return false;
   if (/https?:\/\//i.test(t)) return false;
   if (/ما رأيكم|شارك|تفاعل|اضغط|اشترك/i.test(t)) return false;
   return true;
@@ -3190,6 +3195,18 @@ async function pickFreshItem(env, page, date, extraSeen = new Set()) {
   return { picked: null, reason: "no fresh clean item", seen, feedsChecked: feeds.length };
 }
 
+// --- Haya HC pinger (Hermes T2, radical-2 2026-11-19) ---
+// Ping key for haya-0800 (not a secret): 2f5c74cde011967010ad4824ea575c808ce69bf4
+// Prefer env.HAYA_HC_CHECK_UUID (plain var in wrangler.toml); fall back to the literal.
+// Best-effort: a ping failure never fails the slot.
+async function hcPingHaya(env, ok, detail) {
+  const uuid = env.HAYA_HC_CHECK_UUID || "2f5c74cde011967010ad4824ea575c808ce69bf4";
+  const url = ok ? `https://hc-ping.com/${uuid}` : `https://hc-ping.com/${uuid}/fail`;
+  try {
+    await fetch(url, { method: "POST", body: ok ? undefined : String(detail || "slot failed").slice(0, 200),
+      headers: { "User-Agent": "kahwa-worker/1.0" }, signal: AbortSignal.timeout(8000) });
+  } catch { /* ping is best-effort; never fail the slot on a ping error */ }
+}
 // Build the text for a picked item and publish it (or dry-run it),
 // recording the outcome under recordKey (a slot key or a burst key).
 // Claim-before-post + fail-closed on claim failure, exactly like
@@ -3205,10 +3222,10 @@ async function postPickedItem(env, page, date, picked, seen, recordKey, base, at
   const live = isLive(env);
 
   // Text: LLM first, template fallback. Never fail the post.
-  const llmText = await callLLM(env, picked);
+  const llmText = await callLLM(env, picked, opts);
   const body = llmText || templateText(picked);
   const message = buildMessage(category, picked.title, body, picked.sourceName);
-  if (containsBanned(message)) {
+  if ((opts.bannedCheck || containsBanned)(message)) {
     // Defence in depth: even a filtered item + LLM text is re-checked.
     await env.KAHWA_STATE.put(recordKey, JSON.stringify({ page, status: "failed", leg: "worker", attempts: attempt, updated_utc: now }), { expirationTtl: KV_TTL_SLOT_S }).catch(() => {});
     log("slot_failed", { ...base, reason: "built message tripped content filter" });
@@ -3273,6 +3290,11 @@ async function postPickedItem(env, page, date, picked, seen, recordKey, base, at
   // with no further scheduler change (gated by VOHO_TEST_ENABLED +
   // PUBLISHING_ENABLED + DRY_RUN as always).
   const fb = await publishViaScheduler(env, page, category, message, picked.hash, picked.image || undefined);
+  // Haya HC pinger (Hermes T2, radical-2 2026-11-19): ping haya-0800 on the
+  // 08:00 Algiers slot only (base.slot === 1; burst calls pass slot:"burst"
+  // and are excluded). Best-effort; unreachable while publishing is OFF
+  // (dry-run early return), so this changes zero live behaviour today.
+  if (page === "haya" && base && base.slot === 1) await hcPingHaya(env, fb.ok, fb.code || fb.reason);
   if (!fb.ok) {
     if (fb.isBlock) {
       await env.KAHWA_STATE.put("kahwa:fb_block", JSON.stringify({ reason: "error 368", until: now + KV_TTL_FB_BLOCK_S * 1000 }), { expirationTtl: KV_TTL_FB_BLOCK_S }).catch(() => {});
@@ -3747,12 +3769,170 @@ async function sweepRecover(env, date, jobs) {
   }
 }
 
+
+// ------------------------------------------------------------------
+// BREAKING SPORTS ROBOT (2026-11-19, owner order: beat the big
+// channels on sports breaking news). SPORTS ONLY — no news/tech.
+// The goalbot already covers live match events (goals, standings,
+// rankings); this covers everything AROUND the matches: transfers,
+// injuries, line-ups, results, tournaments (AFCON), club news.
+//
+// How it wins (honest): it does NOT beat Reuters/AP on the wire.
+// It wins by (1) polling every 5 min instead of the hourly slots,
+// (2) drafting in Arabic the moment a story appears on a fast feed,
+// while the Arabic desks of the big channels still translate, and
+// (3) using Google News RSS as the backbone — GN surfaced a story
+// 0-1 min after publication in the 19 Nov probe, while the native
+// sports RSS feeds (BBC Sport, Guardian) timed out from the VM.
+// Where it cannot win: stories that break ONLY on X, or on a wire
+// the robot cannot poll free (Reuters/AP), or on Al Jazeera Arabic
+// native (times out from the VM; covered only via GN).
+//
+// Cadence: wrangler cron "*/5 * * * *" (Cloudflare free allows
+// 1-min crons). Detection latency = poll interval (avg 2.5 min,
+// max 5) + feed fetch (~1-8 s) + LLM draft (~2-10 s) + publish
+// leg (~1-5 s). Feed rotation keeps the tick at the slot's cost:
+// the Google News backbone is polled every tick; the three native
+// feeds rotate one per tick (each every 15 min).
+// Caps: at most BREAKING_MAX_PER_DAY breaking posts/day, day
+// window 07:00-22:00 UTC (same as slots). Kill switch:
+// BREAKING_ENABLED="true" (plain var, default false) AND the
+// master publishing switch (PUBLISHING_ENABLED + DRY_RUN).
+// Content rule (SPORTS): the GOALBOT rule — only Israel + UAE
+// are banned. Morocco and Algeria MUST be nameable: AFCON
+// coverage without them is impossible, and the goalbot already
+// posts their standings live. This deliberately diverges from the
+// worker's news rule (HANDOVER §3); it is the sports rule.
+// Dedupe: the day's shared seen set (kahwa:seen:<date>) — a story
+// posted by a slot is never re-posted by breaking and vice versa.
+// Record keys: brk:sports:<date>:<hash> (same value shape as slot
+// keys). Single-source is enough for breaking — speed beats
+// corroboration; the feed list admits reputable outlets only.
+// ------------------------------------------------------------------
+const BREAKING_FEEDS_GN = { name: "أخبار جوجل — كرة القدم", url: "https://news.google.com/rss/search?q=when:24h+%D9%83%D8%B1%D8%A9+%D8%A7%D9%84%D9%82%D8%AF%D9%85&hl=ar&gl=EG&ceid=EG:ar", type: "rss" };
+const BREAKING_FEEDS_NATIVE = [
+  { name: "بي بي سي سبورت — كرة القدم", url: "https://feeds.bbci.co.uk/sport/football/rss.xml", type: "rss" },
+  { name: "الغارديان — كرة القدم", url: "https://www.theguardian.com/football/rss", type: "rss" },
+  { name: "أخبار جوجل — رياضة الجزيرة", url: "https://news.google.com/rss/search?q=when:24h+site:aljazeera.net/sport&hl=ar&gl=EG&ceid=EG:ar", type: "rss" },
+];
+const BREAKING_MAX_AGE_MIN = 30;
+const BREAKING_MAX_PER_DAY = 5;
+const BREAKING_DAY_START_UTC = 7;
+const BREAKING_DAY_END_UTC = 22;
+const BREAKING_COUNT_KEY = (date) => `brk:count:sports:${date}`;
+const BREAKING_RECORD_KEY = (date, hash) => `brk:sports:${date}:${hash}`;
+
+// Sports content rule (goalbot rule): only Israel + UAE banned.
+const SPORTS_BANNED_NAMES = ["uae", "الإمارات", "الامارات", "israel", "إسرائيل", "اسرائيل"];
+const SPORTS_BANNED_CURRENCIES = ["ILS", "AED"];
+const SPORTS_BANNED = [...SPORTS_BANNED_NAMES, ...SPORTS_BANNED_CURRENCIES, ...GORE_WORDS];
+function containsBannedSports(text) {
+  const t = String(text || "").toLowerCase();
+  return SPORTS_BANNED.some((w) => t.includes(w.toLowerCase()));
+}
+const LLM_SYSTEM_PROMPT_SPORTS =
+  "أنت محرر أخبار رياضية عربي. لخّص الخبر التالي في جملتين قصيرتين بالعربية الفصحى المبسطة، " +
+  "بدون رأي شخصي، بدون أسئلة للجمهور، بدون دعوة للتفاعل، بدون روابط، " +
+  "وبدون ذكر إسرائيل أو الإمارات، وبدون أي عملة من هذه: ILS AED. " +
+  "اكتب الخلاصة فقط، لا تضف عنواناً ولا مقدمة.";
+
+// Google News RSS titles append " - <source>"; the post already
+// attributes the source in "المصدر:", so strip a trailing suffix
+// that matches the source name. Only strips an exact match.
+function cleanBreakingTitle(title, sourceName) {
+  const t = String(title || "").trim();
+  const s = String(sourceName || "").trim();
+  if (!t || !s) return t;
+  const suffix = " - " + s;
+  if (t.toLowerCase().endsWith(suffix.toLowerCase())) return t.slice(0, t.length - suffix.length).trim();
+  return t;
+}
+
+function breakingAgeMin(item, nowMs) {
+  const raw = String(item.pubDate || "").trim();
+  if (!raw) return Infinity;
+  const ms = Date.parse(raw);
+  if (!Number.isFinite(ms)) return Infinity;
+  return (nowMs - ms) / 60000;
+}
+
+// Pick the freshest breaking sports item: published within
+// BREAKING_MAX_AGE_MIN, unseen today, sports-clean. Returns
+// {picked, seen} or {picked: null, reason, seen}.
+async function pickBreakingItem(env, date, nowMs) {
+  const minute = new Date(nowMs).getUTCMinutes();
+  const feeds = [BREAKING_FEEDS_GN, BREAKING_FEEDS_NATIVE[Math.floor(minute / 5) % BREAKING_FEEDS_NATIVE.length]];
+  let candidates = [];
+  for (const feed of feeds) {
+    const items = await fetchFeed(feed);
+    for (const it of items) candidates.push({ ...it, sourceName: feed.name });
+  }
+  // Newest first (breaking = freshest, not first-unseen).
+  candidates.sort((a, b) => breakingAgeMin(a, nowMs) - breakingAgeMin(b, nowMs));
+  const seenRaw = await env.KAHWA_STATE.get(seenKey(date)).catch(() => null);
+  const seen = new Set(seenRaw ? JSON.parse(seenRaw) : []);
+  for (const it of candidates) {
+    const age = breakingAgeMin(it, nowMs);
+    if (age > BREAKING_MAX_AGE_MIN) continue;
+    const hash = fnv1a((it.guid || it.link || it.title).trim());
+    if (seen.has(hash)) continue;
+    if (containsBannedSports(it.title + " " + it.description)) continue;
+    const title = cleanBreakingTitle(it.title, it.sourceName);
+    return { picked: { ...it, title, hash }, seen };
+  }
+  return { picked: null, reason: "no fresh clean breaking item", seen };
+}
+
+async function runBreaking(env) {
+  const nowMs = Date.now();
+  const now = new Date(nowMs);
+  const date = algiersDate(now);
+  const base = { breaking: true, at_utc: now.toISOString() };
+  if ((env.BREAKING_ENABLED || "false") !== "true") {
+    log("breaking_skip", { ...base, reason: "BREAKING_ENABLED off" });
+    return { ok: false, reason: "breaking disabled" };
+  }
+  const hourUtc = now.getUTCHours();
+  if (hourUtc < BREAKING_DAY_START_UTC || hourUtc >= BREAKING_DAY_END_UTC) {
+    log("breaking_skip", { ...base, reason: "outside day window" });
+    return { ok: false, reason: "outside day window" };
+  }
+  const countRaw = await env.KAHWA_STATE.get(BREAKING_COUNT_KEY(date)).catch(() => null);
+  const count = Number(countRaw || 0);
+  if (count >= BREAKING_MAX_PER_DAY) {
+    log("breaking_skip", { ...base, reason: "daily cap reached", count });
+    return { ok: false, reason: "daily cap reached" };
+  }
+  const { picked, seen } = await pickBreakingItem(env, date, nowMs);
+  if (!picked) {
+    log("breaking_none", base);
+    return { ok: false, reason: "no fresh breaking item" };
+  }
+  const recordKey = BREAKING_RECORD_KEY(date, picked.hash);
+  const res = await postPickedItem(env, "sports", date, picked, seen, recordKey,
+    { ...base, story_hash: picked.hash }, 1,
+    { systemPrompt: LLM_SYSTEM_PROMPT_SPORTS, bannedCheck: containsBannedSports });
+  if (res.ok && res.reason !== "dry-run") {
+    await env.KAHWA_STATE.put(BREAKING_COUNT_KEY(date), String(count + 1), { expirationTtl: KV_TTL_SEEN_S }).catch(() => {});
+  }
+  return res;
+}
+
 export default {
   async scheduled(controller, env, ctx) {
     const t = new Date(controller.scheduledTime);
     const hour = t.getUTCHours();
     const minute = t.getUTCMinutes();
     try {
+      // BREAKING (sports robot): the 5-minute cron runs the breaking
+      // sweep only; the hourly cron keeps the slot routing below.
+      // controller.cron is the trigger expression — the :30 firing of
+      // the 5-min cron is a DIFFERENT invocation from the hourly cron,
+      // so they never collide.
+      if (controller.cron === "*/5 * * * *") {
+        await runBreaking(env);
+        return;
+      }
       if (minute === 30 && hour === 5) {
         await healthCheck(env);
       } else if (minute === 30 && hour >= 7 && hour <= 22) {
