@@ -32,6 +32,7 @@ PUBLISHING_ENABLED = "false"   # master kill switch: "true" only when the owner 
 DRY_RUN = "true"               # "true" = log what would be posted, post nothing (even if publishing is on)
 WORKER_ENABLED = "true"        # "false" = Worker does nothing at all (second kill switch)
 HAYA_POST_ENABLED = "true"    # "false" = Haya (tech) slots are CHECK-ONLY: the Worker never posts for Haya (GLUE.md §1.2 — no verified Haya publish step). Flip to "true" only when a Haya publish step is confirmed and the owner approves.
+HAYA_HC_CHECK_UUID = "2f5c74cde011967010ad4824ea575c808ce69bf4"  # Hermes T2 (radical-2 2026-11-19): Healthchecks ping key for haya-0800 — NOT a secret; plain var so the Worker can ping it. Keep in sync with the literal fallback in hcPingHaya (worker.js).
 
 # CAPACITY (vs schedule — see worker.js CAPACITY note):
 # The scheduled rate is 12 slots/day per page (8 full posts via
@@ -123,6 +124,8 @@ HERMOSO_TEST_ENABLED = "false"
 # are wired (see worker.js callStatus200/callAmpli + the page guards).
 VOHO_API_BASE = "https://studio.voholabs.com/api/public/v1"
 VOHO_CHANNEL_ID_HAYA = "cmw73lbhw054eroivq6270uw0"
+VOHO_CHANNEL_ID_NEWS = "cmwgp0p65073zlmaujcd2qopp"  # Voholabs channel for Kahwa News — set live 2026-11-19 (sweep #2 publishing-legs repair); plain var, not a secret.
+VOHO_CHANNEL_ID_SPORTS = "cmwgp6afx0743lmau7nud1ns7"  # Voholabs channel for Kahwa Sports — set live 2026-11-19 (sweep #2 publishing-legs repair); plain var, not a secret.
 WOOP_TEST_ENABLED = "true"
 WOOPSOCIAL_ACCOUNT_ID_SPORTS = "193159089465851904"
 WOOPSOCIAL_ACCOUNT_ID_NEWS = "193290403296837632"
@@ -153,7 +156,6 @@ LLM_WORKERS_AI_MODEL = "@cf/openai/gpt-oss-120b"
 # Gemini 3.8 Flash is NOT a leg (20 RPD — fails outright at 300/day).
 LLM_GEMINI_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models"
 LLM_GEMINI_FLASHLITE_MODEL = "gemini-3.5-flash-lite"
-LLM_GEMINI_GEMMA_MODEL = "gemma-4-31b-it"
 # NVIDIA NIM (rank 2, EXISTING connected leg — NOT a candidate):
 # secret NVIDIA_API_KEY already exists in ALL THREE repos and the
 # NIM lane is wired into the project's lane_proxy.py (nvidia-ds,
@@ -195,7 +197,6 @@ LLM_NIM_MODEL = "deepseek-ai/deepseek-v4.1-flash"
 # expires 2026-12-01. NOTE 2026-11-17: LLM_LLM7_MODEL var removed
 # (binding slot freed); the leg uses its hardcoded empty model
 # default, so it is skipped.
-LLM_LLM7_ENDPOINT = "https://api.llm7.io/v1/chat/completions"
 # OVH (rank 11, TEST-FIRST): keyless, 2 RPM anonymous. Model switched
 # 2026-11-10 (LLM revive): Qwen3.5-397B-A17B is a reasoning model that
 # returns no content within the 30 s per-leg timeout (verified live);
