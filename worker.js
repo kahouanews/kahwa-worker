@@ -3987,11 +3987,13 @@ async function sweepRecover(env, date, jobs) {
 // default false) AND the master publishing switch
 // (PUBLISHING_ENABLED + DRY_RUN).
 // Budget (cap-exhaustion fix, owner 19 Nov 2026): the day is split
-// into four 6-hour UTC blocks (00-06, 06-12, 12-18, 18-24), each
-// with BREAKING_BLOCK_SLOTS (2) ordinary slots, plus
-// BREAKING_FLEX_BASE (2) shared flex slots that grow with the
-// unspent slots of earlier blocks (rollover) — so a morning burst
-// can never spend the night's slots. A MAJOR story (score >=
+// into four 6-hour UTC blocks (00-06, 06-12, 12-18, 18-24) with
+// WEIGHTED ordinary slots (owner 19 Nov 2026 — most breaking news
+// happens in the day, the night is quiet): deep night 1, morning
+// 3, afternoon 3, evening 2 (BREAKING_BLOCK_SLOTS = [1,3,3,2]),
+// plus BREAKING_FLEX_BASE (1) shared flex slot that grows with
+// the unspent slots of earlier blocks (rollover) — so a morning
+// burst can never spend the night's slots. A MAJOR story (score >=
 // BREAKING_MAJOR_MIN_SCORE, 75) bypasses block/flex/daily and is
 // governed only by its own small cap (BREAKING_MAJOR_MAX_PER_DAY,
 // 3/day). The old single daily counter (brk:count:sports:<date>)
@@ -4042,16 +4044,20 @@ const BREAKING_MAX_PER_DAY = 10; // owner 19 Nov 2026 (was 5)
 // clock — the old BREAKING_DAY_START_UTC / BREAKING_DAY_END_UTC
 // constants are removed, not just unused.
 // Budget (cap-exhaustion fix, owner 19 Nov 2026): the day is split
-// into four 6-hour UTC blocks. Each block has BREAKING_BLOCK_SLOTS
-// ordinary slots; BREAKING_FLEX_BASE shared flex slots grow with
-// the unspent slots of earlier blocks (rollover, capped by the
-// daily total). A MAJOR story (score >= BREAKING_MAJOR_MIN_SCORE)
+// into four 6-hour UTC blocks with WEIGHTED ordinary slots (owner
+// 19 Nov 2026 — most breaking news happens in the day, the night
+// is quiet): B0 deep night (00-06 UTC) 1, B1 morning (06-12) 3,
+// B2 afternoon (12-18) 3, B3 evening (18-24) 2 — 9 block slots +
+// BREAKING_FLEX_BASE (1) shared flex slot = 10 ordinary/day,
+// unchanged. BREAKING_FLEX_BASE shared flex slots grow with the
+// unspent slots of earlier blocks (rollover, capped by the daily
+// total). A MAJOR story (score >= BREAKING_MAJOR_MIN_SCORE)
 // bypasses block/flex/daily and has its own small daily cap.
 // Counts live in the existing KAHWA_STATE KV namespace — no new
 // var, no new secret, no wrangler.toml change.
 const BREAKING_BLOCK_HOURS = 6;
-const BREAKING_BLOCK_SLOTS = 2;
-const BREAKING_FLEX_BASE = 2;
+const BREAKING_BLOCK_SLOTS = [1, 3, 3, 2];
+const BREAKING_FLEX_BASE = 1;
 const BREAKING_MAJOR_MIN_SCORE = 75;
 const BREAKING_MAJOR_MAX_PER_DAY = 3;
 const BREAKING_BLOCK_COUNT_KEY = (date, block) => `brk:count:sports:${date}:b${block}`;
@@ -4319,7 +4325,7 @@ async function breakingBudget(env, date, block) {
   const flex = Number(raws[4] || 0);
   const major = Number(raws[5] || 0);
   const ordinaryTotal = blocks.reduce((a, b) => a + b, 0) + flex;
-  const unspentPast = blocks.slice(0, block).reduce((a, c) => a + Math.max(0, BREAKING_BLOCK_SLOTS - c), 0);
+  const unspentPast = blocks.slice(0, block).reduce((a, c, i) => a + Math.max(0, BREAKING_BLOCK_SLOTS[i] - c), 0);
   const flexCap = BREAKING_FLEX_BASE + unspentPast;
   return { blocks, flex, major, ordinaryTotal, flexCap, block };
 }
@@ -4330,7 +4336,7 @@ async function breakingBudget(env, date, block) {
 // daily total backstop). Returns "block" | "flex" | "major" | null.
 function breakingLaneFor(score, budget) {
   if (score >= BREAKING_MAJOR_MIN_SCORE && budget.major < BREAKING_MAJOR_MAX_PER_DAY) return "major";
-  if (budget.blocks[budget.block] < BREAKING_BLOCK_SLOTS) return "block";
+  if (budget.blocks[budget.block] < BREAKING_BLOCK_SLOTS[budget.block]) return "block";
   if (budget.flex < budget.flexCap && budget.ordinaryTotal < BREAKING_MAX_PER_DAY) return "flex";
   return null;
 }
