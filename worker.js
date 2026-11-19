@@ -213,6 +213,21 @@ const CATEGORY_META = {
 //                                  text posts today for the page
 //                                  (the DAILY_TEXT_CAP_PER_PAGE
 //                                  guardrail; see runBurst).
+//   desk:<idempotency_key>         JSON {page, date, desk, status, ...}
+//                                  — one record per DESK post
+//                                  (POST /desk-post), same value shape
+//                                  as a slot key. The key is the
+//                                  caller's idempotency_key
+//                                  (desk_publish.idempotency_key:
+//                                  "desk-" + 20 hex). A retry with the
+//                                  same key NEVER posts twice.
+//   kahwa:desk-count:<page>:<YYYY-MM-DD>  plain integer string —
+//                                  desk posts today for the page
+//                                  (the DESK_MAX_PER_DAY guardrail;
+//                                  see runDeskPost). Desks are at most
+//                                  6 stories per edition and the US
+//                                  daily + CN 3x/week editions can
+//                                  coincide, so the default is 12.
 //   kahwa:fb_block                 JSON {reason, until} — set when
 //                                  Facebook returns error 368.
 //                                  TTL 48 h. While present, no post.
@@ -1783,7 +1798,7 @@ function buildMessage(category, headline, body, sourceName) {
 // Error 368 (spam block) -> set the 48 h KV block flag, HANDOVER §3.
 // ------------------------------------------------------------------
 
-async function postToFacebook(env, category, message) {
+async function postToFacebook(env, category, message, link) {
   const meta = CATEGORY_META[category];
   const pageId = env[meta.pageIdVar];
   const token = env[meta.tokenVar];
@@ -1792,11 +1807,16 @@ async function postToFacebook(env, category, message) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
   try {
+    // `link` is optional (slot/burst posts pass none). Desk posts
+    // pass the primary official source URL: Facebook attaches it as
+    // the link preview (P12-followup 2026-11-18, POST /desk-post).
+    const params = new URLSearchParams({ message, access_token: token });
+    if (link) params.set("link", link);
     const res = await fetch(`https://graph.facebook.com/${version}/${pageId}/feed`, {
       method: "POST",
       signal: ctrl.signal,
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams({ message, access_token: token }),
+      body: params,
     });
     const j = await res.json().catch(() => null);
     if (!res.ok || !j?.id) {
@@ -3347,6 +3367,59 @@ async function getDailyTextCount(env, page, date) {
   return Number.isFinite(n) && n >= 0 ? n : 0;
 }
 
+// ------------------------------------------------------------------
+// DESK posts — POST /desk-post (P12-followup 2026-11-18).
+// One staged desk story (newsroom desk_publish.py) becomes one
+// Facebook LINK post on the News page: Arabic message + the primary
+// official source URL as the link attachment. Desks are a News
+// programme only (page is always "news"); the endpoint refuses any
+// other page rather than silently posting elsewhere.
+// ------------------------------------------------------------------
+const deskKey = (idempotencyKey) => `desk:${idempotencyKey}`;
+const deskCountKey = (page, date) => `kahwa:desk-count:${page}:${date}`;
+
+function deskMaxPerDay(env) {
+  // Default 12: one US edition (3–6 stories) + one CN edition
+  // (3–6 stories) can land on the same day (Mon/Wed/Fri). The
+  // owner raises it deliberately, with measurement — same rule as
+  // DAILY_TEXT_CAP_PER_PAGE.
+  const v = parseInt(env.DESK_MAX_PER_DAY || "12", 10);
+  return Number.isFinite(v) && v >= 0 ? v : 12;
+}
+
+async function getDeskCount(env, page, date) {
+  const raw = await env.KAHWA_STATE.get(deskCountKey(page, date)).catch(() => null);
+  const n = parseInt(raw || "0", 10);
+  return Number.isFinite(n) && n >= 0 ? n : 0;
+}
+
+function deskLinkHostOk(link) {
+  // The link MUST be an official source: desk stories always carry
+  // >= 1 official source (desk_publish enforces it), and official
+  // desk sources are .gov (US) or .gov.cn (CN), plus the two
+  // non-.gov.cn Chinese official hosts (cma.cn, ceic.ac.cn).
+  // Anything else — a wire, a blog, a shortener — is refused.
+  let host = "";
+  try { host = new URL(link).hostname.toLowerCase(); } catch { return false; }
+  return host.endsWith(".gov") || host.endsWith(".gov.cn") || host === "cma.cn" || host === "ceic.ac.cn";
+}
+
+function deskMessageOk(message) {
+  // Guard parity with the slot path (containsBanned) + the
+  // Arabic-only rule: a desk message is Arabic prose. The rendered
+  // message embeds the official source URL (desk_publish format
+  // "... — <url>"), so URLs are stripped BEFORE the Latin check —
+  // a Latin word OUTSIDE a URL is still rejected, exactly like the
+  // caption guard that blocked the FIFA sweep post (fix32 P1).
+  // Returns { ok: true } or { ok: false, error }.
+  const text = (message || "").replace(/https?:\/\/\S+/g, " ");
+  if (/[A-Za-z]/.test(text)) return { ok: false, error: "message must be Arabic-only (Latin letters outside the source URL are not allowed)" };
+  const arabic = (text.match(/[\u0621-\u064A]/g) || []).length;
+  if (arabic < 20) return { ok: false, error: "message must contain at least 20 Arabic letters" };
+  if (containsBanned(message)) return { ok: false, error: "message tripped content filter" };
+  return { ok: true };
+}
+
 async function runBurst(env, page, date, planned) {
   // Runs AFTER the /burst response (ctx.waitUntil). Posts up to
   // `planned` fresh text posts for the page, then STOPS at the first
@@ -3409,6 +3482,73 @@ async function runBurst(env, page, date, planned) {
   }
   log("burst_done", { ...base, posted, planned });
   return { posted, reason: posted === planned ? "complete" : "stopped early" };
+}
+
+async function runDeskPost(env, page, date, desk, message, link, idemKey, editionDate, storyId) {
+  // One desk story -> one Facebook link post. Synchronous (unlike
+  // runBurst): the caller is the desks workflow and needs the
+  // post_id back to verify the post. Guard order mirrors the slot
+  // path: kill switches first, then the cap, then dry-run, then
+  // claim-before-post with fail-closed on claim failure. The desk
+  // counter is a guardrail like the burst cap (overshoot of 1–2 on
+  // a concurrent race is accepted; the hard dedup is the desk: key).
+  // Returns { http, body } — the route returns it verbatim.
+  const base = { page, date, desk, idempotency_key: idemKey };
+  const now = Date.now();
+  const recordKey = deskKey(idemKey);
+
+  const kill = await checkKillSwitches(env);
+  if (!kill.ok) {
+    log("desk_blocked", { ...base, reason: kill.reason });
+    return { http: 503, body: { page, date, status: "blocked", reason: kill.reason, idempotency_key: idemKey } };
+  }
+  const cap = deskMaxPerDay(env);
+  const count = await getDeskCount(env, page, date);
+  if (count >= cap) {
+    log("desk_cap", { ...base, cap, posted_today: count });
+    return { http: 200, body: { page, date, status: "cap-reached", cap, posted_today: count, idempotency_key: idemKey } };
+  }
+
+  const live = isLive(env);
+  const record = (status, extra = {}) => ({
+    page, date, desk, status, leg: "desk-post",
+    edition_date: editionDate || null, story_id: storyId || null,
+    updated_utc: now, ...extra,
+  });
+  if (!live) {
+    // Publishing OFF (default) or DRY_RUN: log only, post nothing.
+    // Mirror postPickedItem: record dry-run-done so a retry is
+    // recognised, but do NOT touch the desk counter — nothing posted.
+    await env.KAHWA_STATE.put(recordKey, JSON.stringify(record("dry-run-done")), { expirationTtl: KV_TTL_SLOT_S }).catch(() => {});
+    log("desk_dry_run", { ...base, cap, posted_today: count });
+    return { http: 200, body: { page, date, status: "dry-run", cap, posted_today: count, idempotency_key: idemKey } };
+  }
+
+  // Live: claim BEFORE posting (so a concurrent caller sees it),
+  // then post, then mark done + bump the counter. If the claim
+  // write fails, FAIL CLOSED: post nothing.
+  try {
+    await env.KAHWA_STATE.put(recordKey, JSON.stringify(record("claimed")), { expirationTtl: KV_TTL_SLOT_S });
+  } catch {
+    log("desk_abort", { ...base, reason: "KV claim write failed, failing closed" });
+    return { http: 502, body: { page, date, status: "failed", reason: "KV claim failed", idempotency_key: idemKey } };
+  }
+  const category = pageToCategory(page);
+  const fb = await postToFacebook(env, category, message, link);
+  if (!fb.ok) {
+    if (fb.isBlock) {
+      await env.KAHWA_STATE.put("kahwa:fb_block", JSON.stringify({ reason: "error 368", until: now + KV_TTL_FB_BLOCK_S * 1000 }), { expirationTtl: KV_TTL_FB_BLOCK_S }).catch(() => {});
+      log("fb_block_set", { ...base, code: fb.code });
+    }
+    await env.KAHWA_STATE.put(recordKey, JSON.stringify(record("failed")), { expirationTtl: KV_TTL_SLOT_S }).catch(() => {});
+    log("desk_failed", { ...base, code: fb.code || fb.reason, detail: fb.detail });
+    return { http: 502, body: { page, date, status: "failed", code: fb.code || fb.reason, detail: fb.detail, idempotency_key: idemKey } };
+  }
+  await env.KAHWA_STATE.put(recordKey, JSON.stringify(record("done", { post_id: fb.postId })), { expirationTtl: KV_TTL_SLOT_S }).catch(() => {});
+  const fresh = await getDeskCount(env, page, date);
+  await env.KAHWA_STATE.put(deskCountKey(page, date), String(Math.max(fresh, count + 1)), { expirationTtl: KV_TTL_SLOT_S }).catch(() => {});
+  log("desk_posted", { ...base, postId: fb.postId });
+  return { http: 200, body: { page, date, status: "posted", post_id: fb.postId, idempotency_key: idemKey } };
 }
 
 // ------------------------------------------------------------------
@@ -3588,6 +3728,10 @@ async function healthCheck(env) {
 //   POST /burst      — capacity leg: post up to BURST_MAX_PER_CALL
 //                      fresh text posts for one page, under the daily
 //                      cap DAILY_TEXT_CAP_PER_PAGE (see "Capacity" below)
+//   POST /desk-post  — desks leg: post ONE staged desk story
+//                      (Arabic message + official source link) to
+//                      the News page, under the daily cap
+//                      DESK_MAX_PER_DAY, deduped by idempotency_key
 //   POST /run        — manual slot run (deploy test / recovery)
 // Every endpoint answers within 5 s; slow work (LLM, Facebook,
 // CircleCI re-fire) runs after the response via ctx.waitUntil().
@@ -3998,6 +4142,54 @@ export default {
       }
       ctx.waitUntil(runBurst(env, page, date, planned));
       return Response.json({ page, date, status: "burst-started", cap, posted_today: count, requested: wanted, planned });
+    }
+
+    // --- POST /desk-post: desks leg (GLUE.md §3.1; P12-followup 2026-11-18) ---
+    // Posts ONE staged desk story to the News page as a link post:
+    // {page:"news", message, link, idempotency_key, desk?, date?,
+    //  edition_date?, story_id?}. The caller is the desks workflow
+    // (newsroom desk_publish.py stages the drafts); the worker is
+    // the only path from a draft to Facebook. Guards, in order:
+    // glueAuth -> field validation (400) -> already-posted short-
+    // circuit (same idempotency_key never posts twice) -> kill
+    // switches + daily desk cap (runDeskPost) -> dry-run record
+    // while publishing is OFF -> claim-before-post, fail closed.
+    // The message must be Arabic-only (URLs stripped first — the
+    // desk format embeds the source URL in the message; a Latin
+    // word outside a URL is rejected) and the link must be an
+    // official .gov / .gov.cn host. Synchronous: the caller needs
+    // the post_id back (like POST /run and /chat, unlike /burst).
+    if (request.method === "POST" && url.pathname === "/desk-post") {
+      const auth = glueAuth(request, env);
+      if (!auth.ok) return Response.json({ ok: false, error: auth.error }, { status: auth.status });
+      const body = await request.json().catch(() => null);
+      if (!body || typeof body !== "object") return Response.json({ ok: false, error: "invalid JSON body" }, { status: 400 });
+      const page = typeof body.page === "string" ? body.page.toLowerCase() : "";
+      const date = typeof body.date === "string" ? body.date : algiersDate(new Date());
+      const desk = typeof body.desk === "string" ? body.desk.toLowerCase() : "";
+      const message = typeof body.message === "string" ? body.message : "";
+      const link = typeof body.link === "string" ? body.link : "";
+      const idemKey = typeof body.idempotency_key === "string" ? body.idempotency_key : "";
+      const editionDate = typeof body.edition_date === "string" ? body.edition_date : "";
+      const storyId = typeof body.story_id === "string" ? body.story_id : "";
+      if (page !== "news") return Response.json({ ok: false, error: "page must be news (desks are a News programme)" }, { status: 400 });
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return Response.json({ ok: false, error: "date must be YYYY-MM-DD" }, { status: 400 });
+      if (desk !== "" && desk !== "us" && desk !== "cn") return Response.json({ ok: false, error: "desk must be us|cn" }, { status: 400 });
+      if (editionDate !== "" && !/^\d{4}-\d{2}-\d{2}$/.test(editionDate)) return Response.json({ ok: false, error: "edition_date must be YYYY-MM-DD" }, { status: 400 });
+      if (!message.trim() || message.length > 4000) return Response.json({ ok: false, error: "message must be a non-empty string of at most 4000 characters" }, { status: 400 });
+      const msgOk = deskMessageOk(message);
+      if (!msgOk.ok) return Response.json({ ok: false, error: msgOk.error }, { status: 400 });
+      if (!link.startsWith("https://") || link.length > 2048 || !deskLinkHostOk(link)) return Response.json({ ok: false, error: "link must be an https URL on an official .gov / .gov.cn host" }, { status: 400 });
+      if (!/^desk-[0-9a-f]{20}$/.test(idemKey)) return Response.json({ ok: false, error: "idempotency_key must match desk-<20 hex> (desk_publish.idempotency_key)" }, { status: 400 });
+      if (storyId.length > 128) return Response.json({ ok: false, error: "story_id must be at most 128 characters" }, { status: 400 });
+      // Already posted? A retry with the same key returns the
+      // original post_id and posts nothing — even while live.
+      const existing = await env.KAHWA_STATE.get(deskKey(idemKey), "json").catch(() => null);
+      if (existing && existing.status === "done") {
+        return Response.json({ page, date, status: "already-posted", post_id: existing.post_id || null, idempotency_key: idemKey });
+      }
+      const r = await runDeskPost(env, page, date, desk || null, message, link, idemKey, editionDate || null, storyId || null);
+      return Response.json(r.body, { status: r.http });
     }
 
     if (request.method === "POST" && url.pathname === "/run") {
