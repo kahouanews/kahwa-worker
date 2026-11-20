@@ -487,37 +487,104 @@ function attrFromTag(tagText, attr) {
   return m ? m[1] : "";
 }
 
+// BBC ichef / Guardian Guim serving rewrites (fix 2026-11-20,
+// slot-quality): feeds carry small renditions; the same image is
+// served bigger. Returns the rewritten URL + the width scale factor
+// (so the recorded height can be scaled by the same factor).
+function rewriteFeedImageUrl(url) {
+  // BBC ichef: /ace/standard/240/ or /ace/ws/240/ -> /ace/<variant>/1024/.
+  // Verified live: the ghost thumbnail at /standard/1024/ is a real
+  // 1024x576 image (825,765 B).
+  const ichef = url.match(/^(https:\/\/ichef\.bbci\.co\.uk\/ace\/[^/]+\/)(\d+)(\/.*)$/);
+  if (ichef) {
+    const before = parseInt(ichef[2], 10);
+    if (before > 0 && before !== 1024) return { url: ichef[1] + "1024" + ichef[3], scale: 1024 / before };
+    return { url, scale: 1 };
+  }
+  // Guardian Guim is deliberately NOT rewritten: the ?s= param is an
+  // HMAC over the URL including width, and it expires within minutes
+  // — changing width=700 to width=1000 (or dropping s) returns HTTP
+  // 401 "invalid signature" (verified live 20 Nov: fresh 700 URL
+  // serves 700x560, any rewritten width 401s). A rewritten Guim URL
+  // would hand Voholabs a dead photo. Guardian's largest rendition
+  // is 700 px, so a Guardian-sourced slot fails the 800 px photo
+  // gate and is skipped (fail closed) — BBC / France24 / Ars serve
+  // 1024+ and pass. The signature also expires fast: the worker
+  // fetches the feed and posts within minutes, inside the window.
+  return { url, scale: 1 };
+}
+
+// Effective image dimensions for a feed image. Width/height attributes
+// win; otherwise the size rides in the URL itself: Guardian Guim crops
+// (.../688_0_6880_5504/master/... — aspect from the crop, Guim tags
+// carry width only, never height), France24 /w:1024/p:16x9/, BBC ichef
+// /standard/240/ (width only — height stays unknown). Returns nulls
+// when the size cannot be derived: no dimension metadata means the
+// slot photo gate fails (fail closed).
+function imageSizeFrom(url, wAttr, hAttr) {
+  let w = parseInt(wAttr, 10) || null;
+  let h = parseInt(hAttr, 10) || null;
+  if (w && h) return { width: w, height: h };
+  const crop = url.match(/\/(\d+)_(\d+)_(\d+)_(\d+)\/master\//);
+  if (w && !h && crop) {
+    const cw = parseInt(crop[3], 10), ch = parseInt(crop[4], 10);
+    if (cw > 0 && ch > 0) h = Math.round((w * ch) / cw);
+  }
+  if (w && h) return { width: w, height: h };
+  const f24 = url.match(/\/w:(\d+)\/p:(\d+)x(\d+)\//);
+  if (f24) {
+    const fw = parseInt(f24[1], 10), fa = parseInt(f24[2], 10), fb = parseInt(f24[3], 10);
+    if (fw > 0 && fa > 0 && fb > 0) return { width: fw, height: Math.round((fw * fb) / fa) };
+  }
+  if (!w) {
+    const ichef = url.match(/ichef\.bbci\.co\.uk\/ace\/[^/]+\/(\d+)\//);
+    if (ichef) w = parseInt(ichef[1], 10) || null;
+  }
+  return { width: w || null, height: h || null };
+}
+
 function extractItemImage(block, feedUrl) {
-  // (1) media:content, then media:thumbnail — an explicit image type
-  // wins; with no type, an image extension (or medium="image") does.
-  // A video media:content is skipped, never taken.
+  // Collect every usable image candidate, then return the WIDEST —
+  // the old first-wins pick took Guardian's 140 px rendition and
+  // BBC's 240 px thumbnail and published it full-size (the 2026-11-20
+  // "blurry photo"). Returns {url, width, height} (width/height null
+  // when underivable) or "" when the item carries no usable image.
+  const cands = [];
+  const push = (tagText, tagName, urlRaw) => {
+    const raw = normalizeFeedImage(urlRaw, feedUrl);
+    if (!raw) return;
+    const type = attrFromTag(tagText, "type");
+    const medium = attrFromTag(tagText, "medium");
+    // (1) media:content, then media:thumbnail — an explicit image type
+    // wins; with no type, an image extension (or medium="image") does.
+    // A video media:content is skipped, never taken.
+    const looksImage = type
+      ? /^image\//i.test(type) || /^image$/i.test(medium)
+      : /^image$/i.test(medium) || IMAGE_EXT_RE.test(raw) || tagName === "media:thumbnail";
+    if (!looksImage) return;
+    const rw = rewriteFeedImageUrl(raw);
+    const size = imageSizeFrom(raw, attrFromTag(tagText, "width"), attrFromTag(tagText, "height"));
+    let width = size.width, height = size.height;
+    if (rw.scale !== 1 && width) {
+      width = Math.round(width * rw.scale);
+      if (height) height = Math.round(height * rw.scale);
+    }
+    cands.push({ url: rw.url, width: width || null, height: height || null });
+  };
   for (const tag of ["media:content", "media:thumbnail"]) {
     for (const m of block.matchAll(new RegExp(`<${tag}\\b[^>]*>`, "gi"))) {
-      const tagText = m[0];
-      const url = attrFromTag(tagText, "url");
-      if (!url) continue;
-      const type = attrFromTag(tagText, "type");
-      const medium = attrFromTag(tagText, "medium");
-      const looksImage = type
-        ? /^image\//i.test(type) || /^image$/i.test(medium)
-        : /^image$/i.test(medium) || IMAGE_EXT_RE.test(url) || tag === "media:thumbnail";
-      if (!looksImage) continue;
-      const img = normalizeFeedImage(url, feedUrl);
-      if (img) return img;
+      push(m[0], tag, attrFromTag(m[0], "url"));
     }
   }
   // (2) RSS <enclosure> with an image type; an Atom <link
   // rel="enclosure" type="image/..."> carries the same meaning.
   for (const m of block.matchAll(/<enclosure\b[^>]*>/gi)) {
-    if (!/^image\//i.test(attrFromTag(m[0], "type"))) continue;
-    const img = normalizeFeedImage(attrFromTag(m[0], "url"), feedUrl);
-    if (img) return img;
+    if (/^image\//i.test(attrFromTag(m[0], "type"))) push(m[0], "enclosure", attrFromTag(m[0], "url"));
   }
   for (const m of block.matchAll(/<link\b[^>]*>/gi)) {
     if (attrFromTag(m[0], "rel") !== "enclosure") continue;
     if (!/^image\//i.test(attrFromTag(m[0], "type"))) continue;
-    const img = normalizeFeedImage(attrFromTag(m[0], "href"), feedUrl);
-    if (img) return img;
+    push(m[0], "link", attrFromTag(m[0], "href"));
   }
   // (3) First <img> in the item HTML (usually inside description /
   // content:encoded). Descriptions arrive CDATA-wrapped or
@@ -525,10 +592,14 @@ function extractItemImage(block, feedUrl) {
   // survives decoding unchanged, an escaped &lt;img&gt; becomes one.
   const decoded = decodeEntities(block);
   for (const m of decoded.matchAll(/<img\b[^>]*>/gi)) {
-    const img = normalizeFeedImage(attrFromTag(m[0], "src") || attrFromTag(m[0], "data-src"), feedUrl);
-    if (img) return img;
+    push(m[0], "img", attrFromTag(m[0], "src") || attrFromTag(m[0], "data-src"));
   }
-  return "";
+  if (cands.length === 0) return "";
+  let best = cands[0];
+  for (const c of cands) {
+    if ((c.width || 0) > (best.width || 0)) best = c;
+  }
+  return best;
 }
 
 function parseRssItems(xml, feedUrl) {
@@ -552,11 +623,16 @@ function parseRssItems(xml, feedUrl) {
     const pubDate = tagContent(b, "pubDate") || tagContent(b, "published") || tagContent(b, "updated") || "";
     const item = { title, link, guid, description: desc, pubDate };
     // Image, when the item carries a usable one — see
-    // extractItemImage. Items without one have NO `image` key, so
-    // picked.image stays undefined and text-only slots behave
-    // exactly as before.
+    // extractItemImage (widest rendition + effective dimensions).
+    // Items without one have NO `image` key, so picked.image stays
+    // undefined and text-only slots behave exactly as before.
+    // Dimensions ride on the item for the slot photo-size gate.
     const image = extractItemImage(b, feedUrl);
-    if (image) item.image = image;
+    if (image) {
+      item.image = image.url;
+      if (image.width) item.imageWidth = image.width;
+      if (image.height) item.imageHeight = image.height;
+    }
     items.push(item);
   }
   return items;
@@ -805,7 +881,9 @@ const LLM_SLOT_PROMPT =
   "ثم سطراً فارغاً، ثم خلاصة في جملتين قصيرتين بالعربية الفصحى المبسطة، " +
   "بدون رأي شخصي، بدون أسئلة للجمهور، بدون دعوة للتفاعل، بدون روابط، " +
   "وبدون ذكر المغرب أو الإمارات أو الجزائر أو إسرائيل، وبدون أي عملة من هذه: ILS AED DZD MAD. " +
-  "الإجمالي أقل من 600 حرف. لا تكتب أي كلمة إنجليزية في العنوان أو الخلاصة.";
+  "الإجمالي أقل من 600 حرف. لا تكتب أي كلمة إنجليزية في العنوان أو الخلاصة. " +
+  "الخلاصة يجب أن تذكر حقيقة ملموسة من الخبر: اسم لاعب أو فريق، ونتيجة أو رقم أو تاريخ. " +
+  "لا تبدأ بـ «ستستعرض» أو «تشير تقارير» ولا تكتب جملاً عامة بلا أسماء ولا أرقام.";
 
 // Ordered LLM leg table — BEST → WEAKEST, new legs on top, old
 // legs below as the safety net (owner rule 2026-11-07: add on top,
@@ -1854,6 +1932,12 @@ function parseSlotLlm(text) {
   }
   if (!validArabicText(headline, 8, 120)) return null;
   if (!validArabicText(body, 40, 600)) return null;
+  // Anti-filler (fix 2026-11-20, slot-quality): reject bodies opening
+  // with the known generic-filler openers — the ghost output started
+  // with "ستستعرض" and sailed through the Arabic gate. Same skip as
+  // any other arabic-gate failure.
+  const FILLER_OPENERS = ["ستستعرض", "تشير تقارير", "تستعرض", "في هذا الخبر"];
+  if (FILLER_OPENERS.some((o) => body.startsWith(o))) return null;
   return { headline, body };
 }
 
@@ -3283,6 +3367,70 @@ async function checkKillSwitches(env) {
 // whichever leg posts it). `extraSeen` holds hashes posted by the
 // current invocation but not yet written to KV (burst batching —
 // see runBurst); they are skipped exactly like seen ones.
+// ------------------------------------------------------------------
+// Slot news-worthiness (fix 2026-11-20, slot-quality): the slot path
+// used to take the FIRST passing item in feed order — BBC's top 5 are
+// all soft features, so the pick was systematically a feature, not
+// news (the 12:30 ghost post: a 5h22m-old feature, no facts, 240 px
+// photo). Score title+description; the pick is the highest scorer,
+// and a slot needs >= SLOT_MIN_SCORE to post at all. Slots are hourly,
+// so an item older than SLOT_MAX_AGE_MIN is not news any more.
+// ------------------------------------------------------------------
+const SLOT_MIN_SCORE = 25;
+const SLOT_MAX_AGE_MIN = 120;
+const SLOT_SCORE_RE = /\d+\s*-\s*\d+/; // "2-1"
+const SLOT_DIGIT_RE = /[\d\u0660-\u0669\u06F0-\u06F9]/; // Latin + Arabic-Indic digits
+const SLOT_RESULT_VERBS = ["beat", "beats", "beaten", "win", "wins", "won", "drew", "drawn", "lost", "lose", "loses", "return", "returns", "returned", "فاز", "فازت", "يفوز", "خسر", "خسرت", "يخسر", "تعادل", "يتعادل", "عاد", "يعود"];
+const SLOT_ANNOUNCE_VERBS = ["announce", "announces", "announced", "confirm", "confirms", "confirmed", "sign", "signs", "signed", "signing", "join", "joins", "joined", "agree", "agrees", "agreed", "admits", "admit", "ruled out", "out for", "يعلن", "أعلن", "أعلنت", "يوقع", "وقّع", "وقع عقد", "ينضم", "انضم", "التعاقد", "تعاقد", "سيغيب", "يغيب", "يغيب عن", "سيفوت"];
+const SLOT_OFFICIAL_MARKERS = ["official", "officially", "رسمي", "رسمياً", "رسميا"];
+const SLOT_KNOCKOUT_MARKERS = ["ربع النهائي", "ربع نهائي", "نصف النهائي", "نصف نهائي", "quarter-final", "semi-final", "knockout"];
+const SLOT_TOP_COMPETITIONS = ["دوري الأمم", "nations league", "كأس الأمم", "afcon", "كأس العالم", "world cup", "دوري أبطال أوروبا", "champions league", "ucl"];
+const SLOT_DRAW_MARKERS = ["قرعة", "draw"];
+const SLOT_EXPLAINER_MARKERS = ["why", "how", "what", "inside", "rise of", "predictions", "analysis", "10 things", "look out for", "لماذا", "كيف", "داخل", "توقعات", "تحليل"];
+
+// "draw" is deliberately NOT a result verb: a live-blog title such as
+// "Nations League draw; Premier League news" would otherwise score
+// like a result. It only earns the small draw-event +10 below.
+function scoreSlotItem(it) {
+  const text = ((it.title || "") + " " + (it.description || "")).toLowerCase();
+  const title = (it.title || "").toLowerCase().trim();
+  const desc = (it.description || "").toLowerCase().trim();
+  const has = (...terms) => terms.some((w) => text.includes(w.toLowerCase()));
+  let score = 0; const reasons = [];
+  const add = (n, why) => { score += n; reasons.push(why); };
+  if (SLOT_SCORE_RE.test(text)) add(30, "score");
+  if (has(...SLOT_RESULT_VERBS)) add(15, "result-verb");
+  if (has(...SLOT_ANNOUNCE_VERBS)) add(15, "announce-verb");
+  if (has(...SLOT_OFFICIAL_MARKERS)) add(15, "official");
+  if (SLOT_DIGIT_RE.test(text)) add(10, "digit");
+  if (has(...SLOT_KNOCKOUT_MARKERS)) add(15, "knockout");
+  if (has(...SLOT_TOP_COMPETITIONS)) add(10, "top-competition");
+  if (has(...SLOT_DRAW_MARKERS)) add(10, "draw");
+  if (BREAKING_BIG_CLUBS.some((c) => text.includes(c.toLowerCase())) ||
+      BREAKING_NATIONAL_TEAMS.some((c) => text.includes(c.toLowerCase()))) add(5, "club-team");
+  if (it.corroborated) add(10, "corroborated");
+  // Feature penalties: quote-led / first-person titles, explainer
+  // markers, and question titles/descriptions are not news.
+  if (title.startsWith("'") || title.startsWith('"') || title.startsWith("‘") ||
+      text.includes("i felt") || text.includes("i was") || text.includes("i'm ")) add(-20, "quote-led");
+  if (has(...SLOT_EXPLAINER_MARKERS)) add(-20, "explainer");
+  if (title.endsWith("?") || desc.endsWith("?") || text.includes("what's it like")) add(-15, "question");
+  return { score: Math.max(0, Math.min(100, score)), reasons };
+}
+
+// Source-facts gate: does the picked item contain at least one
+// concrete news fact (a digit, a score, a news verb, or a named
+// knockout stage + top competition)? The ghost teaser fails every
+// branch — the LLM must never be asked to invent facts from it.
+function hasConcreteFact(it) {
+  const text = ((it.title || "") + " " + (it.description || "")).toLowerCase();
+  if (SLOT_DIGIT_RE.test(text)) return true;
+  if (SLOT_SCORE_RE.test(text)) return true;
+  const has = (...terms) => terms.some((w) => text.includes(w.toLowerCase()));
+  if (has(...SLOT_RESULT_VERBS) || has(...SLOT_ANNOUNCE_VERBS)) return true;
+  if (has(...SLOT_KNOCKOUT_MARKERS) && has(...SLOT_TOP_COMPETITIONS)) return true;
+  return false;
+}
 async function pickFreshItem(env, page, date, extraSeen = new Set()) {
   const category = pageToCategory(page);
   const feeds = FEEDS[category] || [];
@@ -3311,15 +3459,36 @@ async function pickFreshItem(env, page, date, extraSeen = new Set()) {
   }
   const seenRaw = await env.KAHWA_STATE.get(seenKey(date)).catch(() => null);
   const seen = new Set(seenRaw ? JSON.parse(seenRaw) : []);
-  const sorted = [...candidates].sort((a, b) => (b.corroborated ? 1 : 0) - (a.corroborated ? 1 : 0));
-  for (const it of sorted) {
+  // Slot-quality (fix 2026-11-20): score every candidate and take the
+  // HIGHEST scorer, not the first in feed order — BBC's top 5 are all
+  // soft features. Age gate: an item older than SLOT_MAX_AGE_MIN (2 h)
+  // is not news any more (the ghost feature was 5h22m old). A slot
+  // needs a scorer >= SLOT_MIN_SCORE and a concrete fact; otherwise
+  // the slot is skipped and the T+90 sweep retries the next slot.
+  const nowMs = Date.now();
+  const scored = [...candidates]
+    .map((it) => ({ ...it, slotScore: scoreSlotItem(it).score }))
+    .sort((a, b) => (b.slotScore - a.slotScore) || ((b.corroborated ? 1 : 0) - (a.corroborated ? 1 : 0)));
+  for (const it of scored) {
     const hash = fnv1a((it.guid || it.link || it.title).trim());
     if (seen.has(hash) || extraSeen.has(hash)) continue;    // already posted today
     if (containsBanned(it.title + " " + it.description)) continue; // HANDOVER §3
     if (category === "sports" && isNonSoccerSports(it.title + " " + it.description)) continue; // soccer-only (fix 2026-11-20)
+    const ageMs = nowMs - Date.parse(it.pubDate || "");
+    if (!it.pubDate || Number.isNaN(ageMs) || ageMs < 0 || ageMs > SLOT_MAX_AGE_MIN * 60000) continue; // stale or undated
+    if (it.slotScore < SLOT_MIN_SCORE) continue; // not news, not fresh enough
+    if (!hasConcreteFact(it)) continue; // no fact to write from
+    // Photo filter (fix 2026-11-20, slot-quality, revision before PR):
+    // the size gate must ALSO run here, not only in postPickedItem —
+    // otherwise a top-scoring Guardian item (700 px max) or an
+    // imageless UEFA-mirror item wins the pick and then fails the gate,
+    // blocking the whole slot even when a BBC runner-up would post.
+    // postPickedItem keeps the same gates as belt-and-braces.
+    if (!it.image) continue; // slot needs a photo (postPickedItem refuses text-only)
+    if (!(it.imageWidth >= 800 && it.imageHeight >= 450)) continue; // photo too small
     return { picked: { ...it, hash, corroborated: !!it.corroborated }, seen, feedsChecked: feeds.length };
   }
-  return { picked: null, reason: "no fresh clean item", seen, feedsChecked: feeds.length };
+  return { picked: null, reason: "no fresh news item", seen, feedsChecked: feeds.length };
 }
 
 // --- Haya HC pinger (Hermes T2, radical-2 2026-11-19) ---
@@ -3348,6 +3517,15 @@ async function postPickedItem(env, page, date, picked, seen, recordKey, base, at
   const meta = CATEGORY_META[category];
   const live = isLive(env);
 
+  // Source-facts gate (fix 2026-11-20, slot-quality, slots only):
+  // never ask the LLM to write from a source with no concrete fact —
+  // the ghost teaser had zero facts and the model invented generic
+  // filler. A missed slot is better than a bad post; the T+90 sweep
+  // retries the next slot. Breaking is exempt (urgency outweighs it).
+  if (!opts.breakingRewrite && !hasConcreteFact(picked)) {
+    log("slot_failed", { ...base, reason: "no concrete fact in source, skipped" });
+    return { ok: false, reason: "no concrete fact" };
+  }
   // Text: LLM first. Slots use the slot prompt (Arabic headline +
   // body); breaking keeps its own rewrite path. The slot prompt is
   // passed via opts so the breaking caller is untouched.
@@ -3402,6 +3580,17 @@ async function postPickedItem(env, page, date, picked, seen, recordKey, base, at
   if (!opts.breakingRewrite && !picked.image) {
     log("slot_failed", { ...base, reason: "no photo — text-only refused" });
     return { ok: false, reason: "no photo" };
+  }
+  // Photo-size gate (fix 2026-11-20, slot-quality, slots only): a
+  // slot photo must be at least 800x450 — the ghost post attached a
+  // 240x135 thumbnail full-size ("blurry photo"). No dimension
+  // metadata means the gate fails (BBC + Guardian + France24 + Ars
+  // always carry dimensions, directly or in the URL). Breaking posts
+  // are exempt (urgency outweighs the photo rule there — separate
+  // decision if wanted).
+  if (!opts.breakingRewrite && !(picked.imageWidth >= 800 && picked.imageHeight >= 450)) {
+    log("slot_failed", { ...base, reason: "no photo — image too small", imageWidth: picked.imageWidth, imageHeight: picked.imageHeight });
+    return { ok: false, reason: "image too small" };
   }
 
   // Kill switch: publishing OFF (default) or DRY_RUN -> log only.
