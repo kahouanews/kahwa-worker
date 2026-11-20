@@ -3386,12 +3386,58 @@ const SLOT_MAX_AGE_MIN = 120;
 const SLOT_SCORE_RE = /\d+\s*-\s*\d+/; // "2-1"
 const SLOT_DIGIT_RE = /[\d\u0660-\u0669\u06F0-\u06F9]/; // Latin + Arabic-Indic digits
 const SLOT_RESULT_VERBS = ["beat", "beats", "beaten", "win", "wins", "won", "drew", "drawn", "lost", "lose", "loses", "return", "returns", "returned", "فاز", "فازت", "يفوز", "خسر", "خسرت", "يخسر", "تعادل", "يتعادل", "عاد", "يعود"];
-const SLOT_ANNOUNCE_VERBS = ["announce", "announces", "announced", "confirm", "confirms", "confirmed", "sign", "signs", "signed", "signing", "join", "joins", "joined", "agree", "agrees", "agreed", "admits", "admit", "ruled out", "out for", "يعلن", "أعلن", "أعلنت", "تعلن", "يوقع", "وقّع", "وقع عقد", "ينضم", "انضم", "التعاقد", "تعاقد", "سيغيب", "يغيب", "يغيب عن", "سيفوت"];
+const SLOT_ANNOUNCE_VERBS = ["announce", "announces", "announced", "confirm", "confirms", "confirmed", "join", "joins", "joined", "agree", "agrees", "agreed", "admits", "admit", "ruled out", "out for", "يعلن", "أعلن", "أعلنت", "تعلن", "يوقع", "وقّع", "ينضم", "انضم", "سيغيب", "يغيب", "يغيب عن", "سيفوت"];
+// Transfer (fix 2026-11-20, scorer-gaps): a signing used to earn only the
+// +15 announce-verb point ("التعاقد"/"تعاقد" sat in SLOT_ANNOUNCE_VERBS),
+// so "ريال مدريد يتعاقد مع مبابي" scored 15 + 5 club = 20 and the slot
+// skipped a real transfer story. Transfers are hard news: their own
+// +20 signal, so a transfer + a named club/team reaches the 25 threshold
+// on its own. "signed"/"signing"/"وقع عقد" moved here from the announce
+// list (same words, one home — no double count). Bare "sign" was dropped
+// from the announce list: it is a substring of "signing"/"signed", so one
+// word earned both +15 and +20. "signs" lives here instead. Note "يتعاقد" matches
+// "تعاقد" as a substring, and "انتقل إلى" needs the full phrase so a
+// bare "انتقل" (moved on, as in a match report) does not fire.
+const SLOT_TRANSFER_VERBS = ["التعاقد", "تعاقد", "يتعاقد", "وقع عقد", "يوقع عقد", "انتقال", "ينتقل", "انتقل إلى", "signs", "signing", "signed", "transfer", "transfers", "transferred"];
+// Accusation (fix 2026-11-20, scorer-gaps): the Shevchenko/Mudryk story
+// ("Shevchenko accuses Mudryk camp of 'baseless slander'") scored 0 —
+// "accuses" matched no signal list. A named-person accusation is hard
+// news: +20 for the accusation verb, +10 more when a named person is
+// present (hasNamedPerson, below). A bare accusation with no named person
+// (e.g. "club accuses referee") scores 20 and still needs a club/digit
+// to reach 25 — deliberately, so rumour-ish claims do not pass alone.
+const SLOT_ACCUSE_VERBS = ["accuses", "accused", "accusation", "اتهام", "يتهم", "اتهم", "اتهمت"];
+// Stopwords for hasNamedPerson: capitalized words that are competitions,
+// outlets or generic title words, not person names.
+const SLOT_NAME_STOPWORDS = new Set(["the", "a", "an", "in", "on", "at", "for", "of", "and", "to", "from", "with", "premier", "league", "cup", "world", "champions", "nations", "europa", "football", "live", "breaking", "uefa", "fifa", "caf"]);
 const SLOT_OFFICIAL_MARKERS = ["official", "officially", "رسمي", "رسمياً", "رسميا"];
 const SLOT_KNOCKOUT_MARKERS = ["ربع النهائي", "ربع نهائي", "نصف النهائي", "نصف نهائي", "quarter-final", "semi-final", "knockout"];
 const SLOT_TOP_COMPETITIONS = ["دوري الأمم", "nations league", "كأس الأمم", "afcon", "كأس العالم", "world cup", "دوري أبطال أوروبا", "champions league", "ucl"];
 const SLOT_DRAW_MARKERS = ["قرعة", "draw"];
 const SLOT_EXPLAINER_MARKERS = ["why", "how", "what", "inside", "rise of", "predictions", "analysis", "10 things", "look out for", "لماذا", "كيف", "داخل", "توقعات", "تحليل"];
+
+// Named-person heuristic (fix 2026-11-20, scorer-gaps): Latin-script
+// titles only — Arabic has no capitalisation, so an Arabic accusation
+// earns the +20 accusation point and reaches 25 only with a club/digit
+// (known limitation, documented in scorer-gaps-VERIFY.md). Counts
+// capitalised words that are not competitions/outlets/generic title
+// words; two or more means a person is named. The bonus only ever fires
+// together with an accuse verb, so a feature title that merely names two
+// clubs ("Arsenal 'have ingredients' but Europe's elite...") is unaffected.
+function hasNamedPerson(title) {
+  const t = String(title || "").trim();
+  if (!t) return false;
+  const words = t.replace(/[^A-Za-zÀ-ÿ'’-]/g, " ").split(/\s+/).filter(Boolean);
+  let names = 0;
+  for (const w of words) {
+    const clean = w.replace(/^['"‘’]+|['"’]+$/g, "");
+    if (clean.length < 2) continue;
+    if (clean[0] === clean[0].toLowerCase()) continue;
+    if (SLOT_NAME_STOPWORDS.has(clean.toLowerCase())) continue;
+    names++;
+  }
+  return names >= 2;
+}
 
 // "draw" is deliberately NOT a result verb: a live-blog title such as
 // "Nations League draw; Premier League news" would otherwise score
@@ -3406,6 +3452,8 @@ function scoreSlotItem(it) {
   if (SLOT_SCORE_RE.test(text)) add(30, "score");
   if (has(...SLOT_RESULT_VERBS)) add(15, "result-verb");
   if (has(...SLOT_ANNOUNCE_VERBS)) add(15, "announce-verb");
+  if (has(...SLOT_TRANSFER_VERBS)) add(20, "transfer");
+  if (has(...SLOT_ACCUSE_VERBS)) { add(20, "accusation"); if (hasNamedPerson(it.title || "")) add(10, "named-person"); }
   if (has(...SLOT_OFFICIAL_MARKERS)) add(15, "official");
   if (SLOT_DIGIT_RE.test(text)) add(10, "digit");
   if (has(...SLOT_KNOCKOUT_MARKERS)) add(15, "knockout");
@@ -3432,7 +3480,7 @@ function hasConcreteFact(it) {
   if (SLOT_DIGIT_RE.test(text)) return true;
   if (SLOT_SCORE_RE.test(text)) return true;
   const has = (...terms) => terms.some((w) => text.includes(w.toLowerCase()));
-  if (has(...SLOT_RESULT_VERBS) || has(...SLOT_ANNOUNCE_VERBS)) return true;
+  if (has(...SLOT_RESULT_VERBS) || has(...SLOT_ANNOUNCE_VERBS) || has(...SLOT_TRANSFER_VERBS) || has(...SLOT_ACCUSE_VERBS)) return true;
   if (has(...SLOT_KNOCKOUT_MARKERS) && has(...SLOT_TOP_COMPETITIONS)) return true;
   return false;
 }
