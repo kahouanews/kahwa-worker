@@ -136,8 +136,17 @@ const FEEDS = {
     { name: "فرانس 24 عربي", url: "https://www.france24.com/ar/rss", type: "rss" },
   ],
   sports: [
-    { name: "ESPN", url: "https://www.espn.com/espn/rss/news", type: "rss" },
-    { name: "بي بي سي سبورت", url: "https://feeds.bbci.co.uk/sport/rss.xml", type: "rss" },
+    // Soccer-only (fix 2026-11-20, sports-posts disaster): the old
+    // feed 1 was ESPN's GENERAL news RSS (NFL/NBA/college/MLB) — a
+    // placeholder the code itself said to replace before first live
+    // use. pickFreshItem takes candidates ONLY from feed 1 and reads
+    // only its top 5 items, so every sports pick was American sports.
+    // BBC Sport Football + Guardian Football are soccer-only, and
+    // both carry item images (BBC: media:thumbnail, Guardian:
+    // media:content — verified live 2026-11-20), so the photo path
+    // can fire for sports picks again.
+    { name: "بي بي سي كرة القدم", url: "https://feeds.bbci.co.uk/sport/football/rss.xml", type: "rss" },
+    { name: "الغارديان كرة القدم", url: "https://www.theguardian.com/football/rss", type: "rss" },
   ],
   tech: [
     // Feed order swapped 2026-11-16 (D9, Voholabs-for-Haya): Ars Technica
@@ -171,6 +180,22 @@ const BANNED_CURRENCIES = ["ILS", "AED", "DZD", "MAD"];
 // degraded backup leg.
 const GORE_WORDS = ["أشلاء", "جثة ممزقة", "ذبح", "قطع رأس"];
 const BANNED = [...BANNED_NAMES, ...BANNED_CURRENCIES, ...GORE_WORDS];
+
+// Non-soccer sports — defence in depth for the sports page (fix
+// 2026-11-20): even a soccer-only feed can carry a stray non-soccer
+// story; pickFreshItem drops any sports item whose title/description
+// matches these. American-sport markers only; soccer terms are never
+// listed here.
+const NON_SOCCER_SPORTS = [
+  "nfl", "nba", "mlb", "nhl", "ncaa",
+  "super bowl", "world series", "stanley cup", "march madness",
+  "college football", "college basketball", "college baseball",
+  "nascar", "pga tour",
+];
+function isNonSoccerSports(text) {
+  const t = String(text || "").toLowerCase();
+  return NON_SOCCER_SPORTS.some((w) => t.includes(w));
+}
 
 const CATEGORY_META = {
   news:   { emoji: "📰", hashtag: "#قهوة_نيوز", pageIdVar: "FB_PAGE_ID_NEWS",   tokenVar: "FB_PAGE_TOKEN_NEWS" },
@@ -3215,6 +3240,7 @@ async function pickFreshItem(env, page, date, extraSeen = new Set()) {
     const hash = fnv1a((it.guid || it.link || it.title).trim());
     if (seen.has(hash) || extraSeen.has(hash)) continue;    // already posted today
     if (containsBanned(it.title + " " + it.description)) continue; // HANDOVER §3
+    if (category === "sports" && isNonSoccerSports(it.title + " " + it.description)) continue; // soccer-only (fix 2026-11-20)
     return { picked: { ...it, hash, corroborated: !!it.corroborated }, seen, feedsChecked: feeds.length };
   }
   return { picked: null, reason: "no fresh clean item", seen, feedsChecked: feeds.length };
