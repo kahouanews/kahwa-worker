@@ -2156,17 +2156,24 @@ async function saveSchedBreakers(env, map) {
 // 5 min: the post is due now, so it is scheduled as soon as the
 // leg allows (Buffer needs a future dueAt).
 async function publishViaScheduler(env, page, category, message, storyHash, mediaUrl) {
-  // mediaUrl (optional): a photo URL for this post, threaded through to
-  // legs that can carry a photo (today: Voholabs only). Other legs ignore
-  // it. Callers pass undefined for text-only posts; behaviour is then
-  // identical to the pre-photo code.
+  // mediaUrl: a photo URL for this post, threaded through to legs
+  // that can carry a photo (Voholabs, Shapeless, Hermoso). When a
+  // photo is present the photo legs are tried FIRST — the old order
+  // let the text-only Graph leg win and "succeed" before any photo
+  // leg was tried, so a photo post could never happen. Callers pass
+  // undefined only for posts that are allowed text-only (breaking);
+  // slots refuse text-only before reaching here (postPickedItem).
   const legs = schedulerLegs(env);
+  const PHOTO_LEGS = new Set(["voholabs", "shapeless", "hermoso"]);
+  const orderedLegs = mediaUrl
+    ? [...legs.filter((l) => PHOTO_LEGS.has(l.id)), ...legs.filter((l) => !PHOTO_LEGS.has(l.id))]
+    : legs;
   const breakers = await loadSchedBreakers(env);
   const t0 = Date.now();
   const dueAtMs = Date.now() + 5 * 60 * 1000;
   let dirty = false;
 
-  for (const leg of legs) {
+  for (const leg of orderedLegs) {
     if (Date.now() - t0 > SCHED_CHAIN_BUDGET_MS) {
       log("sched_budget", { reason: "chain budget exceeded" });
       break;
@@ -3277,6 +3284,17 @@ async function postPickedItem(env, page, date, picked, seen, recordKey, base, at
     return { ok: false, reason: "content filter" };
   }
 
+  // Photo-required (fix 2026-11-20, slots only): a slot post without
+  // a photo is refused — text-only scheduled posts are the disaster
+  // of 2026-11-20. The feed must carry an image (BBC Football:
+  // media:thumbnail, Guardian: media:content); an imageless pick is
+  // skipped, not posted as text. Breaking posts are exempt (urgency
+  // outweighs the photo rule there — separate decision if wanted).
+  if (!opts.breakingRewrite && !picked.image) {
+    log("slot_failed", { ...base, reason: "no photo — text-only refused" });
+    return { ok: false, reason: "no photo" };
+  }
+
   // Kill switch: publishing OFF (default) or DRY_RUN -> log only.
   const publishing = (env.PUBLISHING_ENABLED || "false") === "true";
   const dryRun = (env.DRY_RUN || "true") === "true";
@@ -3330,9 +3348,10 @@ async function postPickedItem(env, page, date, picked, seen, recordKey, base, at
   // Photo hook: postPickedItem forwards picked.image when a feed item
   // carries one (fetchFeed extracts item images since the
   // fix/feed-image-extraction PR; items without an image have no
-  // `image` key, so this passes undefined and text-only slots behave
-  // exactly as before). Photo posts flow through the Voholabs leg
-  // with no further scheduler change (gated by VOHO_TEST_ENABLED +
+  // `image` key). Slots refuse a pick with no image (photo gate
+  // above), so this is always set for slots. publishViaScheduler
+  // tries the photo legs (Voholabs, Shapeless, Hermoso) first when
+  // a photo is present (gated by VOHO_TEST_ENABLED +
   // PUBLISHING_ENABLED + DRY_RUN as always).
   const fb = await publishViaScheduler(env, page, category, message, picked.hash, picked.image || undefined);
   // Haya HC pinger (Hermes T2, radical-2 2026-11-19): ping haya-0800 on the
