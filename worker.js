@@ -759,6 +759,20 @@ const LLM_SYSTEM_PROMPT =
   "وبدون ذكر المغرب أو الإمارات أو الجزائر أو إسرائيل، وبدون أي عملة من هذه: ILS AED DZD MAD. " +
   "اكتب الخلاصة فقط، لا تضف عنواناً ولا مقدمة.";
 
+// Slot prompt (fix 2026-11-20): slots need an ARABIC HEADLINE as well
+// as the body. The old prompt said "اكتب الخلاصة فقط، لا تضف عنواناً
+// ولا مقدمة" — so the LLM never wrote a headline and postPickedItem
+// fell back to the RAW ENGLISH source title (picked.title) as the
+// headline on every post. Format: line 1 = Arabic headline (one
+// short line), blank line, then the 2-sentence body. Total under 600
+// chars so the chain's validLlmText cap holds.
+const LLM_SLOT_PROMPT =
+  "أنت محرر أخبار عربي. اكتب للخبر التالي عنواناً عربياً قصيراً في السطر الأول، " +
+  "ثم سطراً فارغاً، ثم خلاصة في جملتين قصيرتين بالعربية الفصحى المبسطة، " +
+  "بدون رأي شخصي، بدون أسئلة للجمهور، بدون دعوة للتفاعل، بدون روابط، " +
+  "وبدون ذكر المغرب أو الإمارات أو الجزائر أو إسرائيل، وبدون أي عملة من هذه: ILS AED DZD MAD. " +
+  "الإجمالي أقل من 600 حرف. لا تكتب أي كلمة إنجليزية في العنوان أو الخلاصة.";
+
 // Ordered LLM leg table — BEST → WEAKEST, new legs on top, old
 // legs below as the safety net (owner rule 2026-11-07: add on top,
 // never delete). Statuses: "proven" (verified free tier),
@@ -1145,7 +1159,7 @@ async function callLLM(env, item, opts = {}) {
   for (let i = startIdx; i < legs.length; i++) {
     const leg = legs[i];
     if (Date.now() - t0 > LLM_CHAIN_BUDGET_MS) {
-      log("llm_budget", { reason: "chain budget exceeded, template fallback" });
+      log("llm_budget", { reason: "chain budget exceeded, no LLM text" });
       break;
     }
     if (leg.testFlag && (env[leg.testFlag] || "false") !== "true") {
@@ -1189,7 +1203,7 @@ async function callLLM(env, item, opts = {}) {
       res = { ok: false, status: 0 };
       log("llm_error", { leg: leg.id, reason: String(e?.name || e).slice(0, 80) });
     }
-    if (res.ok && validLlmText(res.text, opts.bannedCheck)) {
+    if (res.ok && validLlmText(res.text, opts.bannedCheck) && (!opts.arabicOnly || arabicRatio(res.text) >= 0.7)) {
       if (breakers[leg.id]) { delete breakers[leg.id]; dirty = true; }
       if (dirty) await saveBreakers(env, breakers);
       log("llm_ok", { leg: leg.id });
@@ -1764,6 +1778,49 @@ function validLlmText(t, bannedCheck) {
   if (/https?:\/\//i.test(t)) return false;
   if (/ما رأيكم|شارك|تفاعل|اضغط|اشترك/i.test(t)) return false;
   return true;
+}
+
+// Arabic-script ratio (fix 2026-11-20): the old validLlmText had NO
+// Arabic check at all — any 40+ char text passed, however garbled or
+// English. Arabic letters = U+0600–U+06FF, U+0750–U+077F,
+// U+08A0–U+08FF. A real Arabic headline/body is >= 70% Arabic
+// letters; an English headline is ~0%.
+function arabicRatio(t) {
+  const letters = String(t || "").match(/[\p{L}]/gu) || [];
+  if (letters.length === 0) return 0;
+  const arabic = letters.filter((c) => /[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF]/.test(c)).length;
+  return arabic / letters.length;
+}
+// Arabic quality gate: mostly Arabic script, and no long Latin run
+// (an untranslated English phrase such as "part jump shot, part
+// dunk" is a Latin run of 20+ chars). Proper nouns must be
+// transliterated into Arabic; a short Latin token (FIFA, UEFA) is
+// tolerated up to 15 chars.
+function validArabicText(t, minLen, maxLen) {
+  if (!t || t.length < minLen || t.length > maxLen) return false;
+  if (arabicRatio(t) < 0.7) return false;
+  if (/[A-Za-z]{16,}/.test(t)) return false;
+  return true;
+}
+// Parse a slot LLM reply (LLM_SLOT_PROMPT format) into an Arabic
+// headline + body. Returns null when the reply is not parseable or
+// either part fails the Arabic gate.
+function parseSlotLlm(text) {
+  if (!text) return null;
+  let headline = "", body = "";
+  const blocks = String(text).split(/\n\s*\n/);
+  if (blocks.length >= 2) {
+    headline = blocks[0].trim();
+    body = blocks.slice(1).join("\n").trim();
+  } else {
+    const lines = String(text).split(/\n/).map((s) => s.trim()).filter(Boolean);
+    if (lines.length < 2) return null;
+    headline = lines[0];
+    body = lines.slice(1).join(" ");
+  }
+  if (!validArabicText(headline, 8, 120)) return null;
+  if (!validArabicText(body, 40, 600)) return null;
+  return { headline, body };
 }
 
 // Minimal text check for chat replies. Deliberately NOT validLlmText():
@@ -3246,8 +3303,10 @@ async function postPickedItem(env, page, date, picked, seen, recordKey, base, at
   const meta = CATEGORY_META[category];
   const live = isLive(env);
 
-  // Text: LLM first, template fallback. Never fail the post.
-  const llmText = await callLLM(env, picked, opts);
+  // Text: LLM first. Slots use the slot prompt (Arabic headline +
+  // body); breaking keeps its own rewrite path. The slot prompt is
+  // passed via opts so the breaking caller is untouched.
+  const llmText = await callLLM(env, picked, opts.breakingRewrite ? opts : { ...opts, systemPrompt: LLM_SLOT_PROMPT, arabicOnly: true });
   // BREAKING + ORIGINALITY (owner 19 Nov, FATEFUL — Facebook "Limited
   // Originality of Content"): a breaking post is LLM-only and must be
   // a real rewrite. No draft, or a draft too close to the source, means
@@ -3264,12 +3323,24 @@ async function postPickedItem(env, page, date, picked, seen, recordKey, base, at
       return { ok: false, reason: "draft too close to source" };
     }
   }
-  const body = llmText || templateText(picked);
   // Breaking posts carry no source title as a headline: the rewrite IS
-  // the whole post. Slots keep the headline + body format.
-  const message = opts.breakingRewrite
-    ? buildBreakingMessage(category, body, picked.sourceName)
-    : buildMessage(category, picked.title, body, picked.sourceName);
+  // the whole post. Slots use the parsed Arabic headline + body — and
+  // a slot whose LLM reply fails the Arabic gate (or has no LLM at
+  // all) posts NOTHING: the template fallback would put the English
+  // feed text on the page (the 2026-11-20 disaster). A missed slot
+  // is better than a bad post; the T+90 sweep retries the next slot.
+  let message;
+  if (opts.breakingRewrite) {
+    const body = llmText || templateText(picked);
+    message = buildBreakingMessage(category, body, picked.sourceName);
+  } else {
+    const parsed = parseSlotLlm(llmText);
+    if (!parsed) {
+      log("slot_failed", { ...base, reason: "arabic gate: no usable Arabic headline+body, skipped" });
+      return { ok: false, reason: "arabic gate" };
+    }
+    message = buildMessage(category, parsed.headline, parsed.body, picked.sourceName);
+  }
   if ((opts.bannedCheck || containsBanned)(message)) {
     // Defence in depth: even a filtered item + LLM text is re-checked.
     await env.KAHWA_STATE.put(recordKey, JSON.stringify({ page, status: "failed", leg: "worker", attempts: attempt, updated_utc: now }), { expirationTtl: KV_TTL_SLOT_S }).catch(() => {});
