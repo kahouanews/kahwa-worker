@@ -9,8 +9,12 @@
 # - NO secret VALUES here. Tokens go in via `wrangler secret put`
 #   (see the SECRETS section below). Page IDs are public numeric IDs;
 #   they are vars, but still replace the placeholders before deploy.
-# - PUBLISHING_ENABLED stays "false" until the owner turns publishing
-#   on. DRY_RUN stays "true" until the first live test is approved.
+# - PUBLISHING_ENABLED / BREAKING_ENABLED / DRY_RUN MUST match live:
+#   live-sync toml was fixed 2026-11-20 13:57 CET after the v120 deploy
+#   incident (wrangler deploy --keep-vars did NOT keep these plain vars).
+#   Live since owner re-enabled 20 Nov 12:24 CET; do NOT flip them back
+#   here without also flipping live, or the next repo-based deploy
+#   turns the robot off again.
 
 name = "kahwa-worker"
 main = "worker.js"
@@ -28,9 +32,9 @@ keep_vars = true
 
 # --- Plain-text config (NOT secrets) -----------------------------------
 [vars]
-PUBLISHING_ENABLED = "false"   # master kill switch: "true" only when the owner turns publishing on
-DRY_RUN = "true"               # "true" = log what would be posted, post nothing (even if publishing is on)
-BREAKING_ENABLED = "false"  # breaking sports robot (PR #34): "true" only when the owner approves live breaking posts
+PUBLISHING_ENABLED = "true"    # master kill switch: live since owner re-enabled 20 Nov 12:24 CET — keep in sync with live
+DRY_RUN = "false"              # "true" = log what would be posted, post nothing (even if publishing is on)
+BREAKING_ENABLED = "true"   # breaking sports robot (PR #34): live since owner approved 19 Nov 23:46 CET — keep in sync with live
 WORKER_ENABLED = "true"        # "false" = Worker does nothing at all (second kill switch)
 HAYA_POST_ENABLED = "true"    # "false" = Haya (tech) slots are CHECK-ONLY: the Worker never posts for Haya (GLUE.md §1.2 — no verified Haya publish step). Flip to "true" only when a Haya publish step is confirmed and the owner approves.
 HAYA_HC_CHECK_UUID = "2f5c74cde011967010ad4824ea575c808ce69bf4"  # Hermes T2 (radical-2 2026-11-19): Healthchecks ping key for haya-0800 — NOT a secret; plain var so the Worker can ping it. Keep in sync with the literal fallback in hcPingHaya (worker.js).
