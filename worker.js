@@ -324,6 +324,17 @@ function isLive(env) {
   return (env.PUBLISHING_ENABLED || "false") === "true" && (env.DRY_RUN || "true") !== "true";
 }
 
+// TEXT_ONLY mode (owner 2026-11-20, reversible — "no photos until Meta
+// answers" the photo-safety question): when env.TEXT_ONLY === "true",
+// every news post publishes TEXT-ONLY — no photo is attached, no photo
+// is fetched or rendered, and the slot photo gates are bypassed so a
+// slot posts on text alone. When "false" (the default), behaviour is
+// exactly as today. The photo pipeline stays intact; flipping back is
+// a one-var change (TEXT_ONLY="false"), no code change.
+function isTextOnly(env) {
+  return (env.TEXT_ONLY || "false") === "true";
+}
+
 // FNV-1a 32-bit hash — cheap, no crypto needed (dedup only, not
 // security). crypto.subtle.digest would also work but costs an
 // async round-trip for no benefit here.
@@ -2341,8 +2352,10 @@ async function publishViaScheduler(env, page, category, message, storyHash, medi
   // photo is present the photo legs are tried FIRST — the old order
   // let the text-only Graph leg win and "succeed" before any photo
   // leg was tried, so a photo post could never happen. Callers pass
-  // undefined only for posts that are allowed text-only (breaking);
-  // slots refuse text-only before reaching here (postPickedItem).
+  // undefined for posts that are allowed text-only: breaking posts,
+  // and — while TEXT_ONLY is on — every slot too (postPickedItem
+  // drops the photo there; slots refuse text-only before reaching
+  // here unless TEXT_ONLY bypasses that gate).
   const legs = schedulerLegs(env);
   const PHOTO_LEGS = new Set(["voholabs", "shapeless", "hermoso"]);
   const orderedLegs = mediaUrl
@@ -3544,8 +3557,12 @@ async function pickFreshItem(env, page, date, extraSeen = new Set()) {
       // imageless UEFA-mirror item wins the pick and then fails the gate,
       // blocking the whole slot even when a BBC runner-up would post.
       // postPickedItem keeps the same gates as belt-and-braces.
-      if (!it.image) continue; // slot needs a photo (postPickedItem refuses text-only)
-      if (!(it.imageWidth >= 800 && it.imageHeight >= 450)) continue; // photo too small
+      // TEXT_ONLY (owner 2026-11-20): when on, the filter is skipped —
+      // an imageless item may win the pick and posts as text.
+      if (!isTextOnly(env)) {
+        if (!it.image) continue; // slot needs a photo (postPickedItem refuses text-only)
+        if (!(it.imageWidth >= 800 && it.imageHeight >= 450)) continue; // photo too small
+      }
     }
     return { picked: { ...it, hash, corroborated: !!it.corroborated }, seen, feedsChecked: feeds.length };
   }
@@ -3640,7 +3657,9 @@ async function postPickedItem(env, page, date, picked, seen, recordKey, base, at
   // media:thumbnail, Guardian: media:content); an imageless pick is
   // skipped, not posted as text. Breaking posts are exempt (urgency
   // outweighs the photo rule there — separate decision if wanted).
-  if (!opts.breakingRewrite && !picked.image) {
+  // TEXT_ONLY (owner 2026-11-20): when on, this gate is bypassed —
+  // the slot posts text-only until Meta answers the photo question.
+  if (!opts.breakingRewrite && !isTextOnly(env) && !picked.image) {
     log("slot_failed", { ...base, reason: "no photo — text-only refused" });
     return { ok: false, reason: "no photo" };
   }
@@ -3652,7 +3671,7 @@ async function postPickedItem(env, page, date, picked, seen, recordKey, base, at
   // directly or in the URL). Breaking posts are exempt (urgency
   // outweighs the photo rule there — separate decision if wanted).
   // News/Haya revert to the pre-#42 presence-only gate above.
-  if (!opts.breakingRewrite && category === "sports" && !(picked.imageWidth >= 800 && picked.imageHeight >= 450)) {
+  if (!opts.breakingRewrite && !isTextOnly(env) && category === "sports" && !(picked.imageWidth >= 800 && picked.imageHeight >= 450)) {
     log("slot_failed", { ...base, reason: "no photo — image too small", imageWidth: picked.imageWidth, imageHeight: picked.imageHeight });
     return { ok: false, reason: "image too small" };
   }
@@ -3671,7 +3690,7 @@ async function postPickedItem(env, page, date, picked, seen, recordKey, base, at
     // (far-future schedule, post deleted immediately) so the leg is
     // proven without publishing anything. Runs at most once per 7 days
     // (KV marker); never blocks the slot; the image URL is never logged.
-    if (picked.image && (env.VOHO_TEST_ENABLED || "false") === "true") {
+    if (!isTextOnly(env) && picked.image && (env.VOHO_TEST_ENABLED || "false") === "true") {
       await vohoDryRunPhotoProbe(env, page, picked.image).catch(() => {});
     }
     // Dry-run leg proofs (Shapeless/Hermoso): a far-future 2027 post/
@@ -3715,7 +3734,13 @@ async function postPickedItem(env, page, date, picked, seen, recordKey, base, at
   // tries the photo legs (Voholabs, Shapeless, Hermoso) first when
   // a photo is present (gated by VOHO_TEST_ENABLED +
   // PUBLISHING_ENABLED + DRY_RUN as always).
-  const fb = await publishViaScheduler(env, page, category, message, picked.hash, picked.image || undefined);
+  // TEXT_ONLY (owner 2026-11-20): when on, NO photo is forwarded at
+  // all — publishViaScheduler runs its text-only path (no photo leg
+  // is tried with a photo, no upload, no render). This covers slots
+  // AND breaking (breaking already bypasses the gates above, but it
+  // still forwarded picked.image until now).
+  const mediaUrl = isTextOnly(env) ? undefined : (picked.image || undefined);
+  const fb = await publishViaScheduler(env, page, category, message, picked.hash, mediaUrl);
   // Haya HC pinger (Hermes T2, radical-2 2026-11-19): ping haya-0800 on the
   // 08:00 Algiers slot only (base.slot === 1; burst calls pass slot:"burst"
   // and are excluded). Best-effort; unreachable while publishing is OFF
