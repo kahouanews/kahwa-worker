@@ -147,6 +147,15 @@ const FEEDS = {
     // can fire for sports picks again.
     { name: "بي بي سي كرة القدم", url: "https://feeds.bbci.co.uk/sport/football/rss.xml", type: "rss" },
     { name: "الغارديان كرة القدم", url: "https://www.theguardian.com/football/rss", type: "rss" },
+    // UEFA via Google News (fix 2026-11-20, Nations League QF draw
+    // missed): UEFA's own draw coverage is the fastest primary
+    // source, but UEFA.com has no public RSS and is unreachable
+    // from the VM — the GN site:uefa.com mirror is the verified
+    // free route (draw page live in the mirror 12:06 CET, 20 Nov).
+    // Feed 3 is corroboration + fallback only: GN items carry no
+    // images, so the slot photo gate means a GN item can corroborate
+    // a BBC/Guardian pick but never post as the pick itself.
+    { name: "يويفا (أخبار جوجل)", url: "https://news.google.com/rss/search?q=when:24h+site:uefa.com&hl=en-US&gl=US&ceid=US:en", type: "rss" },
   ],
   tech: [
     // Feed order swapped 2026-11-16 (D9, Voholabs-for-Haya): Ars Technica
@@ -3292,10 +3301,13 @@ async function pickFreshItem(env, page, date, extraSeen = new Set()) {
       if (candidates.length === 0) candidates = items.map((it) => ({ ...it, sourceName: feeds[fi].name }));
     }
     if (candidates.length > 0 && fi === 0) {
-      // Feed 1 gave candidates; still fetch feed 2 once to corroborate.
+      // Feed 1 gave candidates; still fetch the later feeds once to corroborate.
       continue;
     }
-    if (candidates.length > 0) break;
+    // Fetch every feed for corroboration (fix 2026-11-20: the old break
+    // after feed 2 meant a 3rd feed was never fetched when feed 1 had
+    // items). With 2 feeds this is identical behaviour.
+    if (candidates.length > 0 && fi === feeds.length - 1) break;
   }
   const seenRaw = await env.KAHWA_STATE.get(seenKey(date)).catch(() => null);
   const seen = new Set(seenRaw ? JSON.parse(seenRaw) : []);
@@ -4127,6 +4139,14 @@ async function sweepRecover(env, date, jobs) {
 // corroboration; the feed list admits reputable outlets only.
 // ------------------------------------------------------------------
 const BREAKING_FEEDS_GN = { name: "أخبار جوجل — كرة القدم", url: "https://news.google.com/rss/search?q=when:24h+%D9%83%D8%B1%D8%A9+%D8%A7%D9%84%D9%82%D8%AF%D9%85&hl=ar&gl=EG&ceid=EG:ar", type: "rss" };
+// UEFA primary mirror — fetched EVERY tick, like the backbone (fix
+// 2026-11-20, Nations League QF draw missed): UEFA's own draw page
+// was live in this mirror at 12:06 CET, 20 Nov, while rotating Slot B
+// only fetches beIN 1 tick in 3 — the draw was missed because neither
+// the backbone (no draw item in its top 100) nor the rotated feed
+// carried it in time. GN items carry no image; breaking posts are
+// exempt from the photo gate, so a mirror item still posts.
+const BREAKING_FEEDS_GN_UEFA = { name: "يويفا (أخبار جوجل)", url: "https://news.google.com/rss/search?q=when:24h+site:uefa.com&hl=en-US&gl=US&ceid=US:en", type: "rss" };
 // Slot A — broadcast native RSS (1/tick, each every 15 min). Measured
 // 19 Nov: Guardian newest 12.6 min, Sky All 32.3, BBC 51.6 (slow but
 // 82 items; still passes the 30-min gate when fresh).
@@ -4238,7 +4258,10 @@ function breakingAgeMin(item, nowMs) {
 // ------------------------------------------------------------------
 const BREAKING_MIN_SCORE = 50;
 const BREAKING_BIG_CLUBS = ["ريال مدريد", "برشلونة", "ليفربول", "مانشستر سيتي", "مانشستر يونايتد", "أرسنال", "تشيلسي", "بايرن", "باريس سان جيرمان", "يوفنتوس", "إنتر", "ميلان", "الأهلي", "الزمالك", "real madrid", "barcelona", "liverpool", "manchester city", "manchester united", "arsenal", "chelsea", "bayern", "psg", "juventus", "inter", "milan"];
-const BREAKING_NATIONAL_TEAMS = ["المغرب", "الجزائر", "مصر", "تونس", "السنغال", "نيجيريا", "إسبانيا", "فرنسا", "إنجلترا", "البرازيل", "الأرجنتين", "البرتغال", "morocco", "algeria", "egypt", "spain", "france", "england", "brazil", "argentina", "portugal"];
+// 2026-11-20: added the 4 missing Nations League QF teams — a
+// Germany-Belgium or Netherlands-Norway title earned no national-team
+// points before this (the 20 Nov draw finalists were half uncovered).
+const BREAKING_NATIONAL_TEAMS = ["المغرب", "الجزائر", "مصر", "تونس", "السنغال", "نيجيريا", "إسبانيا", "فرنسا", "إنجلترا", "البرازيل", "الأرجنتين", "البرتغال", "هولندا", "بلجيكا", "ألمانيا", "النرويج", "morocco", "algeria", "egypt", "spain", "france", "england", "brazil", "argentina", "portugal", "netherlands", "belgium", "germany", "norway"];
 function scoreBreakingItem(it) {
   // Two texts: the TITLE is what the story IS — competition, stakes
   // and names are scored on the title only. A description that merely
@@ -4278,6 +4301,19 @@ function scoreBreakingItem(it) {
   if (hasTitle("نصف النهائي", "نصف نهائي", "ربع النهائي", "ربع نهائي", "semi-final", "quarter-final")) add(10, "knockout");
   if (hasTitle("حسم اللقب", "الصدارة", "title race", "لقب الدوري")) add(10, "title-race");
   if (hasTitle("قرعة", "draw")) add(10, "draw");
+  // Major-draw rule (fix 2026-11-20, Nations League QF draw missed):
+  // a draw-results item scores ~10-20 without it (beIN's real results
+  // item scored 10 — "knockout" only; a team-named draw title scores 20),
+  // so no draw ever reaches the 50 threshold. A major draw is a draw /
+  // knockout-stage item for a top competition, NOT a preview: preview
+  // markers exclude it, and the question penalty already kills Q&As.
+  // Live blogs are the same class: a rolling "live updates" page is not
+  // a results item (the Guardian live blog scored 50 on the first draft
+  // of this rule — verified by direct re-run, 20 Nov — so
+  // live markers are excluded here too).
+  if (hasTitle("قرعة", "draw", "ربع النهائي", "ربع نهائي", "نصف النهائي", "نصف نهائي", "quarter-final", "semi-final")
+    && hasTitle("دوري الأمم", "nations league", "كأس الأمم", "afcon", "كأس العالم", "world cup", "دوري أبطال أوروبا", "champions league", "ucl")
+    && !hasTitle("موعد", "القنوات الناقلة", "قبل القرعة", "محتمل", "متوقع", "تعرف على", "كل ما تريد", "when is", "how to watch", "preview", "live", "live blog", "blog", "update", "updates", "مباشر", "تغطية مباشرة", "لحظة بلحظة", "مدونة", "لايف")) add(40, "major-draw");
   if (hasTitle("الكلاسيكو", "ديربي", "el clasico", "derby")) add(10, "clasico-derby");
   if (hasTitle("الهبوط", "الصعود", "relegation")) add(5, "relegation");
   // Bare "وقع" is a trap: it is a substring of "التوقعات" (expectations)
@@ -4393,7 +4429,7 @@ async function fetchFotMobNews(league) {
 // unimportant} (unimportant = fresh clean items below the threshold).
 async function pickBreakingItem(env, date, nowMs) {
   const tick = Math.floor(nowMs / 300000);
-  const feeds = [BREAKING_FEEDS_GN,
+  const feeds = [BREAKING_FEEDS_GN, BREAKING_FEEDS_GN_UEFA,
     BREAKING_FEEDS_A[tick % BREAKING_FEEDS_A.length],
     BREAKING_FEEDS_B[tick % BREAKING_FEEDS_B.length]];
   const league = BREAKING_FOTMOB_LEAGUES[tick % BREAKING_FOTMOB_LEAGUES.length];
