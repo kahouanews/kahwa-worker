@@ -1917,7 +1917,7 @@ function validArabicText(t, minLen, maxLen) {
 // Parse a slot LLM reply (LLM_SLOT_PROMPT format) into an Arabic
 // headline + body. Returns null when the reply is not parseable or
 // either part fails the Arabic gate.
-function parseSlotLlm(text) {
+function parseSlotLlm(text, opts = {}) {
   if (!text) return null;
   let headline = "", body = "";
   const blocks = String(text).split(/\n\s*\n/);
@@ -1935,9 +1935,14 @@ function parseSlotLlm(text) {
   // Anti-filler (fix 2026-11-20, slot-quality): reject bodies opening
   // with the known generic-filler openers — the ghost output started
   // with "ستستعرض" and sailed through the Arabic gate. Same skip as
-  // any other arabic-gate failure.
-  const FILLER_OPENERS = ["ستستعرض", "تشير تقارير", "تستعرض", "في هذا الخبر"];
-  if (FILLER_OPENERS.some((o) => body.startsWith(o))) return null;
+  // any other arabic-gate failure. SPORTS ONLY (fix 2026-11-20,
+  // sports-only): News/Haya revert to the pre-#42 parse (Arabic gate
+  // only). opts.strictFiller defaults to true, so any other caller
+  // keeps the #42 behaviour; postPickedItem passes false for News/Haya.
+  if (opts.strictFiller !== false) {
+    const FILLER_OPENERS = ["ستستعرض", "تشير تقارير", "تستعرض", "في هذا الخبر"];
+    if (FILLER_OPENERS.some((o) => body.startsWith(o))) return null;
+  }
   return { headline, body };
 }
 
@@ -3381,7 +3386,7 @@ const SLOT_MAX_AGE_MIN = 120;
 const SLOT_SCORE_RE = /\d+\s*-\s*\d+/; // "2-1"
 const SLOT_DIGIT_RE = /[\d\u0660-\u0669\u06F0-\u06F9]/; // Latin + Arabic-Indic digits
 const SLOT_RESULT_VERBS = ["beat", "beats", "beaten", "win", "wins", "won", "drew", "drawn", "lost", "lose", "loses", "return", "returns", "returned", "فاز", "فازت", "يفوز", "خسر", "خسرت", "يخسر", "تعادل", "يتعادل", "عاد", "يعود"];
-const SLOT_ANNOUNCE_VERBS = ["announce", "announces", "announced", "confirm", "confirms", "confirmed", "sign", "signs", "signed", "signing", "join", "joins", "joined", "agree", "agrees", "agreed", "admits", "admit", "ruled out", "out for", "يعلن", "أعلن", "أعلنت", "يوقع", "وقّع", "وقع عقد", "ينضم", "انضم", "التعاقد", "تعاقد", "سيغيب", "يغيب", "يغيب عن", "سيفوت"];
+const SLOT_ANNOUNCE_VERBS = ["announce", "announces", "announced", "confirm", "confirms", "confirmed", "sign", "signs", "signed", "signing", "join", "joins", "joined", "agree", "agrees", "agreed", "admits", "admit", "ruled out", "out for", "يعلن", "أعلن", "أعلنت", "تعلن", "يوقع", "وقّع", "وقع عقد", "ينضم", "انضم", "التعاقد", "تعاقد", "سيغيب", "يغيب", "يغيب عن", "سيفوت"];
 const SLOT_OFFICIAL_MARKERS = ["official", "officially", "رسمي", "رسمياً", "رسميا"];
 const SLOT_KNOCKOUT_MARKERS = ["ربع النهائي", "ربع نهائي", "نصف النهائي", "نصف نهائي", "quarter-final", "semi-final", "knockout"];
 const SLOT_TOP_COMPETITIONS = ["دوري الأمم", "nations league", "كأس الأمم", "afcon", "كأس العالم", "world cup", "دوري أبطال أوروبا", "champions league", "ucl"];
@@ -3459,33 +3464,41 @@ async function pickFreshItem(env, page, date, extraSeen = new Set()) {
   }
   const seenRaw = await env.KAHWA_STATE.get(seenKey(date)).catch(() => null);
   const seen = new Set(seenRaw ? JSON.parse(seenRaw) : []);
-  // Slot-quality (fix 2026-11-20): score every candidate and take the
-  // HIGHEST scorer, not the first in feed order — BBC's top 5 are all
-  // soft features. Age gate: an item older than SLOT_MAX_AGE_MIN (2 h)
-  // is not news any more (the ghost feature was 5h22m old). A slot
-  // needs a scorer >= SLOT_MIN_SCORE and a concrete fact; otherwise
-  // the slot is skipped and the T+90 sweep retries the next slot.
   const nowMs = Date.now();
-  const scored = [...candidates]
-    .map((it) => ({ ...it, slotScore: scoreSlotItem(it).score }))
-    .sort((a, b) => (b.slotScore - a.slotScore) || ((b.corroborated ? 1 : 0) - (a.corroborated ? 1 : 0)));
-  for (const it of scored) {
+  // Slot-quality (fix 2026-11-20) — SPORTS ONLY (fix 2026-11-20,
+  // sports-only): the scorer/age/facts/photo gates live in this SHARED
+  // picker, so they silenced News + Haya slots too (14:30 CET both
+  // recorded "empty"). Only Sports slots are scored; News/Haya revert
+  // to the pre-#42 pick — first passing item in feed order, no age,
+  // score, facts or photo-size gates. The presence-only photo gate in
+  // postPickedItem (PR #40) still applies to every page. Consequence
+  // (pre-#42 behaviour, documented): an imageless first item can win
+  // a News/Haya pick and then be refused by postPickedItem.
+  const sportsOnly = category === "sports";
+  const ordered = sportsOnly
+    ? [...candidates]
+        .map((it) => ({ ...it, slotScore: scoreSlotItem(it).score }))
+        .sort((a, b) => (b.slotScore - a.slotScore) || ((b.corroborated ? 1 : 0) - (a.corroborated ? 1 : 0)))
+    : candidates;
+  for (const it of ordered) {
     const hash = fnv1a((it.guid || it.link || it.title).trim());
     if (seen.has(hash) || extraSeen.has(hash)) continue;    // already posted today
     if (containsBanned(it.title + " " + it.description)) continue; // HANDOVER §3
     if (category === "sports" && isNonSoccerSports(it.title + " " + it.description)) continue; // soccer-only (fix 2026-11-20)
-    const ageMs = nowMs - Date.parse(it.pubDate || "");
-    if (!it.pubDate || Number.isNaN(ageMs) || ageMs < 0 || ageMs > SLOT_MAX_AGE_MIN * 60000) continue; // stale or undated
-    if (it.slotScore < SLOT_MIN_SCORE) continue; // not news, not fresh enough
-    if (!hasConcreteFact(it)) continue; // no fact to write from
-    // Photo filter (fix 2026-11-20, slot-quality, revision before PR):
-    // the size gate must ALSO run here, not only in postPickedItem —
-    // otherwise a top-scoring Guardian item (700 px max) or an
-    // imageless UEFA-mirror item wins the pick and then fails the gate,
-    // blocking the whole slot even when a BBC runner-up would post.
-    // postPickedItem keeps the same gates as belt-and-braces.
-    if (!it.image) continue; // slot needs a photo (postPickedItem refuses text-only)
-    if (!(it.imageWidth >= 800 && it.imageHeight >= 450)) continue; // photo too small
+    if (sportsOnly) {
+      const ageMs = nowMs - Date.parse(it.pubDate || "");
+      if (!it.pubDate || Number.isNaN(ageMs) || ageMs < 0 || ageMs > SLOT_MAX_AGE_MIN * 60000) continue; // stale or undated
+      if (it.slotScore < SLOT_MIN_SCORE) continue; // not news, not fresh enough
+      if (!hasConcreteFact(it)) continue; // no fact to write from
+      // Photo filter (fix 2026-11-20, slot-quality, revision before PR):
+      // the size gate must ALSO run here, not only in postPickedItem —
+      // otherwise a top-scoring Guardian item (700 px max) or an
+      // imageless UEFA-mirror item wins the pick and then fails the gate,
+      // blocking the whole slot even when a BBC runner-up would post.
+      // postPickedItem keeps the same gates as belt-and-braces.
+      if (!it.image) continue; // slot needs a photo (postPickedItem refuses text-only)
+      if (!(it.imageWidth >= 800 && it.imageHeight >= 450)) continue; // photo too small
+    }
     return { picked: { ...it, hash, corroborated: !!it.corroborated }, seen, feedsChecked: feeds.length };
   }
   return { picked: null, reason: "no fresh news item", seen, feedsChecked: feeds.length };
@@ -3517,12 +3530,14 @@ async function postPickedItem(env, page, date, picked, seen, recordKey, base, at
   const meta = CATEGORY_META[category];
   const live = isLive(env);
 
-  // Source-facts gate (fix 2026-11-20, slot-quality, slots only):
-  // never ask the LLM to write from a source with no concrete fact —
-  // the ghost teaser had zero facts and the model invented generic
-  // filler. A missed slot is better than a bad post; the T+90 sweep
-  // retries the next slot. Breaking is exempt (urgency outweighs it).
-  if (!opts.breakingRewrite && !hasConcreteFact(picked)) {
+  // Source-facts gate (fix 2026-11-20, slot-quality, SPORTS slots
+  // only — fix 2026-11-20, sports-only): never ask the LLM to write
+  // from a source with no concrete fact — the ghost teaser had zero
+  // facts and the model invented generic filler. A missed slot is
+  // better than a bad post; the T+90 sweep retries the next slot.
+  // Breaking is exempt (urgency outweighs it); News/Haya revert to
+  // the pre-#42 behaviour (no facts gate).
+  if (!opts.breakingRewrite && category === "sports" && !hasConcreteFact(picked)) {
     log("slot_failed", { ...base, reason: "no concrete fact in source, skipped" });
     return { ok: false, reason: "no concrete fact" };
   }
@@ -3557,7 +3572,7 @@ async function postPickedItem(env, page, date, picked, seen, recordKey, base, at
     const body = llmText || templateText(picked);
     message = buildBreakingMessage(category, body, picked.sourceName);
   } else {
-    const parsed = parseSlotLlm(llmText);
+    const parsed = parseSlotLlm(llmText, { strictFiller: category === "sports" });
     if (!parsed) {
       log("slot_failed", { ...base, reason: "arabic gate: no usable Arabic headline+body, skipped" });
       return { ok: false, reason: "arabic gate" };
@@ -3581,14 +3596,15 @@ async function postPickedItem(env, page, date, picked, seen, recordKey, base, at
     log("slot_failed", { ...base, reason: "no photo — text-only refused" });
     return { ok: false, reason: "no photo" };
   }
-  // Photo-size gate (fix 2026-11-20, slot-quality, slots only): a
-  // slot photo must be at least 800x450 — the ghost post attached a
-  // 240x135 thumbnail full-size ("blurry photo"). No dimension
-  // metadata means the gate fails (BBC + Guardian + France24 + Ars
-  // always carry dimensions, directly or in the URL). Breaking posts
-  // are exempt (urgency outweighs the photo rule there — separate
-  // decision if wanted).
-  if (!opts.breakingRewrite && !(picked.imageWidth >= 800 && picked.imageHeight >= 450)) {
+  // Photo-size gate (fix 2026-11-20, slot-quality, SPORTS slots
+  // only — fix 2026-11-20, sports-only): a Sports slot photo must be
+  // at least 800x450 — the ghost post attached a 240x135 thumbnail
+  // full-size ("blurry photo"). No dimension metadata means the gate
+  // fails (BBC + Guardian + France24 + Ars always carry dimensions,
+  // directly or in the URL). Breaking posts are exempt (urgency
+  // outweighs the photo rule there — separate decision if wanted).
+  // News/Haya revert to the pre-#42 presence-only gate above.
+  if (!opts.breakingRewrite && category === "sports" && !(picked.imageWidth >= 800 && picked.imageHeight >= 450)) {
     log("slot_failed", { ...base, reason: "no photo — image too small", imageWidth: picked.imageWidth, imageHeight: picked.imageHeight });
     return { ok: false, reason: "image too small" };
   }
