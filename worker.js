@@ -896,6 +896,27 @@ const LLM_SLOT_PROMPT =
   "الخلاصة يجب أن تذكر حقيقة ملموسة من الخبر: اسم لاعب أو فريق، ونتيجة أو رقم أو تاريخ. " +
   "لا تبدأ بـ «ستستعرض» أو «تشير تقارير» ولا تكتب جملاً عامة بلا أسماء ولا أرقام.";
 
+// Haya slot prompt (owner 2026-11-21, Arabic-first headlines): Haya Tech
+// headlines are Arabic first; the English technical term stays in
+// parentheses ONLY when it has no clean Arabic equivalent — e.g.
+// «الذكاء الاصطناعي (AI)» / «وحدة معالجة الرسومات (GPU)». The shared
+// LLM_SLOT_PROMPT above (total English ban) stays untouched for
+// News/Sports. The Haya fact line is tech-flavoured (company / product /
+// technology) instead of the shared prompt's player-or-team line. The
+// Arabic gate (validArabicText: ratio >= 0.7, no Latin run >= 16) already
+// tolerates a short parenthetical term, so no gate change is needed.
+const LLM_SLOT_PROMPT_HAYA =
+  "أنت محرر أخبار تقنية عربي. اكتب للخبر التالي عنواناً عربياً قصيراً في السطر الأول، " +
+  "ثم سطراً فارغاً، ثم خلاصة في جملتين قصيرتين بالعربية الفصحى المبسطة، " +
+  "بدون رأي شخصي، بدون أسئلة للجمهور، بدون دعوة للتفاعل، بدون روابط، " +
+  "وبدون ذكر المغرب أو الإمارات أو الجزائر أو إسرائيل، وبدون أي عملة من هذه: ILS AED DZD MAD. " +
+  "العنوان عربي أولاً: اكتب المصطلح التقني بالعربية، وأبقِ الاسم الإنجليزي بين قوسين فقط " +
+  "عندما لا يوجد له مقابل عربي واضح، مثل «الذكاء الاصطناعي (AI)» و«وحدة معالجة الرسومات (GPU)»؛ " +
+  "لا تكتب جملة إنجليزية كاملة ولا اسماً إنجليزياً طويلاً في العنوان أو الخلاصة. " +
+  "الإجمالي أقل من 600 حرف. " +
+  "الخلاصة يجب أن تذكر حقيقة ملموسة من الخبر: اسم شركة أو منتج أو تقنية، ورقم أو تاريخ أو نتيجة. " +
+  "لا تبدأ بـ «ستستعرض» أو «تشير تقارير» ولا تكتب جملاً عامة بلا أسماء ولا أرقام.";
+
 // Ordered LLM leg table — BEST → WEAKEST, new legs on top, old
 // legs below as the safety net (owner rule 2026-11-07: add on top,
 // never delete). Statuses: "proven" (verified free tier),
@@ -3607,9 +3628,12 @@ async function postPickedItem(env, page, date, picked, seen, recordKey, base, at
     return { ok: false, reason: "no concrete fact" };
   }
   // Text: LLM first. Slots use the slot prompt (Arabic headline +
-  // body); breaking keeps its own rewrite path. The slot prompt is
-  // passed via opts so the breaking caller is untouched.
-  const llmText = await callLLM(env, picked, opts.breakingRewrite ? opts : { ...opts, systemPrompt: LLM_SLOT_PROMPT, arabicOnly: true });
+  // body); Haya (tech) slots use the Arabic-first Haya variant
+  // (LLM_SLOT_PROMPT_HAYA — English technical term in parentheses only
+  // when it has no clean Arabic equivalent); breaking keeps its own
+  // rewrite path. The slot prompt is passed via opts so the breaking
+  // caller is untouched.
+  const llmText = await callLLM(env, picked, opts.breakingRewrite ? opts : { ...opts, systemPrompt: category === "tech" ? LLM_SLOT_PROMPT_HAYA : LLM_SLOT_PROMPT, arabicOnly: true });
   // BREAKING + ORIGINALITY (owner 19 Nov, FATEFUL — Facebook "Limited
   // Originality of Content"): a breaking post is LLM-only and must be
   // a real rewrite. No draft, or a draft too close to the source, means
