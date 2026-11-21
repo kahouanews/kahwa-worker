@@ -4412,6 +4412,12 @@ async function sweepRecover(env, date, jobs) {
 // worker's news rule (HANDOVER §3); it is the sports rule.
 // Dedupe: the day's shared seen set (kahwa:seen:<date>) — a story
 // posted by a slot is never re-posted by breaking and vice versa.
+// PLUS per-event dedupe (fix 2026-11-20, per-event-dedupe): the seen set
+// is per-ITEM (hash = fnv1a(guid||link||title)), so the same event in two
+// outlets' wordings has two hashes and posts twice. The event set
+// (brk:events:sports:<date>, see recordBreakingEvent) stores the cleaned
+// title of every breaking post made today; a candidate whose title
+// overlaps a stored title by >= 0.7 is the same event and is skipped.
 // Record keys: brk:sports:<date>:<hash> (same value shape as slot
 // keys). Single-source is enough for breaking — speed beats
 // corroboration; the feed list admits reputable outlets only.
@@ -4478,6 +4484,44 @@ const BREAKING_BLOCK_COUNT_KEY = (date, block) => `brk:count:sports:${date}:b${b
 const BREAKING_FLEX_COUNT_KEY = (date) => `brk:flex:sports:${date}`;
 const BREAKING_MAJOR_COUNT_KEY = (date) => `brk:major:sports:${date}`;
 const BREAKING_RECORD_KEY = (date, hash) => `brk:sports:${date}:${hash}`;
+// ------------------------------------------------------------------
+// Per-event dedupe (fix 2026-11-20): title-similarity over the stored
+// titles of today's breaking posts, NOT a teams/competition key —
+// extracting teams from free text needs a roster that rots, and the
+// same tokenOverlap threshold already proved itself in pickFreshItem
+// corroboration (0.6) — but dedupe uses 0.7, not 0.6: at 0.6 a same-day
+// draw-vs-result pair for the same two teams overlaps 0.625 and would
+// wrongly dedupe (verified by direct test, test-dedupe.mjs). At 0.7
+// every same-event wording pair in the corpus still matches (>= 0.8)
+// and that distinct pair does not. Same-day only (the key carries the
+// date; TTL 7 d, like seen). Capped at 50 entries (breaking posts at
+// most 13/day: 10 ordinary + 3 major). False-positive note: two
+// different same-day stories about the same two teams can still
+// overlap >= 0.7 in principle — the cost is one skipped breaking post,
+// and the slot path still covers the story. Preview/dry-run never
+// records (no post happened).
+// ------------------------------------------------------------------
+const BREAKING_EVENT_SIM_THRESHOLD = 0.7;
+const BREAKING_EVENTS_MAX = 50;
+const breakingEventsKey = (date) => `brk:events:sports:${date}`;
+async function readBreakingEvents(env, date) {
+  const raw = await env.KAHWA_STATE.get(breakingEventsKey(date)).catch(() => null);
+  if (!raw) return [];
+  try { const arr = JSON.parse(raw); return Array.isArray(arr) ? arr : []; } catch { return []; }
+}
+function eventMatchesTitle(title, events) {
+  const t = String(title || "").trim();
+  if (!t || !events.length) return false;
+  return events.some((ev) => ev && ev.title && tokenOverlap(t, ev.title) >= BREAKING_EVENT_SIM_THRESHOLD);
+}
+async function recordBreakingEvent(env, date, title, hash) {
+  const clean = String(title || "").trim();
+  if (!clean) return;
+  const events = await readBreakingEvents(env, date);
+  if (eventMatchesTitle(clean, events)) return; // already recorded
+  events.push({ title: clean, hash: hash || null, at: new Date().toISOString() });
+  await env.KAHWA_STATE.put(breakingEventsKey(date), JSON.stringify(events.slice(-BREAKING_EVENTS_MAX)), { expirationTtl: KV_TTL_SEEN_S }).catch(() => {});
+}
 // UTC hour -> 6-hour block (0: 00-06, 1: 06-12, 2: 12-18, 3: 18-24).
 function breakingBlockOf(hourUtc) { return Math.floor(hourUtc / BREAKING_BLOCK_HOURS); }
 
@@ -4703,8 +4747,11 @@ async function fetchFotMobNews(league) {
 
 // Pick the HIGHEST-SCORING fresh breaking item: published within
 // BREAKING_MAX_AGE_MIN, unseen today, sports-clean, score >=
-// BREAKING_MIN_SCORE. Ties -> freshest. Returns {picked, seen,
-// unimportant} (unimportant = fresh clean items below the threshold).
+// BREAKING_MIN_SCORE, and not the same EVENT as a breaking post already
+// made today (per-event dedupe — two outlets' wordings of one event
+// post once). Ties -> freshest. Returns {picked, seen, unimportant,
+// eventDupes} (unimportant = fresh clean items below the threshold,
+// eventDupes = fresh important items skipped as same-event).
 async function pickBreakingItem(env, date, nowMs) {
   const tick = Math.floor(nowMs / 300000);
   const feeds = [BREAKING_FEEDS_GN, BREAKING_FEEDS_GN_UEFA,
@@ -4722,7 +4769,8 @@ async function pickBreakingItem(env, date, nowMs) {
   candidates.sort((a, b) => breakingAgeMin(a, nowMs) - breakingAgeMin(b, nowMs));
   const seenRaw = await env.KAHWA_STATE.get(seenKey(date)).catch(() => null);
   const seen = new Set(seenRaw ? JSON.parse(seenRaw) : []);
-  let best = null, bestScore = -1, unimportant = 0;
+  const events = await readBreakingEvents(env, date);
+  let best = null, bestScore = -1, unimportant = 0, eventDupes = 0;
   for (const it of candidates) {
     const age = breakingAgeMin(it, nowMs);
     if (age > BREAKING_MAX_AGE_MIN) continue;
@@ -4731,14 +4779,19 @@ async function pickBreakingItem(env, date, nowMs) {
     if (containsBannedSports(it.title + " " + it.description)) continue;
     const { score, reasons } = scoreBreakingItem(it);
     if (score < BREAKING_MIN_SCORE) { unimportant++; continue; }
+    // Per-event dedupe: compare the CLEANED title (GN " - outlet"
+    // suffix stripped, same as the stored titles) against today's
+    // posted events. A second wording of a posted event is skipped
+    // even though its item hash is new.
+    if (eventMatchesTitle(cleanBreakingTitle(it.title, it.sourceName), events)) { eventDupes++; continue; }
     if (score > bestScore || (score === bestScore && (!best || age < best.ageMin))) {
       best = it; bestScore = score;
       best.hash = hash; best.score = score; best.scoreReasons = reasons; best.ageMin = age;
     }
   }
-  if (!best) return { picked: null, reason: "no fresh important breaking item", seen, unimportant };
+  if (!best) return { picked: null, reason: "no fresh important breaking item", seen, unimportant, eventDupes };
   const title = cleanBreakingTitle(best.title, best.sourceName);
-  return { picked: { ...best, title }, seen, unimportant };
+  return { picked: { ...best, title }, seen, unimportant, eventDupes };
 }
 
 // Breaking budget: which lane, if any, may post this item?
@@ -4791,9 +4844,9 @@ async function runBreaking(env, opts = {}) {
   // polls. The LLM is only called when a lane exists (a post will
   // actually happen); a capped ordinary item costs one poll, no LLM.
   const block = breakingBlockOf(now.getUTCHours());
-  const { picked, seen, unimportant } = await pickBreakingItem(env, date, nowMs);
+  const { picked, seen, unimportant, eventDupes } = await pickBreakingItem(env, date, nowMs);
   if (!picked) {
-    log("breaking_none", { ...base, unimportant: unimportant || 0 });
+    log("breaking_none", { ...base, unimportant: unimportant || 0, event_dupes: eventDupes || 0 });
     return { ok: false, reason: "no fresh breaking item" };
   }
   const budget = await breakingBudget(env, date, block);
@@ -4819,6 +4872,10 @@ async function runBreaking(env, opts = {}) {
       : lane === "flex" ? budget.flex
       : budget.blocks[block];
     await env.KAHWA_STATE.put(laneKey, String(laneCount + 1), { expirationTtl: KV_TTL_SEEN_S }).catch(() => {});
+    // Per-event dedupe: record the posted event (cleaned title) so a
+    // second outlet's wording of the same event is skipped on later
+    // ticks. Real posts only — dry-run / preview record nothing.
+    await recordBreakingEvent(env, date, picked.title, picked.hash);
   }
   return res;
 }
