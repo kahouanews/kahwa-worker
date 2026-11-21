@@ -5340,6 +5340,14 @@ export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
 
+    // --- GET /ping: public liveness probe (no auth, no data) ---
+    // UptimeRobot free tier treats any non-2xx status as DOWN before
+    // keyword matching, so the worker needs one unauthenticated 200
+    // endpoint for external monitoring. Returns nothing but {"ok":true}.
+    if (request.method === "GET" && url.pathname === "/ping") {
+      return Response.json({ ok: true }, { status: 200 });
+    }
+
     // --- GET /health: watchdog heartbeat (GLUE.md §3.1) ---
     if (request.method === "GET" && url.pathname === "/health") {
       const auth = glueAuth(request, env);
