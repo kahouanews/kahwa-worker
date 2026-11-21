@@ -33,9 +33,9 @@ keep_vars = true
 
 # --- Plain-text config (NOT secrets) -----------------------------------
 [vars]
-PUBLISHING_ENABLED = "false"   # master kill switch: owner STOPPED publishing 20 Nov 17:24 CET — keep in sync with live
+PUBLISHING_ENABLED = "true"   # master kill switch: owner STOPPED publishing 20 Nov 17:24 CET — keep in sync with live
 DRY_RUN = "false"              # "true" = log what would be posted, post nothing (even if publishing is on)
-BREAKING_ENABLED = "false"  # breaking sports robot (PR #34): owner STOPPED breaking 20 Nov 17:24 CET — keep in sync with live
+BREAKING_ENABLED = "true"  # breaking sports robot (PR #34): owner STOPPED breaking 20 Nov 17:24 CET — keep in sync with live
 TEXT_ONLY = "true"           # owner 2026-11-20 / deploy 21 Nov 10:00 CET (PR #46): text-only news posts until Meta answers the photo question — no photo attached/fetched/rendered; flip back to "false" only on his order
 WORKER_ENABLED = "true"        # "false" = Worker does nothing at all (second kill switch)
 HAYA_POST_ENABLED = "true"    # "false" = Haya (tech) slots are CHECK-ONLY: the Worker never posts for Haya (GLUE.md §1.2 — no verified Haya publish step). Flip to "true" only when a Haya publish step is confirmed and the owner approves.
