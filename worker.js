@@ -613,14 +613,14 @@ function extractItemImage(block, feedUrl) {
   return best;
 }
 
-function parseRssItems(xml, feedUrl) {
+function parseRssItems(xml, feedUrl, maxItems = MAX_ITEMS_PER_FEED) {
   const items = [];
   // RSS <item> blocks first, then Atom <entry> blocks.
   const blocks = [...xml.matchAll(/<item>([\s\S]*?)<\/item>/gi)].map((m) => m[1]);
   if (blocks.length === 0) {
     for (const m of xml.matchAll(/<entry>([\s\S]*?)<\/entry>/gi)) blocks.push(m[1]);
   }
-  for (const b of blocks.slice(0, MAX_ITEMS_PER_FEED)) {
+  for (const b of blocks.slice(0, maxItems)) {
     const title = tagContent(b, "title");
     if (!title) continue;
     // Atom links are <link href="..."/>; RSS links are <link>...</link>.
@@ -649,11 +649,11 @@ function parseRssItems(xml, feedUrl) {
   return items;
 }
 
-function parseJsonFeed(text, feedUrl) {
+function parseJsonFeed(text, feedUrl, maxItems = MAX_ITEMS_PER_FEED) {
   try {
     const j = JSON.parse(text);
     const arr = Array.isArray(j.items) ? j.items : [];
-    return arr.slice(0, MAX_ITEMS_PER_FEED).map((it) => {
+    return arr.slice(0, maxItems).map((it) => {
       const item = {
         title: cleanText(it.title || ""),
         link: it.url || it.external_url || "",
@@ -670,10 +670,10 @@ function parseJsonFeed(text, feedUrl) {
   }
 }
 
-async function fetchFeed(feed) {
+async function fetchFeed(feed, maxItems = MAX_ITEMS_PER_FEED) {
   const text = await fetchCappedText(feed.url, MAX_FEED_BYTES, FETCH_TIMEOUT_MS);
   if (!text) return [];
-  return feed.type === "json" ? parseJsonFeed(text, feed.url) : parseRssItems(text, feed.url);
+  return feed.type === "json" ? parseJsonFeed(text, feed.url, maxItems) : parseRssItems(text, feed.url, maxItems);
 }
 
 // ------------------------------------------------------------------
@@ -3680,7 +3680,14 @@ const SLOT_ACCUSE_VERBS = ["accuses", "accused", "accusation", "اتهام", "ي
 // ghost feature would gain a fact). Banned names are never
 // entities — banned items are skipped before scoring.
 const SLOT_REPORT_VERBS = ["يقول", "تقول", "قال", "أكد", "كشف", "حذر", "أشار", "نفى", "أدان", "دعا", "أصدر", "قرر", "وافق", "رفض", "أضاف", "says", "said", "reveals", "warns", "urges", "declares"];
-const SLOT_EVENT_NOUNS = ["محادثات", "مفاوضات", "هجوم", "انفجار", "إصابة", "قتلى", "اشتباكات", "قصف", "غارة", "زلزال", "مؤتمر", "انتخابات", "حكم", "عقوبات", "صواريخ", "attack", "explosion", "blast", "injured", "killed", "clashes", "strikes", "airstrike", "earthquake", "summit", "conference", "election", "verdict", "sanctions", "missiles", "talks", "negotiations"];
+// Tech-event nouns (radical fix 2026-11-21, Haya starved): a hack /
+// breach / outage IS a news event, but the slot scorer had no signal
+// for it — fresh TechCrunch headlines ("Trump says reported FBI
+// database hack is 'not good'", 21 Nov) scored 15 and never reached
+// the 25 threshold. "data leak" (not bare "leak") — bare "leak" would
+// match "leaked" in a feature title and inflate it. Single line: the
+// test-slot harness extracts this const by its first line.
+const SLOT_EVENT_NOUNS = ["محادثات", "مفاوضات", "هجوم", "انفجار", "إصابة", "قتلى", "اشتباكات", "قصف", "غارة", "زلزال", "مؤتمر", "انتخابات", "حكم", "عقوبات", "صواريخ", "attack", "explosion", "blast", "injured", "killed", "clashes", "strikes", "airstrike", "earthquake", "summit", "conference", "election", "verdict", "sanctions", "missiles", "talks", "negotiations", "hack", "hacked", "hacking", "hacker", "breach", "breached", "cyberattack", "cyber attack", "ransomware", "malware", "vulnerability", "data leak", "outage", "اختراق", "اخترق", "مخترق", "قرصنة", "تسريب", "تسرب", "ثغرة", "ثغرات", "هجوم سيبراني", "هجوم إلكتروني", "برمجية خبيثة", "انقطاع"];
 const SLOT_NEWS_ENTITIES = ["إيران", "سوريا", "لبنان", "اليمن", "السودان", "ليبيا", "العراق", "فلسطين", "أوكرانيا", "روسيا", "الأمم المتحدة", "الناتو", "البنك المركزي", "Iran", "Syria", "Lebanon", "Yemen", "Sudan", "Libya", "Iraq", "Palestine", "Ukraine", "Russia", "United Nations", "NATO", "central bank"];
 const SLOT_TECH_VERBS = ["يطلق", "تطلق", "يطرح", "launches", "unveils", "releases", "rolls out", "debuts", "ships"];
 // Stopwords for hasNamedPerson: capitalized words that are competitions,
@@ -3776,6 +3783,9 @@ async function pickFreshItem(env, page, date, extraSeen = new Set()) {
   const category = pageToCategory(page);
   const feeds = FEEDS[category] || [];
   let candidates = [];
+  // Feed-2 fallback pool (radical fix 2026-11-21, Haya starved): items
+  // from the later feeds, tried ONLY when feed 1 yields no pick.
+  let fallbackCandidates = [];
   for (let fi = 0; fi < feeds.length; fi++) {
     const items = await fetchFeed(feeds[fi]);
     if (items.length === 0) continue;
@@ -3785,9 +3795,10 @@ async function pickFreshItem(env, page, date, extraSeen = new Set()) {
       // Second feed: prefer a story that matches a first-feed story.
       for (const it of items) {
         const match = candidates.find((c) => tokenOverlap(c.title, it.title) >= 0.6);
-        if (match) { match.corroborated = true; }
+        if (match) { match.corroborated = true; it.corroborated = true; }
       }
       if (candidates.length === 0) candidates = items.map((it) => ({ ...it, sourceName: feeds[fi].name }));
+      else fallbackCandidates.push(...items.map((it) => ({ ...it, sourceName: feeds[fi].name })));
     }
     if (candidates.length > 0 && fi === 0) {
       // Feed 1 gave candidates; still fetch the later feeds once to corroborate.
@@ -3814,32 +3825,48 @@ async function pickFreshItem(env, page, date, extraSeen = new Set()) {
   // in postPickedItem (PR #40) still applies to every page.
   // The soccer-only feed filter below stays Sports-only — it is a
   // page-content rule, not a quality gate.
-  const ordered = [...candidates]
-    .map((it) => ({ ...it, slotScore: scoreSlotItem(it).score }))
-    .sort((a, b) => (b.slotScore - a.slotScore) || ((b.corroborated ? 1 : 0) - (a.corroborated ? 1 : 0)));
-  for (const it of ordered) {
-    const hash = fnv1a((it.guid || it.link || it.title).trim());
-    if (seen.has(hash) || extraSeen.has(hash)) continue;    // already posted today
-    if (containsBanned(it.title + " " + it.description)) continue; // HANDOVER §3
-    if (category === "sports" && isNonSoccerSports(it.title + " " + it.description)) continue; // soccer-only (fix 2026-11-20)
-    const ageMs = nowMs - Date.parse(it.pubDate || "");
-    if (!it.pubDate || Number.isNaN(ageMs) || ageMs < 0 || ageMs > SLOT_MAX_AGE_MIN * 60000) continue; // stale or undated
-    if (it.slotScore < SLOT_MIN_SCORE) continue; // not news, not fresh enough
-    if (!hasConcreteFact(it)) continue; // no fact to write from
-    // Photo filter (fix 2026-11-20, slot-quality, revision before PR):
-    // the size gate must ALSO run here, not only in postPickedItem —
-    // otherwise a top-scoring small-photo item (Guardian 700 px max,
-    // an imageless UEFA-mirror item) wins the pick and then fails the
-    // gate, blocking the whole slot even when a BBC runner-up would
-    // post. postPickedItem keeps the same gates as belt-and-braces.
-    // TEXT_ONLY (owner 2026-11-20): when on, the filter is skipped —
-    // an imageless item may win the pick and posts as text.
-    if (!isTextOnly(env)) {
-      if (!it.image) continue; // slot needs a photo (postPickedItem refuses text-only)
-      if (!(it.imageWidth >= 800 && it.imageHeight >= 450)) continue; // photo too small
+  // Selection pass (shared by the feed-1 list and the fallback list):
+  // highest scorer first, then the age / score / facts / photo gates.
+  const selectFrom = (list) => {
+    const ordered = [...list]
+      .map((it) => ({ ...it, slotScore: scoreSlotItem(it).score }))
+      .sort((a, b) => (b.slotScore - a.slotScore) || ((b.corroborated ? 1 : 0) - (a.corroborated ? 1 : 0)));
+    for (const it of ordered) {
+      const hash = fnv1a((it.guid || it.link || it.title).trim());
+      if (seen.has(hash) || extraSeen.has(hash)) continue;    // already posted today
+      if (containsBanned(it.title + " " + it.description)) continue; // HANDOVER §3
+      if (category === "sports" && isNonSoccerSports(it.title + " " + it.description)) continue; // soccer-only (fix 2026-11-20)
+      const ageMs = nowMs - Date.parse(it.pubDate || "");
+      if (!it.pubDate || Number.isNaN(ageMs) || ageMs < 0 || ageMs > SLOT_MAX_AGE_MIN * 60000) continue; // stale or undated
+      if (it.slotScore < SLOT_MIN_SCORE) continue; // not news, not fresh enough
+      if (!hasConcreteFact(it)) continue; // no fact to write from
+      // Photo filter (fix 2026-11-20, slot-quality, revision before PR):
+      // the size gate must ALSO run here, not only in postPickedItem —
+      // otherwise a top-scoring small-photo item (Guardian 700 px max,
+      // an imageless UEFA-mirror item) wins the pick and then fails the
+      // gate, blocking the whole slot even when a BBC runner-up would
+      // post. postPickedItem keeps the same gates as belt-and-braces.
+      // TEXT_ONLY (owner 2026-11-20): when on, the filter is skipped —
+      // an imageless item may win the pick and posts as text.
+      if (!isTextOnly(env)) {
+        if (!it.image) continue; // slot needs a photo (postPickedItem refuses text-only)
+        if (!(it.imageWidth >= 800 && it.imageHeight >= 450)) continue; // photo too small
+      }
+      return { ...it, hash, corroborated: !!it.corroborated };
     }
-    return { picked: { ...it, hash, corroborated: !!it.corroborated }, seen, feedsChecked: feeds.length };
-  }
+    return null;
+  };
+  // Feed-2 fallback (radical fix 2026-11-21, Haya starved): when feed 1
+  // yields no pick — its items are all stale / below the score gate
+  // (Ars Technica publishes ~5/day; its freshest item was 411 min old
+  // at 19:52 CET 21 Nov vs the 240-min gate) — the later feeds' items
+  // become candidates through the SAME gates. Feed 2 never overrides
+  // a feed-1 pick; it only rescues an otherwise empty slot. The
+  // UEFA-mirror feed (Sports feed 3) is in the same pool: under
+  // TEXT_ONLY its imageless items may post as text, and when photos
+  // return the photo gate above blocks them again automatically.
+  const picked = selectFrom(candidates) || (fallbackCandidates.length > 0 ? selectFrom(fallbackCandidates) : null);
+  if (picked) return { picked, seen, feedsChecked: feeds.length };
   return { picked: null, reason: "no fresh news item", seen, feedsChecked: feeds.length };
 }
 
@@ -4824,6 +4851,14 @@ const BREAKING_FOTMOB_LEAGUES = [
 ];
 const BREAKING_MAX_AGE_MIN = 30;
 const BREAKING_MAX_PER_DAY = 10; // owner 19 Nov 2026 (was 5)
+// Items parsed per breaking feed (radical fix 2026-11-21): Google News
+// sorts by RELEVANCE, not recency — the fresh items sit below the
+// top-5 cut (21 Nov, live: GN-ar freshest at position 12, Kooora
+// fresh at 22/25, beIN Doué injury at 35, Reuters fresh at 46).
+// The slot feeds stay at MAX_ITEMS_PER_FEED=5 (recency-sorted, the
+// top 5 is the freshest 5). 40 catches every fresh item that scored
+// above 0 in the 21 Nov pool; the Reuters NFL item at 46 scored 0.
+const BREAKING_MAX_ITEMS_PER_FEED = 40;
 // No day window (owner 19 Nov 2026): the robot runs around the
 // clock — the old BREAKING_DAY_START_UTC / BREAKING_DAY_END_UTC
 // constants are removed, not just unused.
@@ -4971,7 +5006,14 @@ function scoreBreakingItem(it) {
   // Arabic verb forms matter: يعلن (announces) ≠ أعلن (announced) as a
   // substring — both forms (and the present tense of the other verbs)
   // must be listed, or real announcements score 0 on "official".
-  if (has("رسمي", "رسمياً", "رسميا", "official", "confirms", "announces", "أعلن", "يعلن", "تعلن", "أعلنت", "يكشف")) add(30, "official");
+  // "official" is a WHOLE WORD here: the substring matched "officials"
+  // (match referees) — a Leeds 4-1 Chelsea match report scored +30
+  // on it (official+big-club=40, 21 Nov) and a BBC handball-opinion
+  // piece did too. "officially" still counts. "يكشف" (reveals) is NOT
+  // an official confirmation — a Laporta interview scored 30 on it
+  // (21 Nov) — removed from this list.
+  const officialWord = /\bofficial(ly)?\b/i.test(t);
+  if (officialWord || has("رسمي", "رسمياً", "رسميا", "confirms", "announces", "أعلن", "يعلن", "تعلن", "أعلنت")) add(30, "official");
   if (hasTitle("كأس أمم إفريقيا", "afcon", "أمم إفريقيا")) add(25, "afcon");
   if (hasTitle("كأس العالم", "world cup")) add(25, "world-cup");
   if (hasTitle("دوري أبطال أوروبا", "champions league", "ucl")) add(20, "ucl");
@@ -5008,7 +5050,7 @@ function scoreBreakingItem(it) {
   // "وقع عقد" (signed a contract), "وقع رسمياً" (signed officially).
   if (has("انتقل", "ينتقل", "انضم", "ينضم", "يوقع", "وقّع", "وقع عقد", "وقع رسمياً", "joins", "signs", "completes move")) add(20, "transfer-done");
   if (has("مدرب جديد", "أقال", "يقيل", "تعيين مدرب", "appointed", "sacked")) add(20, "manager");
-  if (has("إصابة خطيرة", "يغيب حتى نهاية الموسم", "season-ending", "جراحة", "surgery", "يغيب لأسابيع")) add(15, "serious-injury");
+  if (has("إصابة خطيرة", "إصابة قوية", "يغيب حتى نهاية الموسم", "season-ending", "strong injury", "جراحة", "surgery", "يغيب لأسابيع")) add(15, "serious-injury");
   if (has("إصابة", "أصيب", "injured", "يغيب عن")) add(5, "injury");
   if (has("عودة", "عاد", "returns", "يعود")) add(5, "return");
   if (has("رقم قياسي", "record")) add(15, "record");
@@ -5022,7 +5064,7 @@ function scoreBreakingItem(it) {
   if (BREAKING_BIG_CLUBS.some((c) => title.includes(c))) add(10, "big-club");
   if (BREAKING_NATIONAL_TEAMS.some((c) => title.includes(c))) add(10, "national-team");
   // Penalties: rumour (unless officially confirmed), friendly, FPL, opinion.
-  if (!has("رسمي", "رسمياً", "رسميا", "official") && has("تقارير", "يقال", "مهتم", "reports", "interested", "monitoring", "يفكر", "قد يرحل", "could leave", "rumour", "شائعة")) { score -= 15; reasons.push("rumour"); }
+  if (!officialWord && !has("رسمي", "رسمياً", "رسميا") && has("تقارير", "يقال", "مهتم", "reports", "interested", "monitoring", "يفكر", "قد يرحل", "could leave", "rumour", "شائعة")) { score -= 15; reasons.push("rumour"); }
   if (has("ودية", "friendly")) { score -= 10; reasons.push("friendly"); }
   if (has("فانتازي", "fpl", "fantasy")) { score -= 30; reasons.push("fpl"); }
   if (has("رأي", "تحليل", "opinion", "analysis")) { score -= 15; reasons.push("opinion"); }
@@ -5124,7 +5166,7 @@ async function pickBreakingItem(env, date, nowMs) {
   const league = BREAKING_FOTMOB_LEAGUES[tick % BREAKING_FOTMOB_LEAGUES.length];
   // Parallel: one slow feed must not eat the tick (the LLM still needs ~7 s).
   const settled = await Promise.allSettled([
-    ...feeds.map((f) => fetchFeed(f).then((items) => items.map((it) => ({ ...it, sourceName: f.name })))),
+    ...feeds.map((f) => fetchFeed(f, BREAKING_MAX_ITEMS_PER_FEED).then((items) => items.map((it) => ({ ...it, sourceName: f.name })))),
     fetchFotMobNews(league).then((items) => items.map((it) => ({ ...it, sourceName: "FotMob — " + league.name }))),
   ]);
   let candidates = [];
