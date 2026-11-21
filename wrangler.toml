@@ -10,8 +10,8 @@
 #   (see the SECRETS section below). Page IDs are public numeric IDs;
 #   they are vars, but still replace the placeholders before deploy.
 # - The three kill-switch values in [vars] MUST match live at all times:
-#   PUBLISHING_ENABLED="false", BREAKING_ENABLED="false", DRY_RUN="false"
-#   (owner STOPPED publishing + breaking 20 Nov 17:24 CET). `wrangler deploy`
+#   PUBLISHING_ENABLED="true", BREAKING_ENABLED="true", DRY_RUN="false"
+#   (owner RESUMED publishing + breaking 21 Nov 11:38 CET). `wrangler deploy`
 #   REPLACES the live value of every var listed here with the file's
 #   value — keep_vars only protects vars ABSENT from this file. A stale
 #   value here silently turns the robot off on the next deploy (happened
@@ -33,12 +33,13 @@ keep_vars = true
 
 # --- Plain-text config (NOT secrets) -----------------------------------
 [vars]
-PUBLISHING_ENABLED = "true"   # master kill switch: owner STOPPED publishing 20 Nov 17:24 CET — keep in sync with live
+PUBLISHING_ENABLED = "true"    # master kill switch: owner RESUMED publishing 21 Nov 11:38 CET — keep in sync with live
 DRY_RUN = "false"              # "true" = log what would be posted, post nothing (even if publishing is on)
-BREAKING_ENABLED = "true"  # breaking sports robot (PR #34): owner STOPPED breaking 20 Nov 17:24 CET — keep in sync with live
+BREAKING_ENABLED = "true"   # breaking sports robot (PR #34): owner RESUMED breaking 21 Nov 11:38 CET — keep in sync with live
 TEXT_ONLY = "true"           # owner 2026-11-20 / deploy 21 Nov 10:00 CET (PR #46): text-only news posts until Meta answers the photo question — no photo attached/fetched/rendered; flip back to "false" only on his order
 WORKER_ENABLED = "true"        # "false" = Worker does nothing at all (second kill switch)
 HAYA_POST_ENABLED = "true"    # "false" = Haya (tech) slots are CHECK-ONLY: the Worker never posts for Haya (GLUE.md §1.2 — no verified Haya publish step). Flip to "true" only when a Haya publish step is confirmed and the owner approves.
+NEWS_POST_ENABLED = "false"   # owner-ordered NEWS STOP 21 Nov 2026 19:37 CET: "false" = the Worker never posts for News (slots, /burst, /desk-post, /slot-check, sweep, /run). Sports + Haya keep publishing. Flip back to "true" ONLY on the owner's order.
 HAYA_HC_CHECK_UUID = "2f5c74cde011967010ad4824ea575c808ce69bf4"  # Hermes T2 (radical-2 2026-11-19): Healthchecks ping key for haya-0800 — NOT a secret; plain var so the Worker can ping it. Keep in sync with the literal fallback in hcPingHaya (worker.js).
 
 # CAPACITY (vs schedule — see worker.js CAPACITY note):
@@ -74,7 +75,12 @@ BURST_MAX_PER_CALL = "2"        # max posts per /burst call (CPU: ~2–4 ms per 
 # email (signup_blocked) — at deploy the chain skips ranks 7–9
 # (no key) and falls through; the order is unchanged. Only
 # documented route: support@groq.com / console.groq.com/support.
-LLM_GROQ_MODEL = "qwen/qwen3.8-27b"   # rank 8 leg (PREVIEW, eval-only); rank 7 is hardcoded gpt-oss-120b in worker.js
+# LLM_GROQ_MODEL REMOVED 21 Nov 2026 19:50 CET (was "qwen/qwen3.8-27b"):
+# freed one var slot at the 64-var Workers Free ceiling for
+# NEWS_POST_ENABLED. Behaviour-neutral: the Groq key is PARKED and
+# absent from live secrets (ranks 7–9 never fire), and worker.js
+# falls back to the identical "qwen/qwen3.8-27b" if the var is
+# missing (v()/m() helpers). Do NOT re-add without freeing a slot.
 LLM_GROQ_ENDPOINT = "https://api.groq.com/openai/v1/chat/completions"
 # Z.ai (rank 3, TEST-FIRST): $0 on official pricing, no cap
 # published, UNPROVEN. Leave ZAI_TEST_ENABLED="false" until a live
