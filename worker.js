@@ -894,7 +894,12 @@ const LLM_SLOT_PROMPT =
   "وبدون ذكر المغرب أو الإمارات أو الجزائر أو إسرائيل، وبدون أي عملة من هذه: ILS AED DZD MAD. " +
   "الإجمالي أقل من 600 حرف. لا تكتب أي كلمة إنجليزية في العنوان أو الخلاصة. " +
   "الخلاصة يجب أن تذكر حقيقة ملموسة من الخبر: اسم لاعب أو فريق، ونتيجة أو رقم أو تاريخ. " +
-  "لا تبدأ بـ «ستستعرض» أو «تشير تقارير» ولا تكتب جملاً عامة بلا أسماء ولا أرقام.";
+  "لا تبدأ بـ «ستستعرض» أو «تشير تقارير» ولا تكتب جملاً عامة بلا أسماء ولا أرقام." +
+  // F2 §3D (2026-11-21): prompt hardening — pure simple Arabic only,
+  // every name/club transliterated; short simple sentences instead of
+  // generic filler when a clean Arabic sentence is hard.
+  " اكتب عربية فصحى مبسطة خالصة، بلا أي كلمة إنجليزية أو لاتينية، وترجم كل اسم لاعب ونادٍ إلى العربية. " +
+  "إذا تعذّرت عليك جملة عربية سليمة، اكتب جملاً قصيرة بسيطة بدلاً من حشو عام.";
 
 // Haya slot prompt (owner 2026-11-21, Arabic-first headlines): Haya Tech
 // headlines are Arabic first; the English technical term stays in
@@ -1161,7 +1166,9 @@ function llmLegs(env, overrides) {
     // 30 Jul 2026) — both known-dead; their vars were already
     // removed 2026-11-10. Ranks are not renumbered.
     // BazaarLink (rank 25, last resort): free $0, OpenAI-compatible
-    // (api.bazaarlink.ai/v1/chat/completions), model qwen/qwen3.7-flash.
+    // (api.bazaarlink.ai/v1/chat/completions), model qwen/qwen3.7-flash:free
+    // (:free suffix = $0/$0 per 1M tokens per live catalog probe 2026-11-21;
+    // the bare model bills $0.03/$0.13 per 1M).
     // Test call 2026-11-10 returned HTTP 200 with a correct Arabic
     // answer, cost $0. Free quota is small (10 RPM / ~60 req/day per
     // the docs) so it sits last — an emergency leg only. Endpoint +
@@ -1170,7 +1177,7 @@ function llmLegs(env, overrides) {
     // created; leg is skipped while the key is absent).
     { id: "bazaarlink", rank: 25, status: "proven", kind: "openai",
       endpoint: v("LLM_BAZAARLINK_ENDPOINT", "https://api.bazaarlink.ai/v1/chat/completions"),
-      model: m("bazaarlink", "LLM_BAZAARLINK_MODEL", "qwen/qwen3.7-flash"), key: env.BAZAARLINK_API_KEY },
+      model: m("bazaarlink", "LLM_BAZAARLINK_MODEL", "qwen/qwen3.7-flash:free"), key: env.BAZAARLINK_API_KEY },
     // DEMOTED 2026-11-13 (llm-chain audit) to rank 26, last-resort; EVAL-ONLY since 2026-11-15
     // (NIM demotion): NVIDIA API Trial Terms §1.2/§1.4 bar production use ("for limited trial
     // purposes only and without use of the API Service or Generated Content in production"), so
@@ -1299,6 +1306,13 @@ async function callLLM(env, item, opts = {}) {
   let dirty = false;
   const startId = (env.LLM_START_LEG || "").toLowerCase();
   const startIdx = startId ? Math.max(0, legs.findIndex((l) => l.id === startId)) : 0;
+  // F2 (2026-11-21): best quality-failed draft (highest arabicRatio among
+  // legs that returned usable text below the 0.7 ratio). callLLM's
+  // arabicOnly acceptance discards weak drafts, so without this the
+  // ladder could never see a Grade-B-ratio draft to repair — the repair
+  // input would not exist. Only opts.returnBest callers (the Sports
+  // ladder) receive it; every other caller keeps today's null.
+  let best = null;
 
   for (let i = startIdx; i < legs.length; i++) {
     const leg = legs[i];
@@ -1353,6 +1367,19 @@ async function callLLM(env, item, opts = {}) {
       log("llm_ok", { leg: leg.id });
       return res.text;
     }
+    // F2 §2e(i) (2026-11-21): a leg that RETURNED text but weak Arabic
+    // is a QUALITY failure, not a reliability failure — log it and move
+    // on WITHOUT counting it toward the breaker. Only transport/HTTP/5xx
+    // failures count. (Before: a weak-Arabic leg opened its own breaker
+    // after 3 quality fails — the 14:30 trace shows gemini-flashlite
+    // status 0 + a Fanar gate fail; the primary must not be breaker-
+    // opened by bad Arabic, only by being down.)
+    if (res.ok && validLlmText(res.text, opts.bannedCheck) && opts.arabicOnly && arabicRatio(res.text) < 0.7) {
+      const r = arabicRatio(res.text);
+      if (!best || r > best.ratio) best = { text: res.text, ratio: r };
+      log("llm_quality_fail", { leg: leg.id, ratio: +r.toFixed(2) });
+      continue;
+    }
     // Failure: record it, open the breaker per the rule, move on.
     const prev = breakers[leg.id] || { failures: 0, openUntil: 0 };
     const failures = prev.failures + 1;
@@ -1370,6 +1397,11 @@ async function callLLM(env, item, opts = {}) {
     log("llm_fail", { leg: leg.id, status: res.status || 0, failures, openUntil });
   }
   if (dirty) await saveBreakers(env, breakers);
+  // F2: the ladder repairs the best failed draft instead of re-walking
+  // the chain (which would return the same weak result). Only when the
+  // caller asked for it — the ladder grades the draft itself and posts
+  // only on Grade A, so a weak draft can never leak into a post.
+  if (opts.returnBest && best) return best.text;
   return null;
 }
 
@@ -1946,11 +1978,27 @@ function validArabicText(t, minLen, maxLen) {
   if (/[A-Za-z]{16,}/.test(t)) return false;
   return true;
 }
-// Parse a slot LLM reply (LLM_SLOT_PROMPT format) into an Arabic
-// headline + body. Returns null when the reply is not parseable or
-// either part fails the Arabic gate.
-function parseSlotLlm(text, opts = {}) {
-  if (!text) return null;
+// Anti-filler openers (fix 2026-11-20, slot-quality): the ghost output
+// started with "ستستعرض" and sailed through the Arabic gate. Hoisted to
+// module scope 2026-11-21 (F2) so parseSlotLlm and diagnoseSlotLlm share
+// one list; SPORTS ONLY — News/Haya revert to the pre-#42 parse (Arabic
+// gate only) via opts.strictFiller=false.
+const FILLER_OPENERS = ["ستستعرض", "تشير تقارير", "تستعرض", "في هذا الخبر"];
+
+// F2 (2026-11-21) — graded Arabic gate. Diagnose, don't just null:
+// parseSlotLlm's bare null could not tell a headline fail from a body
+// fail, so the caller could not grade, repair or re-pick. diagnoseSlotLlm
+// returns {ok:true, headline, body, headlineRatio, bodyRatio} or
+// {ok:false, reason, headline, body, headlineRatio, bodyRatio} with
+// reason in unparseable | headline-ratio | headline-latin-run |
+// body-ratio | body-latin-run | body-filler | body-short. Pure function,
+// same thresholds and same check order as the old parseSlotLlm (headline
+// first, then body, then filler). Length buckets: a headline outside
+// 8–120 maps to headline-ratio, a body over 600 chars to body-ratio
+// (the design has no headline-length / body-long reasons); a body under
+// 40 chars is body-short.
+function diagnoseSlotLlm(text, opts = {}) {
+  if (!text) return { ok: false, reason: "unparseable", headline: "", body: "", headlineRatio: 0, bodyRatio: 0 };
   let headline = "", body = "";
   const blocks = String(text).split(/\n\s*\n/);
   if (blocks.length >= 2) {
@@ -1958,24 +2006,163 @@ function parseSlotLlm(text, opts = {}) {
     body = blocks.slice(1).join("\n").trim();
   } else {
     const lines = String(text).split(/\n/).map((s) => s.trim()).filter(Boolean);
-    if (lines.length < 2) return null;
+    if (lines.length < 2) return { ok: false, reason: "unparseable", headline: "", body: "", headlineRatio: 0, bodyRatio: 0 };
     headline = lines[0];
     body = lines.slice(1).join(" ");
   }
-  if (!validArabicText(headline, 8, 120)) return null;
-  if (!validArabicText(body, 40, 600)) return null;
-  // Anti-filler (fix 2026-11-20, slot-quality): reject bodies opening
-  // with the known generic-filler openers — the ghost output started
-  // with "ستستعرض" and sailed through the Arabic gate. Same skip as
-  // any other arabic-gate failure. SPORTS ONLY (fix 2026-11-20,
-  // sports-only): News/Haya revert to the pre-#42 parse (Arabic gate
-  // only). opts.strictFiller defaults to true, so any other caller
-  // keeps the #42 behaviour; postPickedItem passes false for News/Haya.
-  if (opts.strictFiller !== false) {
-    const FILLER_OPENERS = ["ستستعرض", "تشير تقارير", "تستعرض", "في هذا الخبر"];
-    if (FILLER_OPENERS.some((o) => body.startsWith(o))) return null;
+  const headlineRatio = arabicRatio(headline);
+  const bodyRatio = arabicRatio(body);
+  const latinRunLen = (t) => { const m = t.match(/[A-Za-z]{16,}/); return m ? m[0].length : 0; };
+  const fail = (reason) => ({ ok: false, reason, headline, body, headlineRatio, bodyRatio });
+  if (!headline || headline.length < 8 || headline.length > 120) return fail("headline-ratio");
+  if (headlineRatio < 0.7) return fail("headline-ratio");
+  if (latinRunLen(headline) >= 16) return fail("headline-ratio");
+  if (!body || body.length < 40) return fail("body-short");
+  if (body.length > 600) return fail("body-ratio");
+  if (bodyRatio < 0.7) return fail("body-ratio");
+  if (latinRunLen(body) >= 16) return fail("body-latin-run");
+  if (opts.strictFiller !== false && FILLER_OPENERS.some((o) => body.startsWith(o))) return fail("body-filler");
+  return { ok: true, headline, body, headlineRatio, bodyRatio };
+}
+
+// Parse a slot LLM reply (LLM_SLOT_PROMPT format) into an Arabic
+// headline + body. Returns null when the reply is not parseable or
+// either part fails the Arabic gate. Thin wrapper over diagnoseSlotLlm
+// since F2 (2026-11-21) — same behaviour, same signature.
+function parseSlotLlm(text, opts = {}) {
+  const d = diagnoseSlotLlm(text, opts);
+  return d.ok ? { headline: d.headline, body: d.body } : null;
+}
+
+// F2 grades. Grade A — POST (today's rule, unchanged). Grade B —
+// REPAIR-ELIGIBLE: headline passes AND body >= 40 chars AND (body ratio
+// in [0.5, 0.7) OR filler opener OR one Latin run of 16–40 chars).
+// Facts present, rendering weak → one repair call. Grade C — REJECT, no
+// repair: headline fails, body ratio < 0.5, unparseable, body < 40 chars.
+function gradeSlotDiag(diag) {
+  if (!diag) return "C";
+  if (diag.ok) return "A";
+  const r = diag.reason;
+  if (r === "unparseable" || r === "body-short") return "C";
+  if (r === "headline-ratio" || r === "headline-latin-run") return "C";
+  if (r === "body-filler") return "B";
+  if (r === "body-ratio") return (diag.bodyRatio >= 0.5) ? "B" : "C";
+  if (r === "body-latin-run") {
+    const runs = (diag.body || "").match(/[A-Za-z]{16,}/g) || [];
+    return (runs.length === 1 && runs[0].length <= 40) ? "B" : "C";
   }
-  return { headline, body };
+  return "C";
+}
+
+// F2 repair prompt: rewrite the failed draft in pure simple Arabic,
+// keep all names/numbers/results literally; line 1 short Arabic
+// headline, blank line, 2-sentence body; no English.
+const LLM_REPAIR_PROMPT =
+  "أنت محرر أخبار عربي. أعد كتابة المسودة التالية في عربية فصحى مبسطة خالصة، " +
+  "مع الحفاظ حرفياً على كل الأسماء والأرقام والنتائج والتواريخ كما هي، دون إضافة حقائق جديدة. " +
+  "اكتب عنواناً عربياً قصيراً في السطر الأول، ثم سطراً فارغاً، ثم خلاصة في جملتين قصيرتين. " +
+  "لا تكتب أي كلمة إنجليزية أو لاتينية في العنوان أو الخلاصة. الإجمالي أقل من 600 حرف. " +
+  "المسودة في حقل النص أدناه.";
+const SLOT_LADDER_DEADLINE_MS = 60000; // whole-slot LLM deadline, from ladder start
+const SLOT_LADDER_MAX_PICKS = 3; // 1 pick + 2 re-picks
+const SLOT_LADDER_MAX_REPAIRS = 2; // max repair attempts per slot
+// Repair leg order (F2 §2c): Arabic-strong legs only. (1) workers-ai-qwen
+// rank 19 (@cf/qwen/qwen3.8-27b, best Arabic, proven); (2) iteracompute
+// rank 20 Auto — only until the free promo ends 24 Nov 2026; (3) fanar
+// rank 2, only if FANAR_TEST_ENABLED=true; (4) gemini-flashlite rank 0,
+// last resort. NEVER workers-ai (gpt-oss-120b) for Arabic — standing
+// rule — excluded by construction: it is not in this list.
+const SLOT_REPAIR_LEG_IDS = ["workers-ai-qwen", "iteracompute", "fanar", "gemini-flashlite"];
+function repairLegs(env, overrides) {
+  const all = llmLegs(env, overrides);
+  return SLOT_REPAIR_LEG_IDS.map((id) => all.find((l) => l.id === id)).filter(Boolean);
+}
+
+// One repair attempt: walk the Arabic-strong legs in order until one
+// returns usable text, and return {text, leg} or null. Uses the existing
+// PLAIN-TEXT leg callers (callWorkersAI / callOpenAIChat / callGemini) —
+// NOT callLLM, which would re-walk the whole chain including
+// gpt-oss-120b. NOTE on the design text: it names callWorkersAIRaw /
+// callGeminiRaw, but callGeminiRaw forces responseMimeType
+// application/json — wrong for a plain-text headline+body repair — so
+// the plain-text callers are used instead. Breakers are NOT touched
+// here: the main walk already records quality failures (§2e(i)); a
+// repair miss just falls through to re-pick.
+async function repairSlotLlm(env, picked, draftText) {
+  const overrides = await loadModelOverrides(env);
+  const breakers = await loadBreakers(env);
+  const legs = repairLegs(env, overrides);
+  const item = { title: picked.title, description: draftText, sourceName: picked.sourceName };
+  for (const leg of legs) {
+    if (leg.testFlag && (env[leg.testFlag] || "false") !== "true") { log("llm_repair_skip", { leg: leg.id, reason: "test-first flag off" }); continue; }
+    if (leg.kind === "none") { log("llm_repair_skip", { leg: leg.id, reason: "no call shape" }); continue; }
+    if (leg.kind === "workers-ai") {
+      if (!env.AI) { log("llm_repair_skip", { leg: leg.id, reason: "no AI binding" }); continue; }
+    } else if (!leg.key) { log("llm_repair_skip", { leg: leg.id, reason: "no key secret configured" }); continue; }
+    const br = breakers[leg.id];
+    if (br && br.openUntil > Date.now()) { log("llm_repair_skip", { leg: leg.id, reason: "breaker OPEN" }); continue; }
+    let res;
+    try {
+      if (leg.kind === "openai") res = await callOpenAIChat(env, leg.endpoint, leg.key, leg.model, item, leg.reasoning, LLM_REPAIR_PROMPT);
+      else if (leg.kind === "gemini") res = await callGemini(env, leg.key, leg.model, item, LLM_REPAIR_PROMPT);
+      else if (leg.kind === "workers-ai") res = await callWorkersAI(env, leg.model, item, leg.models, LLM_REPAIR_PROMPT);
+      else continue;
+    } catch { res = { ok: false, status: 0 }; }
+    if (res.ok) { log("llm_repair_ok", { leg: leg.id }); return { text: res.text, leg: leg.id }; }
+    log("llm_repair_fail", { leg: leg.id, status: res.status || 0 });
+  }
+  return null;
+}
+
+// F2 ladder (SPORTS ONLY): graded gate + re-pick + one repair pass.
+// Up to 3 picks (1 + 2 re-picks), 1 repair call per pick, max 2 repairs
+// per slot, 60 s whole-slot deadline from ladder start. A failed pick's
+// hash goes into the per-attempt exclusion set (NOT the daily seen list
+// — it never posted and stays eligible later). Every re-pick still
+// passes the scorer (>= 25), facts, age and photo gates inside
+// pickFreshItem. Returns {ok:true, picked, seen, message, llmText} or
+// {ok:false, reason:"arabic gate", grade, bestRatio, leg, story} where
+// story is the last pick tried (for the §2e(ii) failed record).
+async function slotLadder(env, page, date, picked, seen, base, attempt) {
+  const deadline = Date.now() + SLOT_LADDER_DEADLINE_MS;
+  let cur = picked, curSeen = seen;
+  const excluded = new Set();
+  let repairs = 0;
+  let best = null;
+  for (let p = 0; p < SLOT_LADDER_MAX_PICKS; p++) {
+    if (Date.now() > deadline) { log("slot_failed", { ...base, reason: "slot deadline (60s), ladder stopped", picks: p, repairs }); break; }
+    // returnBest: the ladder grades the best failed draft itself (Grade B
+    // -> repair, Grade C -> re-pick) instead of receiving a bare null.
+    const llmText = await callLLM(env, cur, { systemPrompt: LLM_SLOT_PROMPT, arabicOnly: true, returnBest: true });
+    const diag = diagnoseSlotLlm(llmText, { strictFiller: true });
+    if (diag.ok) {
+      return { ok: true, picked: cur, seen: curSeen, message: buildMessage("sports", diag.headline, diag.body, cur.sourceName), llmText };
+    }
+    const grade = gradeSlotDiag(diag);
+    const ratio = Math.max(diag.headlineRatio || 0, diag.bodyRatio || 0);
+    if (!best || ratio > best.ratio) best = { grade, ratio, leg: "main", reason: diag.reason };
+    log("slot_grade", { ...base, pick: p + 1, grade, reason: diag.reason, ratio: +ratio.toFixed(2) });
+    if (grade === "B" && llmText && repairs < SLOT_LADDER_MAX_REPAIRS && Date.now() < deadline) {
+      repairs++;
+      const rep = await repairSlotLlm(env, cur, llmText);
+      if (rep && rep.text) {
+        const rdiag = diagnoseSlotLlm(rep.text, { strictFiller: true });
+        if (rdiag.ok) {
+          return { ok: true, picked: cur, seen: curSeen, message: buildMessage("sports", rdiag.headline, rdiag.body, cur.sourceName), llmText: rep.text };
+        }
+        const rgrade = gradeSlotDiag(rdiag);
+        const rratio = Math.max(rdiag.headlineRatio || 0, rdiag.bodyRatio || 0);
+        if (rratio > best.ratio) best = { grade: rgrade, ratio: rratio, leg: rep.leg, reason: rdiag.reason };
+        log("slot_grade", { ...base, pick: p + 1, grade: rgrade, reason: rdiag.reason, ratio: +rratio.toFixed(2), repaired: true });
+      }
+    }
+    if (p === SLOT_LADDER_MAX_PICKS - 1) break;
+    excluded.add(cur.hash);
+    const r2 = await pickFreshItem(env, page, date, excluded);
+    if (!r2.picked) { log("slot_failed", { ...base, reason: "re-pick found no further candidate", picks: p + 1 }); break; }
+    cur = r2.picked; curSeen = r2.seen;
+  }
+  return { ok: false, reason: "arabic gate", grade: best ? best.grade : "C", bestRatio: best ? +best.ratio.toFixed(2) : 0, leg: best ? best.leg : "main", story: cur };
 }
 
 // Minimal text check for chat replies. Deliberately NOT validLlmText():
@@ -3376,6 +3563,35 @@ async function pageFeedHasStory(env, category, storyTitle) {
   } catch { return false; }
 }
 
+// F3 (2026-11-21): confirm a Graph-API post id really exists on
+// Facebook. GET /{post-id}?fields=id with the page token. Any failure
+// (404, 400, network, no token) is false — fail closed, never assume.
+// Only the Graph leg returns a real Facebook object id; every scheduler
+// leg returns a queue id, so this check applies to graph-api only.
+async function verifyFbPostId(env, category, postId) {
+  const meta = CATEGORY_META[category];
+  const pageId = env[meta.pageIdVar];
+  const token = env[meta.tokenVar];
+  if (!pageId || !token || !postId) return false;
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
+    try {
+      const res = await fetch(`https://graph.facebook.com/${env.FB_API_VERSION || "v26.0"}/${encodeURIComponent(String(postId))}?fields=id&access_token=${token}`, { signal: ctrl.signal });
+      if (!res.ok) return false;
+      const j = await res.json().catch(() => null);
+      return !!j?.id;
+    } finally { clearTimeout(timer); }
+  } catch { return false; }
+}
+
+// F3 test surface (2026-11-21): named exports for the node test harness
+// (test-f3-false-done.mjs) only; no runtime behaviour. (postPickedItem /
+// runSlot are exercised through the default export's /slot-check and
+// /sweep endpoints, so this patch does not re-export them — the F2 patch
+// already exports them and a duplicate export would be a SyntaxError.)
+export { verifyFbPostId, pageFeedHasStory, sweepRecover };
+
 // ------------------------------------------------------------------
 // Shared publish core — used by BOTH the slot path (runSlot) and the
 // capacity path (runBurst, POST /burst). One implementation, two
@@ -3416,10 +3632,20 @@ async function checkKillSwitches(env) {
 // so an item older than SLOT_MAX_AGE_MIN is not news any more.
 // ------------------------------------------------------------------
 const SLOT_MIN_SCORE = 25;
-const SLOT_MAX_AGE_MIN = 120;
+// Slot age window (fix 2026-11-21, slot-empty): 120 min starved Haya —
+// Ars Technica publishes ~5/day, so its freshest item is usually
+// >120 min old and every Haya slot went empty. 240 min keeps an item
+// "news" for one slot cycle + the T+90 sweep retry while still
+// excluding yesterday's stories (the F1 age tests now use 300 min
+// for "stale"). Slots are hourly; breaking keeps its own 30-min gate.
+const SLOT_MAX_AGE_MIN = 240;
 const SLOT_SCORE_RE = /\d+\s*-\s*\d+/; // "2-1"
 const SLOT_DIGIT_RE = /[\d\u0660-\u0669\u06F0-\u06F9]/; // Latin + Arabic-Indic digits
-const SLOT_RESULT_VERBS = ["beat", "beats", "beaten", "win", "wins", "won", "drew", "drawn", "lost", "lose", "loses", "return", "returns", "returned", "فاز", "فازت", "يفوز", "خسر", "خسرت", "يخسر", "تعادل", "يتعادل", "عاد", "يعود"];
+const SLOT_RESULT_VERBS = ["beat", "beats", "beaten", "win", "wins", "won", "drew", "drawn", "lost", "lose", "loses", "return", "returns", "returned", "scores", "scored", "nets", "netted", "sink", "sinks", "thrash", "thrashes", "thrashed", "demolish", "demolishes", "stun", "stuns", "stunned", "seal", "seals", "sealed", "فاز", "فازت", "يفوز", "خسر", "خسرت", "يخسر", "تعادل", "يتعادل", "عاد", "يعود", "يسجل", "سجل", "يهزم", "يتغلب", "يحسم", "حسم"];
+// Scoring verbs (fix 2026-11-21, slot-empty): a result told as
+// "X scores twice" earned nothing — "scores" was no signal. Bare
+// "net"/"edge" are deliberately NOT here: substrings of
+// "internet"/"network" and "knowledge"/"pledges".
 const SLOT_ANNOUNCE_VERBS = ["announce", "announces", "announced", "confirm", "confirms", "confirmed", "join", "joins", "joined", "agree", "agrees", "agreed", "admits", "admit", "ruled out", "out for", "يعلن", "أعلن", "أعلنت", "تعلن", "يوقع", "وقّع", "ينضم", "انضم", "سيغيب", "يغيب", "يغيب عن", "سيفوت"];
 // Transfer (fix 2026-11-20, scorer-gaps): a signing used to earn only the
 // +15 announce-verb point ("التعاقد"/"تعاقد" sat in SLOT_ANNOUNCE_VERBS),
@@ -3441,6 +3667,22 @@ const SLOT_TRANSFER_VERBS = ["التعاقد", "تعاقد", "يتعاقد", "و
 // (e.g. "club accuses referee") scores 20 and still needs a club/digit
 // to reach 25 — deliberately, so rumour-ish claims do not pass alone.
 const SLOT_ACCUSE_VERBS = ["accuses", "accused", "accusation", "اتهام", "يتهم", "اتهم", "اتهمت"];
+// Reporting verbs / event nouns / news entities / tech launches
+// (fix 2026-11-21, slot-empty): the F1 scorer was English-sports-
+// centric — a plain fresh Arabic hard-news headline scored 0, so
+// every News slot on 21 Nov went empty (e.g. "إيران تقول إنّ
+// محادثات الوساطة مع قطر مستمرة…" = 0). A reporting verb is +15,
+// an event noun +10, a named country/institution +5, a tech-launch
+// verb +20. Deliberately NOT in these lists: "اتفاق" and "قمة"
+// (they would re-pin the F1 test fixtures' exact scores), company
+// names (Apple/آبل would re-pin F1 scenario 11), "الاتحاد
+// الأوروبي" (would re-pin scenario 7), and English "injury" (the
+// ghost feature would gain a fact). Banned names are never
+// entities — banned items are skipped before scoring.
+const SLOT_REPORT_VERBS = ["يقول", "تقول", "قال", "أكد", "كشف", "حذر", "أشار", "نفى", "أدان", "دعا", "أصدر", "قرر", "وافق", "رفض", "أضاف", "says", "said", "reveals", "warns", "urges", "declares"];
+const SLOT_EVENT_NOUNS = ["محادثات", "مفاوضات", "هجوم", "انفجار", "إصابة", "قتلى", "اشتباكات", "قصف", "غارة", "زلزال", "مؤتمر", "انتخابات", "حكم", "عقوبات", "صواريخ", "attack", "explosion", "blast", "injured", "killed", "clashes", "strikes", "airstrike", "earthquake", "summit", "conference", "election", "verdict", "sanctions", "missiles", "talks", "negotiations"];
+const SLOT_NEWS_ENTITIES = ["إيران", "سوريا", "لبنان", "اليمن", "السودان", "ليبيا", "العراق", "فلسطين", "أوكرانيا", "روسيا", "الأمم المتحدة", "الناتو", "البنك المركزي", "Iran", "Syria", "Lebanon", "Yemen", "Sudan", "Libya", "Iraq", "Palestine", "Ukraine", "Russia", "United Nations", "NATO", "central bank"];
+const SLOT_TECH_VERBS = ["يطلق", "تطلق", "يطرح", "launches", "unveils", "releases", "rolls out", "debuts", "ships"];
 // Stopwords for hasNamedPerson: capitalized words that are competitions,
 // outlets or generic title words, not person names.
 const SLOT_NAME_STOPWORDS = new Set(["the", "a", "an", "in", "on", "at", "for", "of", "and", "to", "from", "with", "premier", "league", "cup", "world", "champions", "nations", "europa", "football", "live", "breaking", "uefa", "fifa", "caf"]);
@@ -3473,11 +3715,19 @@ function hasNamedPerson(title) {
   return names >= 2;
 }
 
+// Arabic diacritics (tashkeel) break substring matching: "حذّر" does
+// not contain "حذر" because the shadda sits between ذ and ر, so a
+// shadda'd reporting verb earned nothing (the live COP31 item scored
+// 20 instead of 35). Strip tashkeel before scoring so a diacritised
+// verb still fires its signal. Pure function, no behaviour change
+// for undiacritised text (the F1 fixtures are unaffected).
+function stripDiacritics(s) { return String(s || "").replace(/[\u064B-\u0652\u0670]/g, ""); }
+
 // "draw" is deliberately NOT a result verb: a live-blog title such as
 // "Nations League draw; Premier League news" would otherwise score
 // like a result. It only earns the small draw-event +10 below.
 function scoreSlotItem(it) {
-  const text = ((it.title || "") + " " + (it.description || "")).toLowerCase();
+  const text = stripDiacritics(((it.title || "") + " " + (it.description || "")).toLowerCase());
   const title = (it.title || "").toLowerCase().trim();
   const desc = (it.description || "").toLowerCase().trim();
   const has = (...terms) => terms.some((w) => text.includes(w.toLowerCase()));
@@ -3488,6 +3738,10 @@ function scoreSlotItem(it) {
   if (has(...SLOT_ANNOUNCE_VERBS)) add(15, "announce-verb");
   if (has(...SLOT_TRANSFER_VERBS)) add(20, "transfer");
   if (has(...SLOT_ACCUSE_VERBS)) { add(20, "accusation"); if (hasNamedPerson(it.title || "")) add(10, "named-person"); }
+  if (has(...SLOT_REPORT_VERBS)) add(15, "report-verb");
+  if (has(...SLOT_EVENT_NOUNS)) add(10, "event-noun");
+  if (has(...SLOT_NEWS_ENTITIES)) add(5, "news-entity");
+  if (has(...SLOT_TECH_VERBS)) add(20, "tech-launch");
   if (has(...SLOT_OFFICIAL_MARKERS)) add(15, "official");
   if (SLOT_DIGIT_RE.test(text)) add(10, "digit");
   if (has(...SLOT_KNOCKOUT_MARKERS)) add(15, "knockout");
@@ -3510,11 +3764,11 @@ function scoreSlotItem(it) {
 // knockout stage + top competition)? The ghost teaser fails every
 // branch — the LLM must never be asked to invent facts from it.
 function hasConcreteFact(it) {
-  const text = ((it.title || "") + " " + (it.description || "")).toLowerCase();
+  const text = stripDiacritics(((it.title || "") + " " + (it.description || "")).toLowerCase());
   if (SLOT_DIGIT_RE.test(text)) return true;
   if (SLOT_SCORE_RE.test(text)) return true;
   const has = (...terms) => terms.some((w) => text.includes(w.toLowerCase()));
-  if (has(...SLOT_RESULT_VERBS) || has(...SLOT_ANNOUNCE_VERBS) || has(...SLOT_TRANSFER_VERBS) || has(...SLOT_ACCUSE_VERBS)) return true;
+  if (has(...SLOT_RESULT_VERBS) || has(...SLOT_ANNOUNCE_VERBS) || has(...SLOT_TRANSFER_VERBS) || has(...SLOT_ACCUSE_VERBS) || has(...SLOT_REPORT_VERBS) || has(...SLOT_EVENT_NOUNS) || has(...SLOT_NEWS_ENTITIES) || has(...SLOT_TECH_VERBS)) return true;
   if (has(...SLOT_KNOCKOUT_MARKERS) && has(...SLOT_TOP_COMPETITIONS)) return true;
   return false;
 }
@@ -3631,40 +3885,61 @@ async function postPickedItem(env, page, date, picked, seen, recordKey, base, at
   // when it has no clean Arabic equivalent); breaking keeps its own
   // rewrite path. The slot prompt is passed via opts so the breaking
   // caller is untouched.
-  const llmText = await callLLM(env, picked, opts.breakingRewrite ? opts : { ...opts, systemPrompt: category === "tech" ? LLM_SLOT_PROMPT_HAYA : LLM_SLOT_PROMPT, arabicOnly: true });
-  // BREAKING + ORIGINALITY (owner 19 Nov, FATEFUL — Facebook "Limited
-  // Originality of Content"): a breaking post is LLM-only and must be
-  // a real rewrite. No draft, or a draft too close to the source, means
-  // NO post — the template fallback would copy the source's words and
-  // risk the page's monetization. Slots are unaffected (no flag).
-  if (opts.breakingRewrite) {
-    if (!llmText) {
-      log("slot_failed", { ...base, reason: "breaking rewrite unavailable, skipped (originality)" });
-      return { ok: false, reason: "no rewrite" };
-    }
-    const t = isTransformed(llmText, picked.title + " " + (picked.description || ""));
-    if (!t.ok) {
-      log("slot_failed", { ...base, reason: "draft too close to source", jaccard: t.jaccard, maxRun: t.maxRun });
-      return { ok: false, reason: "draft too close to source" };
-    }
-  }
-  // Breaking posts carry no source title as a headline: the rewrite IS
-  // the whole post. Slots use the parsed Arabic headline + body — and
-  // a slot whose LLM reply fails the Arabic gate (or has no LLM at
-  // all) posts NOTHING: the template fallback would put the English
-  // feed text on the page (the 2026-11-20 disaster). A missed slot
-  // is better than a bad post; the T+90 sweep retries the next slot.
+  // F2 ladder (2026-11-21, SPORTS ONLY): the graded gate + re-pick +
+  // one repair pass lives in slotLadder; News/Haya and breaking keep
+  // the single callLLM + binary gate below, unchanged.
+  let llmText;
   let message;
-  if (opts.breakingRewrite) {
-    const body = llmText || templateText(picked);
-    message = buildBreakingMessage(category, body, picked.sourceName);
-  } else {
-    const parsed = parseSlotLlm(llmText, { strictFiller: category === "sports" });
-    if (!parsed) {
-      log("slot_failed", { ...base, reason: "arabic gate: no usable Arabic headline+body, skipped" });
+  if (!opts.breakingRewrite && category === "sports") {
+    const lad = await slotLadder(env, page, date, picked, seen, base, attempt);
+    if (!lad.ok) {
+      // F2 §2e(ii): a terminal gate failure leaves a VISIBLE KV record
+      // (the 14:30 slot left none) so runSlot's "failed twice" cap
+      // engages and the T+90 sweep retries from a real state.
+      await env.KAHWA_STATE.put(recordKey, JSON.stringify({ page, status: "failed", reason: "arabic gate", attempts: attempt, grade: lad.grade, bestRatio: lad.bestRatio, leg: lad.leg, story_hash: lad.story.hash, story_title: lad.story.title, updated_utc: now }), { expirationTtl: KV_TTL_SLOT_S }).catch(() => {});
+      log("slot_failed", { ...base, reason: "arabic gate: no usable Arabic headline+body, skipped", grade: lad.grade, bestRatio: lad.bestRatio, leg: lad.leg });
       return { ok: false, reason: "arabic gate" };
     }
-    message = buildMessage(category, parsed.headline, parsed.body, picked.sourceName);
+    // The ladder may have re-picked: the WINNING pick + seen set drive
+    // the photo gates, the seen write and the done record below.
+    picked = lad.picked; seen = lad.seen;
+    llmText = lad.llmText;
+    message = lad.message;
+  } else {
+    llmText = await callLLM(env, picked, opts.breakingRewrite ? opts : { ...opts, systemPrompt: category === "tech" ? LLM_SLOT_PROMPT_HAYA : LLM_SLOT_PROMPT, arabicOnly: true });
+    // BREAKING + ORIGINALITY (owner 19 Nov, FATEFUL — Facebook "Limited
+    // Originality of Content"): a breaking post is LLM-only and must be
+    // a real rewrite. No draft, or a draft too close to the source, means
+    // NO post — the template fallback would copy the source's words and
+    // risk the page's monetization. Slots are unaffected (no flag).
+    if (opts.breakingRewrite) {
+      if (!llmText) {
+        log("slot_failed", { ...base, reason: "breaking rewrite unavailable, skipped (originality)" });
+        return { ok: false, reason: "no rewrite" };
+      }
+      const t = isTransformed(llmText, picked.title + " " + (picked.description || ""));
+      if (!t.ok) {
+        log("slot_failed", { ...base, reason: "draft too close to source", jaccard: t.jaccard, maxRun: t.maxRun });
+        return { ok: false, reason: "draft too close to source" };
+      }
+    }
+    // Breaking posts carry no source title as a headline: the rewrite IS
+    // the whole post. Slots use the parsed Arabic headline + body — and
+    // a slot whose LLM reply fails the Arabic gate (or has no LLM at
+    // all) posts NOTHING: the template fallback would put the English
+    // feed text on the page (the 2026-11-20 disaster). A missed slot
+    // is better than a bad post; the T+90 sweep retries the next slot.
+    if (opts.breakingRewrite) {
+      const body = llmText || templateText(picked);
+      message = buildBreakingMessage(category, body, picked.sourceName);
+    } else {
+      const parsed = parseSlotLlm(llmText, { strictFiller: category === "sports" });
+      if (!parsed) {
+        log("slot_failed", { ...base, reason: "arabic gate: no usable Arabic headline+body, skipped" });
+        return { ok: false, reason: "arabic gate" };
+      }
+      message = buildMessage(category, parsed.headline, parsed.body, picked.sourceName);
+    }
   }
   if ((opts.bannedCheck || containsBanned)(message)) {
     // Defence in depth: even a filtered item + LLM text is re-checked.
@@ -3777,13 +4052,36 @@ async function postPickedItem(env, page, date, picked, seen, recordKey, base, at
     log("slot_failed", { ...base, attempts: attempt, code: fb.code || fb.reason, detail: fb.detail });
     return { ok: false, reason: "facebook error " + (fb.code || fb.reason) };
   }
+  // F3 (2026-11-21): a leg's acceptance is NOT proof the post is on
+  // Facebook — the 13:30 slot (20 Nov) recorded a Voholabs queue id as
+  // "done" and no post ever appeared. The Graph leg returns a real
+  // Facebook object id: verify it exists RIGHT NOW; if it cannot be
+  // verified the slot is a FAILURE, never a done (the sweep retries it,
+  // and the story stays out of the seen list so the retry can re-pick
+  // it). A scheduler leg (Buffer/Voholabs/...) returns a QUEUE id, so
+  // the post is not on Facebook yet by construction: record that
+  // honestly (verified:"queued") and let the T+90 sweep confirm it from
+  // the Page feed. The stored headline is the message's first line
+  // (Arabic) — the sweep matches on it, because the English source
+  // title is never in an Arabic post.
+  const headline = message.split("\n")[0].replace(/^[^\p{L}\p{N}]+/u, "").trim().slice(0, 80);
+  let verified = "queued";
+  if (fb.leg === "graph-api") {
+    const exists = fb.postId ? await verifyFbPostId(env, category, fb.postId) : false;
+    if (!exists) {
+      await env.KAHWA_STATE.put(recordKey, JSON.stringify({ page, status: "failed", reason: "unverified", leg: "worker", sched_leg: fb.leg, post_id: fb.postId, story_hash: picked.hash, story_title: picked.title, headline, attempts: attempt, updated_utc: now }), { expirationTtl: KV_TTL_SLOT_S }).catch(() => {});
+      log("slot_failed", { ...base, reason: "graph post id not found on Facebook, not marking done", postId: fb.postId });
+      return { ok: false, reason: "unverified" };
+    }
+    verified = "fb-id";
+  }
   seen.add(picked.hash);
   // Slot path: write the seen list immediately (36 posts/day — cheap,
   // and a crash loses nothing). Burst path: batched by the caller.
   if (!opts.batchSeen) {
     await env.KAHWA_STATE.put(seenKey(date), JSON.stringify([...seen]), { expirationTtl: KV_TTL_SEEN_S }).catch(() => {});
   }
-  await env.KAHWA_STATE.put(recordKey, JSON.stringify({ page, status: "done", leg: "worker", sched_leg: fb.leg, post_id: fb.postId, story_hash: picked.hash, story_title: picked.title, attempts: attempt, corroborated: picked.corroborated, updated_utc: now }), { expirationTtl: KV_TTL_SLOT_S }).catch(() => {});
+  await env.KAHWA_STATE.put(recordKey, JSON.stringify({ page, status: "done", leg: "worker", sched_leg: fb.leg, post_id: fb.postId, verified, headline, story_hash: picked.hash, story_title: picked.title, attempts: attempt, corroborated: picked.corroborated, updated_utc: now }), { expirationTtl: KV_TTL_SLOT_S }).catch(() => {});
   log("slot_posted", { ...base, postId: fb.postId, schedLeg: fb.leg, llm: !!llmText, corroborated: picked.corroborated });
   return { ok: true, reason: "posted", postId: fb.postId, llm: !!llmText };
 }
@@ -3906,6 +4204,15 @@ async function runBurst(env, page, date, planned) {
     log("burst_skip", { ...base, reason: "haya-no-publish (check-only)" });
     return { posted: 0, reason: "haya-no-publish" };
   }
+  // News stop (owner order 21 Nov 2026 19:37 CET) — mirrors the Haya
+  // gate above. NEWS_POST_ENABLED "false" = the Worker never posts
+  // for News via /burst. Default "true" so a missing var never
+  // blocks News by accident. Flip back to "true" only on the
+  // owner's order.
+  if (page === "news" && (env.NEWS_POST_ENABLED || "true") !== "true") {
+    log("burst_skip", { ...base, reason: "news-no-publish" });
+    return { posted: 0, reason: "news-no-publish" };
+  }
   const cap = dailyTextCap(env);
   const startCount = await getDailyTextCount(env, page, date);
   const postedHashes = new Set(); // hashes posted by THIS call (not yet in KV)
@@ -3959,6 +4266,14 @@ async function runDeskPost(env, page, date, desk, message, link, idemKey, editio
   if (!kill.ok) {
     log("desk_blocked", { ...base, reason: kill.reason });
     return { http: 503, body: { page, date, status: "blocked", reason: kill.reason, idempotency_key: idemKey } };
+  }
+  // News stop (owner order 21 Nov 2026 19:37 CET): /desk-post is
+  // News-only by route validation, so a disabled News flag blocks
+  // every desk post. Default "true"; flip back only on the owner's
+  // order.
+  if (page === "news" && (env.NEWS_POST_ENABLED || "true") !== "true") {
+    log("desk_blocked", { ...base, reason: "news-no-publish" });
+    return { http: 503, body: { page, date, status: "blocked", reason: "news-no-publish", idempotency_key: idemKey } };
   }
   const cap = deskMaxPerDay(env);
   const count = await getDeskCount(env, page, date);
@@ -4064,6 +4379,16 @@ async function runSlot(env, page, slot, attempt, dateOverride) {
   if (page === "haya" && (env.HAYA_POST_ENABLED || "false") !== "true") {
     log("slot_skip", { ...base, reason: "haya-no-publish (check-only)" });
     return { ok: false, reason: "haya-no-publish" };
+  }
+
+  // 3c. News stop (owner order 21 Nov 2026 19:37 CET) — mirrors the
+  // Haya gate above. NEWS_POST_ENABLED "false" = the Worker never
+  // posts for News (slots, /slot-check, sweep, /run, manual).
+  // Default "true" so a missing var never blocks News by accident.
+  // Flip back to "true" only on the owner's order.
+  if (page === "news" && (env.NEWS_POST_ENABLED || "true") !== "true") {
+    log("slot_skip", { ...base, reason: "news-no-publish" });
+    return { ok: false, reason: "news-no-publish" };
   }
 
   // 4+5. Pick the next fresh, clean story (shared core — see
@@ -4351,13 +4676,30 @@ async function sweepRecover(env, date, jobs) {
     // slot done and re-create NOTHING — already-queued or
     // already-published posts are NEVER moved (double-post risk).
     const state = await readSlotState(env, page, date, slot);
-    if (state?.story_hash && state?.story_title) {
+    // F3 (2026-11-21): match the stored Arabic HEADLINE (the message's
+    // first line), not the English source title — an Arabic post never
+    // contains the English title, so the old check always missed and the
+    // sweep re-posted. Legacy records without a headline fall back to
+    // the title (same behaviour as before for those).
+    if (state?.story_hash && (state?.headline || state?.story_title)) {
       const category = pageToCategory(page);
-      if (await pageFeedHasStory(env, category, state.story_title)) {
-        await env.KAHWA_STATE.put(slotKey(page, date, slot), JSON.stringify({ ...state, status: "done", leg: "sweep-verified", updated_utc: Date.now() }), { expirationTtl: KV_TTL_SLOT_S }).catch(() => {});
+      if (await pageFeedHasStory(env, category, state.headline || state.story_title)) {
+        // F3: the post IS on the Page — the record is now verified, so
+        // a later sweep trusts it and never re-checks this slot.
+        await env.KAHWA_STATE.put(slotKey(page, date, slot), JSON.stringify({ ...state, status: "done", leg: "sweep-verified", verified: "fb-id", updated_utc: Date.now() }), { expirationTtl: KV_TTL_SLOT_S }).catch(() => {});
         log("sweep_found_on_page", { date, slot, page });
         continue;
       }
+    }
+    // F3 (2026-11-21): a "done"-but-unverified record must not block the
+    // backup — runSlot refuses to re-run a "done" slot ("already done").
+    // The post is confirmed missing from the Page (the feed check above
+    // just missed), so downgrade the record to failed/unverified FIRST;
+    // the re-fire / backup then re-runs the slot. Verified ("fb-id")
+    // records never reach here: the sweep never selects them.
+    if (state?.status === "done" && state?.verified !== "fb-id") {
+      await env.KAHWA_STATE.put(slotKey(page, date, slot), JSON.stringify({ ...state, status: "failed", reason: "unverified", updated_utc: Date.now() }), { expirationTtl: KV_TTL_SLOT_S }).catch(() => {});
+      log("sweep_unverified_downgrade", { date, slot, page, postId: state.post_id || null });
     }
     // Worker-only extra slots (9-12) have no CircleCI slot: re-firing
     // would burn a pipeline run on a slot the engine does not know.
@@ -5132,7 +5474,14 @@ export default {
       );
       const toRecover = states
         .filter(({ s, slot }) => {
-          if (s?.status === "done" || s?.status === "dry-run-done") return false;
+          // F3 (2026-11-21): a "done" slot is trusted only when the post
+          // was VERIFIED on Facebook (verified:"fb-id"). A queued /
+          // legacy "done" (scheduler-leg acceptance, never confirmed)
+          // is re-checked past T+90 like any missed slot — the 13:30
+          // slot (Voholabs id recorded as done, no post on the page)
+          // was invisible to the sweep because every "done" was skipped.
+          if (s?.status === "dry-run-done") return false;
+          if (s?.status === "done" && s?.verified === "fb-id") return false;
           if (s?.status === "claimed" && now - (s.updated_utc || 0) < CLAIM_STALE_MS) return false;
           // Only slots more than 90 minutes past their start.
           return now > slotStartUtcMs(date, slot) + 90 * 60 * 1000;
@@ -5280,3 +5629,8 @@ export default {
     return Response.json({ ok: false, error: "not found" }, { status: 404 });
   },
 };
+
+// F2 test surface (2026-11-21): named exports for the node test harness
+// (test-f2-arabic-ladder.mjs) only. The Worker entrypoint is the default
+// export above; these add no runtime behaviour.
+export { diagnoseSlotLlm, gradeSlotDiag, parseSlotLlm, validArabicText, arabicRatio, repairLegs, repairSlotLlm, slotLadder, postPickedItem, runSlot, pickFreshItem, callLLM, llmLegs, loadBreakers, LLM_REPAIR_PROMPT, SLOT_LADDER_DEADLINE_MS, scoreSlotItem, hasConcreteFact, fnv1a };
