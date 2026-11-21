@@ -87,7 +87,9 @@ LLM_ZAI_MODEL = "glm-4.7-flash"
 LLM_ZAI_ENDPOINT = "https://api.z.ai/api/paas/v4/chat/completions"
 # Fanar (rank 2, TEST-FIRST): Fanar-C-2-27B, 50 RPM; FANAR_API_KEY is set.
 # UNGATED 2026-11-10 (LLM revive). Key dies after 90 days idle — weekly ping needed.
-FANAR_TEST_ENABLED = "true"
+# NOTE 2026-11-21: FANAR_TEST_ENABLED var REMOVED (dead — 0 references in worker.js;
+# the leg never read the flag) to free a Free-plan var slot for BUFFER_API_KEY.
+# Do NOT re-add it: the worker is at the 64-var cap and the secret PUT would fail 10055.
 # --- Scheduler legs (REVISED 2026-11-08, Buffer-alternative research) ---
 # Order: 0 Graph API direct → 1 Buffer Free → 2 WoopSocial (TEST-FIRST)
 # → 3 Voholabs (TEST-FIRST) → 4 Activepieces → 5 Make → 6 Status 200
@@ -277,8 +279,12 @@ FB_PAGE_ID_TECH = "REPLACE_WITH_TECH_PAGE_ID"
 #   WOOPSOCIAL_API_KEY   WoopSocial API key — scheduler rank 2, TEST-FIRST ONLY
 #                        (used only when WOOP_TEST_ENABLED="true"; the Buffer
 #                        replacement — free, unlimited Facebook posts)
-#   BUFFER_API_KEY       Buffer personal API key — scheduler rank 1 (expires
-#                        2026-11-27; regenerate 24–26 Nov with 1-YEAR expiry, human step)
+#   BUFFER_API_KEY       Buffer personal API key — scheduler rank 1 (key "Kahwa-workers"
+#                        ends JcE4, expires 2027-11-11; set live 21 Nov 2026 via API PUT.
+#                        NOTE: no BUFFER_API_KEY binding existed live when checked 21 Nov
+#                        2026 — the kahwa-github W5ZB key in the morning reports is NOT in
+#                        the account's key list (creation emails exist, key itself absent).
+#                        Slot freed by removing dead FANAR_TEST_ENABLED (0 code refs).)
 #   ACTIVEPIECES_WEBHOOK_URL  Activepieces flow webhook — scheduler rank 4
 #                        (1 flow + router covering all 3 Pages)
 #   MAKE_WEBHOOK_URL     Make scenario webhook — scheduler rank 5
