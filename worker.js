@@ -3174,12 +3174,13 @@ async function callStatus200(env, page, message, storyHash, dueAtMs) {
 // posts/mo, public API on every plan (1 API key on Free). Only 2 of
 // the 3 Pages. Endpoint is a var (AMPLI_ENDPOINT, empty = skipped)
 // — verify the exact path at deploy.
-// Ampli social account ids (GET /api/v1/accounts, 2026-11-10):
-// Kahwa news = 1986, Kahwa sports = 1987. Haya tech is NOT
-// connected (Free plan allows 2 connected accounts). A page with
+// Ampli social account ids (GET /api/v1/accounts, 2026-11-10; Haya connected
+// 2026-11-22, id 2125 — Free plan allows 3 channels, verified live in the
+// Ampli dashboard: 3/3 channels, 30 posts/month):
+// Kahwa news = 1986, Kahwa sports = 1987, Haya tech = 2125. A page with
 // no id here is skipped by the dispatcher (see the ampli guard
 // in publishViaScheduler) — it is never a leg failure.
-const AMPLI_ACCOUNT_BY_PAGE = { news: "1986", sports: "1987" };
+const AMPLI_ACCOUNT_BY_PAGE = { news: "1986", sports: "1987", haya: "2125" };
 async function callAmpli(env, page, message, storyHash, dueAtMs) {
   const endpoint = env.AMPLI_ENDPOINT || "";
   const key = env.AMPLI_API_KEY;
