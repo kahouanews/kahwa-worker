@@ -181,42 +181,15 @@ LLM_WORKERS_AI_MODEL = "@cf/openai/gpt-oss-120b"
 # Gemini 3.8 Flash is NOT a leg (20 RPD — fails outright at 300/day).
 LLM_GEMINI_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models"
 LLM_GEMINI_FLASHLITE_MODEL = "gemini-3.5-flash-lite"
-# NVIDIA NIM (rank 2, EXISTING connected leg — NOT a candidate):
-# secret NVIDIA_API_KEY already exists in ALL THREE repos and the
-# NIM lane is wired into the project's lane_proxy.py (nvidia-ds,
-# nvidia-mistral, nvidia-glm, nvidia-kimi; HANDOVER 2026-11-05 +
-# INFISICAL-SYNC-DESIGN.md). The account was opened with a phone
-# (SMS) before, so the phone barrier is already passed.
-# IMMEDIATE BRIDGE / FIRST FAILOVER — but NEVER the named production
-# primary (Trial Terms ban production twice). KEY VALIDITY
-# UNVERIFIED — probe needs the key value (in GitHub secrets / vault;
-# do NOT attempt to read it). Standing rule: the whole project must
-# be on tffhjhfxdguu@gmail.com, so if the working key turns out to
-# be momomani1995's, that is a MIGRATION item, not a reason to drop
-# the leg. Model: DeepSeek-V4.1 Flash — the only DeepSeek model left
-# free on NIM (R1/V3 removed 11 Sep 2026). Reported ceiling 40 RPM /
-# 10,000 RPD — NVIDIA publishes no limit table: a ceiling, NOT a
-# guarantee (in Hark's time the lane ran ~40 req/min, ~10,000
-# req/day). Lane health (research 2026-11-08): nvidia-ds alive,
-# nvidia-glm alive ONLY on glm-5.3-flash, nvidia-mistral alive
-# (Large 4), nvidia-kimi DEAD. Fix nvidia-glm to glm-5.3-flash and
-# drop / re-point nvidia-kimi in lane_proxy.py. PHONE/SMS
-# verification is REQUIRED to generate a (new) key; models EOL
-# with HTTP 410. Verify the model id at deploy; empty = leg skipped.
-# NOTE 2026-11-22: LLM_NIM_ENDPOINT var DELETED to free a Free-plan var
-# slot for KEENABLE_API_KEY (secret, Keenable search fallback leg).
-# Behaviour-neutral: worker.js:1203 defaults the NIM endpoint to the
-# same "https://integrate.api.nvidia.com/v1/chat/completions", and the
-# leg is rank 26, eval-only, barred from production by NVIDIA trial
-# terms; its model id is dead (HTTP 410) and the account is blocked
-# (item 38 — re-add both vars with the live ids when that lands).
-# NOTE 2026-11-22: LLM_NIM_MODEL var DELETED to free a Free-plan var slot
-# for FANAR_TEST_ENABLED (re-enable of rank-2 Fanar). Behaviour-neutral:
-# worker.js:1204 defaults the NIM model to the same dead id
-# "deepseek-ai/deepseek-v4.1-flash" (HTTP 410, EOL 16 Nov 2026), and the
-# leg is rank 26, eval-only, barred from production by NVIDIA trial terms.
-# Item 38 recommends re-pointing it to z-ai/glm-5.3-flash — re-add the var
-# with the live id when that lands.
+# NVIDIA NIM — REMOVED 2026-11-22 (radical fix, item 38): the rank-26 leg is
+# deleted from worker.js (llmLegs). Its model deepseek-ai/deepseek-v4.1-flash
+# EOL'd 16 Nov 2026 (HTTP 410, live-probed 22 Nov); no valid key, new keys need
+# phone verification, Trial Terms bar production use, and NVIDIA left the 22 Nov
+# support email unanswered. The glm-5.3-flash re-point was rejected (model id
+# exists in the catalog but no usable key). LLM_NIM_ENDPOINT / LLM_NIM_MODEL vars
+# were already deleted 22 Nov (slots freed for KEENABLE_API_KEY / FANAR_TEST_ENABLED).
+# Do NOT re-add the leg without a live-probed model id + a verified key + the
+# owner's order. The NIM_API_KEY secret stays live (unused) until that decision.
 # IteraCompute (rank 6): REMOVED 2026-11-11 (hopeless-legs PR) —
 # 13-day bridge only, free promotion ends 2026-11-24 00:00 PT.
 # Its vars were removed with the leg. Do not re-add without
@@ -332,7 +305,7 @@ FB_PAGE_ID_TECH = "REPLACE_WITH_TECH_PAGE_ID"
 #   NUMES_API_KEY        Numes key "kahwa-nume" (Inference) — rank 20, model moonshotai/kimi-k3.1-pro (UNVERIFIED best guess — confirm via live GET /models with the key, or Momo reading numes.ai/models; correct with NO deploy via KV "kahwa:llm-models" {"numes": "<exact id>"})
 #   COARENA_API_KEY      Coarena key — rank 21, model gpt-6-luna, $1/day, 10 RPM, concurrency 2; NON-SENSITIVE public text only (Coarena stores data for training)
 #   HETZNER_API_KEY      REMOVED 2026-11-11 (hopeless-legs PR) — rank 7, no new keys issued
-#   NIM_API_KEY          NVIDIA NIM key (build.nvidia.com) — rank 2, existing connected leg, immediate bridge/first failover (key validity unverified — verify at deploy; never the named production primary)
+#   NIM_API_KEY          NVIDIA NIM key (build.nvidia.com) — rank-26 leg REMOVED 22 Nov 2026; secret stays live UNUSED until the owner orders a re-add (needs a live-probed model id + verified key).
 #   MISTRAL_API_KEY      Mistral key — rank 10, legacy last-resort
 #   LLM7_API_KEY         LLM7 key — rank 11, legacy (expires 2026-12-01)
 #   DAHL_API_KEY         Dahl key — rank 12, legacy

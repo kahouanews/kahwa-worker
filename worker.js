@@ -728,36 +728,11 @@ async function fetchFeed(feed, maxItems = MAX_ITEMS_PER_FEED) {
 //   deploy — Google renames models; a 404 moves to the next leg).
 //   InfraOne (community check) logged 7,726 successes vs 5,366
 //   failures on Gemini (mostly 429/503) — the breaker matters.
-//   Rank 26 (was 2) — NVIDIA NIM (EXISTING connected leg, NOT a candidate):
-//   secret NVIDIA_API_KEY already exists in ALL THREE repos and
-//   the NIM lane is wired into the project's lane_proxy.py
-//   (nvidia-ds, nvidia-mistral, nvidia-glm, nvidia-kimi; HANDOVER
-//   2026-11-05 + INFISICAL-SYNC-DESIGN.md). The account was opened
-//   with a phone (SMS) before, so the phone barrier is already
-//   passed. Was the IMMEDIATE BRIDGE / FIRST FAILOVER; DEMOTED 2026-11-13
-//   to rank 26 (last-resort, llm-chain audit) — Trial Terms ban production
-//   twice (§1.2/§1.4), so it fires only after every other leg fails.
-//   KEY VALIDITY UNVERIFIED — probe needs the key value (in GitHub
-//   secrets / vault; do NOT attempt to read it). Standing rule:
-//   the whole project must be on tffhjhfxdguu@gmail.com, so if the
-//   working key turns out to be momomani1995's, that is a MIGRATION
-//   item, not a reason to drop the leg. Model: DeepSeek-V4.1 Flash,
-//   the only DeepSeek model left free on NIM (R1/V3 removed 11 Sep
-//   2026; Llama retired 26 Aug, Qwen May–Jul). Reported ceiling
-//   40 RPM / 10,000 RPD — NVIDIA publishes no limit table: a
-//   ceiling, NOT a guarantee (in Hark's time the lane ran ~40
-//   req/min, ~10,000 req/day). Lane health (research 2026-11-08):
-//   nvidia-ds alive, nvidia-glm alive ONLY on glm-5.3-flash,
-//   nvidia-mistral alive (Large 4), nvidia-kimi DEAD. Fix
-//   nvidia-glm to glm-5.3-flash (glm-5.3 non-Flash dropped
-//   27–28 Oct 2026, now 410) and DROP / re-point nvidia-kimi
-//   (Kimi K3 retired from NIM free endpoints 15 Oct 2026) in
-//   lane_proxy.py — the Worker leg calls V4.1 Flash directly and
-//   is unaffected. PHONE/SMS VERIFICATION IS REQUIRED to generate
-//   a (new) key and the terms are trial/eval-only, NOT production
-//   (NVIDIA API Trial Terms §1.2/§1.4); models EOL with HTTP 410.
-//   Endpoint https://integrate.api.nvidia.com/v1/chat/completions.
-//   Model is a var (verify the id at deploy). Secret NIM_API_KEY.
+//   Rank 26 — REMOVED 2026-11-22 (radical fix, item 38): NVIDIA NIM is gone.
+//   Its model deepseek-ai/deepseek-v4.1-flash EOL'd 16 Nov 2026 (HTTP 410,
+//   live-probed 22 Nov); no valid key, new keys need phone verification, and
+//   the Trial Terms bar production use. See the REMOVED note at the old leg
+//   position (end of llmLegs). Ranks are not renumbered.
 // Rank 3 (PAPER #1, PROTOTYPE-ONLY) — Z.ai GLM-4.7-Flash —
 //   TEST-FIRST ONLY, never the default. Secret ZAI_API_KEY, flag
 //   ZAI_TEST_ENABLED="true" REQUIRED. $0 on official pricing, no
@@ -979,8 +954,6 @@ function llmLegs(env, overrides) {
     { id: "fanar", rank: 2, status: "test-first", kind: "openai", testFlag: "FANAR_TEST_ENABLED",
       endpoint: v("LLM_FANAR_ENDPOINT", "https://api.fanar.qa/v1/chat/completions"),
       model: m("fanar", "LLM_FANAR_MODEL", "Fanar-C-2-27B"), key: env.FANAR_API_KEY, maxPromptChars: 4000 },
-    // Rank 3 (NIM) — DEMOTED 2026-11-13 to rank 26 (last-resort, llm-chain audit:
-    // NVIDIA API Trial Terms §1.2/§1.4 bar production use). Entry moved to the bottom.
     { id: "zai", rank: 4, status: "test-first", kind: "openai", testFlag: "ZAI_TEST_ENABLED",
       endpoint: v("LLM_ZAI_ENDPOINT", "https://api.z.ai/api/paas/v4/chat/completions"),
       model: m("zai", "LLM_ZAI_MODEL", "glm-4.7-flash"), key: env.ZAI_API_KEY },
@@ -1084,23 +1057,29 @@ function llmLegs(env, overrides) {
     { id: "workers-ai-qwen", rank: 19, status: "proven", kind: "workers-ai",
       model: mh("workers-ai-qwen", "@cf/qwen/qwen3.8-27b"),
       models: ["@cf/qwen/qwen3-30b-a3b-fp8", "@cf/meta/llama-3.3-70b-instruct-fp8-fast"], key: null },
-    // IteraCompute — Auto (routes Qwen3.8-27B + DeepSeek V4.1).
-    // Key "kahwa-auto" verified live 2026-11-17 (Infisical kahwa-news
-    // dev, last-4 7f48); GET /v1/models re-verified 2026-11-17: HTTP 200,
-    // 33 models, "Auto" present. Plan: Auto · Free — 30,000,000 free
-    // tokens/month, $0, resets 1 Dec 2026. CAUTION: the FREE PROMO ENDS
-    // Nov 24, 2026 00:00 Pacific — free allowance after that date is
-    // uncertain; re-check / demote if the promo ends without renewal.
-    // Rank 20 (was 19; moved 2026-11-18 when the Workers AI Qwen leg
-    // took 19).
-    // Old rank-6 IteraCompute leg removed 2026-11-11 (hopeless-legs PR)
-    // — this is a NEW leg under the new key/promo, not a revival.
-    // Secret ITERACOMPUTE_API_KEY added 2026-11-17 (3 empty vars freed
-    // first: LLM_LLM7_MODEL + LLM_START_LEG + BUFFER_CHANNEL_ID_NEWS).
+    // Rank 20 REPOINTED 2026-11-22 — IteraCompute Auto is DEAD after the
+    // free promo ends Tue 24 Nov 2026 00:00 Pacific (09:00 CET): free Auto
+    // after the cutoff is reserved for existing recharge users only
+    // (iteracompute.com/free, fetched live 22 Nov) and our account never
+    // recharged. The leg now points at GROQ — qwen/qwen3.8-27b, the same
+    // model family this worker already proved at rank 9 (groq-qwen,
+    // status "proven"). Groq free tier, no card: 30 RPM / 1,000 RPD /
+    // 8K TPM / 200K TPD (console.groq.com/docs/rate-limits, fetched live
+    // 22 Nov 2026). The KEY lives in the existing secret
+    // ITERACOMPUTE_API_KEY (slot reused — no new var, 64-var ceiling
+    // untouched): it must hold a Groq gsk_ key, minted in the existing
+    // momomani1995 org ("kahwa-news-tffh" lineage, Never expiry) —
+    // tffh signup was REFUSED by Groq support 12 Nov 2026 (email flagged
+    // suspicious), so there is no tffh Groq path. Until that secret holds
+    // a Groq key this leg 401s and fails safe (breaker moves on).
+    // Id + rank + key env name UNCHANGED on purpose: the ladder, the
+    // SLOT_REPAIR_LEG_IDS list and the KV model override key
+    // ("kahwa:llm-models" {"iteracompute": ...}) all keep working.
     // Endpoint + model are hardcoded defaults via v()/mh(): no new var.
+    // Old rank-6 IteraCompute leg removed 2026-11-11 (hopeless-legs PR).
     { id: "iteracompute", rank: 20, status: "proven", kind: "openai",
-      endpoint: v("LLM_ITERACOMPUTE_ENDPOINT", "https://api.iteracompute.com/v1/chat/completions"),
-      model: mh("iteracompute", "Auto"), key: env.ITERACOMPUTE_API_KEY },
+      endpoint: v("LLM_ITERACOMPUTE_ENDPOINT", "https://api.groq.com/openai/v1/chat/completions"),
+      model: mh("iteracompute", "qwen/qwen3.8-27b"), key: env.ITERACOMPUTE_API_KEY },
     // Numes — Kimi K3.1 Pro (free, per Numes' own X posts 2026-11-12:
     // free Kimi K3.1 Pro, GLM 5.3, DeepSeek V4.1 Flash).
     // ENDPOINT VERIFIED 2026-11-17 from Numes' own docs
@@ -1179,30 +1158,16 @@ function llmLegs(env, overrides) {
     { id: "bazaarlink", rank: 25, status: "proven", kind: "openai",
       endpoint: v("LLM_BAZAARLINK_ENDPOINT", "https://api.bazaarlink.ai/v1/chat/completions"),
       model: m("bazaarlink", "LLM_BAZAARLINK_MODEL", "qwen/qwen3.7-flash:free"), key: env.BAZAARLINK_API_KEY },
-    // DEMOTED 2026-11-13 (llm-chain audit) to rank 26, last-resort; EVAL-ONLY since 2026-11-15
-    // (NIM demotion): NVIDIA API Trial Terms §1.2/§1.4 bar production use ("for limited trial
-    // purposes only and without use of the API Service or Generated Content in production"), so
-    // the leg never fires on live traffic — only when NIM_EVAL_ONLY=true (explicit testing).
-    // NIM_API_KEY is NOT set on the Worker today, so the leg skips until a key + slot exist.
-    // Keep/drop is an owner decision — kept per the never-delete rule. Rank 3 now vacant.
-    // EXISTING connected leg (not a candidate): secret NVIDIA_API_KEY
-    // already in all 3 repos; lane wired in lane_proxy.py
-    // (nvidia-ds, nvidia-mistral, nvidia-glm, nvidia-kimi). Was the IMMEDIATE
-    // BRIDGE / FIRST FAILOVER; DEMOTED 2026-11-13 to rank 26 (last-resort) —
-    // Trial Terms ban production twice. KEY VALIDITY
-    // UNVERIFIED — probe needs the key value (in GitHub secrets /
-    // vault; do NOT attempt to read it). If the working key is
-    // momomani1995's, migrate it to tffhjhfxdguu@gmail.com (whole
-    // project must be on tffh). Reported ceiling 40 RPM / 10,000 RPD
-    // — NVIDIA publishes no limit table: a ceiling, not a guarantee.
-    // Lane health (research 2026-11-08): nvidia-ds alive, nvidia-glm
-    // alive ONLY on glm-5.3-flash, nvidia-mistral alive (Large 4),
-    // nvidia-kimi DEAD. Fix nvidia-glm to glm-5.3-flash and drop /
-    // re-point nvidia-kimi in lane_proxy.py — the Worker leg calls
-    // V4.1 Flash directly and is unaffected.
-    { id: "nim", rank: 26, status: "legacy", kind: "openai", evalOnly: true,
-      endpoint: v("LLM_NIM_ENDPOINT", "https://integrate.api.nvidia.com/v1/chat/completions"),
-      model: m("nim", "LLM_NIM_MODEL", "deepseek-ai/deepseek-v4.1-flash"), key: env.NIM_API_KEY },
+    // REMOVED 2026-11-22 (radical fix, item 38): rank 26 NVIDIA NIM — model
+    // deepseek-ai/deepseek-v4.1-flash EOL, HTTP 410 live-probed 22 Nov 2026
+    // ("reached its end of life on 2026-11-16T08:00:00Z"); no valid key on the
+    // Worker, a new key needs phone verification, and the Trial Terms bar
+    // production use. Re-pointing to z-ai/glm-5.3-flash was rejected: the model
+    // id exists in the catalog but there is no usable key to call it with, and
+    // NVIDIA left the 22 Nov support email unanswered. Do NOT re-add without a
+    // live-probed model id + a verified key + the owner's order. The
+    // NIM_API_KEY secret stays live (unused) until that decision. Ranks are
+    // not renumbered; rank 26 is now vacant.
     // REMOVED 2026-11-14 (dormant-legs package, approved by Momo): rank 27 Cohere — trial terms bar production/commercial use; key kept in CircleCI/repos for evaluation only. Ranks are not renumbered.
   ];
 }
@@ -1323,10 +1288,6 @@ async function callLLM(env, item, opts = {}) {
     }
     if (leg.testFlag && (env[leg.testFlag] || "false") !== "true") {
       log("llm_skip", { leg: leg.id, reason: "test-first flag off" });
-      continue;
-    }
-    if (leg.evalOnly && env.NIM_EVAL_ONLY !== "true") {
-      log("llm_skip", { leg: leg.id, reason: "eval-only leg (NIM trial terms bar production use)" });
       continue;
     }
     if (leg.kind === "none") {
@@ -1837,11 +1798,6 @@ async function callLLMChat(env, messages, opts) {
       attempts.push({ id: leg.id, outcome: "skip", reason: "test-first flag off" });
       continue;
     }
-    if (leg.evalOnly && env.NIM_EVAL_ONLY !== "true") {
-      log("llm_chat_skip", { leg: leg.id, reason: "eval-only leg (NIM trial terms bar production use)" });
-      attempts.push({ id: leg.id, outcome: "skip", reason: "eval-only leg" });
-      continue;
-    }
     if (leg.kind === "none") {
       log("llm_chat_skip", { leg: leg.id, reason: "no call shape (kept in order only)" });
       attempts.push({ id: leg.id, outcome: "skip", reason: "no call shape" });
@@ -2069,8 +2025,9 @@ const SLOT_LADDER_MAX_PICKS = 3; // 1 pick + 2 re-picks
 const SLOT_LADDER_MAX_REPAIRS = 2; // max repair attempts per slot
 // Repair leg order (F2 §2c): Arabic-strong legs only. (1) workers-ai-qwen
 // rank 19 (@cf/qwen/qwen3.8-27b, best Arabic, proven); (2) iteracompute
-// rank 20 Auto — only until the free promo ends 24 Nov 2026; (3) fanar
-// rank 2, only if FANAR_TEST_ENABLED=true; (4) gemini-flashlite rank 0,
+// rank 20 — Groq qwen3.8-27b since 22 Nov 2026 (IteraCompute Auto dead
+// 24 Nov); (3) fanar rank 2, only if FANAR_TEST_ENABLED=true;
+// (4) gemini-flashlite rank 0,
 // last resort. NEVER workers-ai (gpt-oss-120b) for Arabic — standing
 // rule — excluded by construction: it is not in this list.
 const SLOT_REPAIR_LEG_IDS = ["workers-ai-qwen", "iteracompute", "fanar", "gemini-flashlite"];
@@ -4628,7 +4585,6 @@ async function healthCheck(env) {
   const configured = legs.filter((l) => {
     if (l.kind === "none") return false;
     if (l.testFlag && (env[l.testFlag] || "false") !== "true") return false;
-    if (l.evalOnly && env.NIM_EVAL_ONLY !== "true") return false;
     if (l.kind === "workers-ai") return !!env.AI;
     if (!l.key && !l.noKey) return false;
     if (l.kind === "openai" && (!l.endpoint || !l.model)) return false;
