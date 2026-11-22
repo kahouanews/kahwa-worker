@@ -1084,23 +1084,29 @@ function llmLegs(env, overrides) {
     { id: "workers-ai-qwen", rank: 19, status: "proven", kind: "workers-ai",
       model: mh("workers-ai-qwen", "@cf/qwen/qwen3.8-27b"),
       models: ["@cf/qwen/qwen3-30b-a3b-fp8", "@cf/meta/llama-3.3-70b-instruct-fp8-fast"], key: null },
-    // IteraCompute — Auto (routes Qwen3.8-27B + DeepSeek V4.1).
-    // Key "kahwa-auto" verified live 2026-11-17 (Infisical kahwa-news
-    // dev, last-4 7f48); GET /v1/models re-verified 2026-11-17: HTTP 200,
-    // 33 models, "Auto" present. Plan: Auto · Free — 30,000,000 free
-    // tokens/month, $0, resets 1 Dec 2026. CAUTION: the FREE PROMO ENDS
-    // Nov 24, 2026 00:00 Pacific — free allowance after that date is
-    // uncertain; re-check / demote if the promo ends without renewal.
-    // Rank 20 (was 19; moved 2026-11-18 when the Workers AI Qwen leg
-    // took 19).
-    // Old rank-6 IteraCompute leg removed 2026-11-11 (hopeless-legs PR)
-    // — this is a NEW leg under the new key/promo, not a revival.
-    // Secret ITERACOMPUTE_API_KEY added 2026-11-17 (3 empty vars freed
-    // first: LLM_LLM7_MODEL + LLM_START_LEG + BUFFER_CHANNEL_ID_NEWS).
+    // Rank 20 REPOINTED 2026-11-22 — IteraCompute Auto is DEAD after the
+    // free promo ends Tue 24 Nov 2026 00:00 Pacific (09:00 CET): free Auto
+    // after the cutoff is reserved for existing recharge users only
+    // (iteracompute.com/free, fetched live 22 Nov) and our account never
+    // recharged. The leg now points at GROQ — qwen/qwen3.8-27b, the same
+    // model family this worker already proved at rank 9 (groq-qwen,
+    // status "proven"). Groq free tier, no card: 30 RPM / 1,000 RPD /
+    // 8K TPM / 200K TPD (console.groq.com/docs/rate-limits, fetched live
+    // 22 Nov 2026). The KEY lives in the existing secret
+    // ITERACOMPUTE_API_KEY (slot reused — no new var, 64-var ceiling
+    // untouched): it must hold a Groq gsk_ key, minted in the existing
+    // momomani1995 org ("kahwa-news-tffh" lineage, Never expiry) —
+    // tffh signup was REFUSED by Groq support 12 Nov 2026 (email flagged
+    // suspicious), so there is no tffh Groq path. Until that secret holds
+    // a Groq key this leg 401s and fails safe (breaker moves on).
+    // Id + rank + key env name UNCHANGED on purpose: the ladder, the
+    // SLOT_REPAIR_LEG_IDS list and the KV model override key
+    // ("kahwa:llm-models" {"iteracompute": ...}) all keep working.
     // Endpoint + model are hardcoded defaults via v()/mh(): no new var.
+    // Old rank-6 IteraCompute leg removed 2026-11-11 (hopeless-legs PR).
     { id: "iteracompute", rank: 20, status: "proven", kind: "openai",
-      endpoint: v("LLM_ITERACOMPUTE_ENDPOINT", "https://api.iteracompute.com/v1/chat/completions"),
-      model: mh("iteracompute", "Auto"), key: env.ITERACOMPUTE_API_KEY },
+      endpoint: v("LLM_ITERACOMPUTE_ENDPOINT", "https://api.groq.com/openai/v1/chat/completions"),
+      model: mh("iteracompute", "qwen/qwen3.8-27b"), key: env.ITERACOMPUTE_API_KEY },
     // Numes — Kimi K3.1 Pro (free, per Numes' own X posts 2026-11-12:
     // free Kimi K3.1 Pro, GLM 5.3, DeepSeek V4.1 Flash).
     // ENDPOINT VERIFIED 2026-11-17 from Numes' own docs
@@ -2069,8 +2075,9 @@ const SLOT_LADDER_MAX_PICKS = 3; // 1 pick + 2 re-picks
 const SLOT_LADDER_MAX_REPAIRS = 2; // max repair attempts per slot
 // Repair leg order (F2 §2c): Arabic-strong legs only. (1) workers-ai-qwen
 // rank 19 (@cf/qwen/qwen3.8-27b, best Arabic, proven); (2) iteracompute
-// rank 20 Auto — only until the free promo ends 24 Nov 2026; (3) fanar
-// rank 2, only if FANAR_TEST_ENABLED=true; (4) gemini-flashlite rank 0,
+// rank 20 — Groq qwen3.8-27b since 22 Nov 2026 (IteraCompute Auto dead
+// 24 Nov); (3) fanar rank 2, only if FANAR_TEST_ENABLED=true;
+// (4) gemini-flashlite rank 0,
 // last resort. NEVER workers-ai (gpt-oss-120b) for Arabic — standing
 // rule — excluded by construction: it is not in this list.
 const SLOT_REPAIR_LEG_IDS = ["workers-ai-qwen", "iteracompute", "fanar", "gemini-flashlite"];
