@@ -158,17 +158,18 @@ const FEEDS = {
     { name: "يويفا (أخبار جوجل)", url: "https://news.google.com/rss/search?q=when:24h+site:uefa.com&hl=en-US&gl=US&ceid=US:en", type: "rss" },
   ],
   tech: [
-    // Feed order swapped 2026-11-16 (D9, Voholabs-for-Haya): Ars Technica
-    // FIRST so Haya picks carry an image and the voho_photo_probe can
-    // fire. TechCrunch RSS is 100% imageless (0 image URLs in 20 items),
-    // and pickFreshItem takes candidates ONLY from feed 1, so with
-    // TechCrunch first every Haya pick was imageless and the probe could
-    // never fire (0/16 Haya picks had an image, Nov 14-16 tail).
-    // Ars Technica items carry media:content images; TechCrunch still
-    // corroborates as feed 2. No other page changes (news/sports order
-    // untouched).
-    { name: "Ars Technica", url: "https://feeds.arstechnica.com/arstechnica/index", type: "rss" },
-    { name: "TechCrunch", url: "https://techcrunch.com/feed/", type: "rss" },
+    // Re-anchor 2026-11-22 (Momo's order, option A): Haya sources are
+    // Arabic tech news now — AIT News (feed 1, candidates) + Google
+    // News Arabic-tech mirror (feed 2, corroboration/fallback).
+    // Replaces Ars Technica + TechCrunch (English blogs). Feed 1 was
+    // Ars Technica for its images, but TEXT_ONLY is live so imageless
+    // items post as text; when photos return, the photo gate will need
+    // an image-carrying Arabic tech feed — flagged, not solved here.
+    // Both feeds verified live 22 Nov (AIT 200, GN 200, 10/10 and
+    // 100/100 Arabic titles). No other page changes (news/sports
+    // order untouched).
+    { name: "AIT News", url: "https://aitnews.com/feed/", type: "rss" },
+    { name: "أخبار جوجل تكنولوجيا", url: "https://news.google.com/rss/search?q=%D8%AA%D9%83%D9%86%D9%88%D9%84%D9%88%D8%AC%D9%8A%D8%A7&hl=ar&gl=EG&ceid=EG:ar", type: "rss" },
   ],
 };
 
@@ -3959,6 +3960,13 @@ async function pickFreshItem(env, page, date, extraSeen = new Set()) {
       const hash = fnv1a((it.guid || it.link || it.title).trim());
       if (seen.has(hash) || extraSeen.has(hash)) continue;    // already posted today
       if (containsBanned(it.title + " " + it.description)) continue; // HANDOVER §3
+      // Tech roundup filter (re-anchor 2026-11-22, option A): the GN
+      // mirror returns multi-story digests ("العالم هذا الصباح.. story
+      // .. story .. story") — one item, three stories, no single story
+      // to write from. Two or more ".." separators = a roundup, never
+      // a single-story headline (AIT: 0/10, GN: 2/100). Skip it so a
+      // digest can never post on Haya; the search legs rescue the slot.
+      if (category === "tech" && (it.title || "").split("..").length > 2) continue;
       if (category === "sports" && isNonSoccerSports(it.title + " " + it.description)) continue; // soccer-only (fix 2026-11-20)
       const ageMs = nowMs - Date.parse(it.pubDate || "");
       if (!it.pubDate || Number.isNaN(ageMs) || ageMs < 0 || ageMs > SLOT_MAX_AGE_MIN * 60000) continue; // stale or undated
