@@ -3822,6 +3822,87 @@ async function searchKeenable(env, page) {
   }
 }
 
+// ------------------------------------------------------------------
+// Serper search fallback (2026-11-22, third leg after Keenable).
+// Failover order: RSS feeds -> Keenable -> Serper, tried ONLY when
+// feeds AND Keenable yield no pick, through the SAME scorer/age/
+// facts gates (see pickFreshItem below). Free tier: 2,500 credits
+// at signup, 1 credit per call, expires after 6 months of inactivity;
+// key SERPER_API_KEY (secret). A 402/403 means the allowance is
+// exhausted (or the key revoked): log and STOP — never top up, never
+// retry. At most one call per empty slot.
+// ENDPOINT NOTE (verified live 2026-11-22): the /search endpoint was
+// specified first, but its `organic` results carry NO date field at
+// all (fields: displayedLink/link/position/snippet/title only), so
+// every item would fail the slot's age gate (undated = skipped) and
+// the leg could never pick. The /news endpoint (same auth, same
+// {q, hl, num} body) returns `news[]` with a `date` per item, so the
+// leg uses /news. Dates arrive as relative ("5 hours ago", "قبل 3
+// أيام") or DD/MM/YYYY with RTL marks — parseSerperDate normalizes
+// both to an ISO string; anything unparseable stays undated and is
+// skipped by the gate, exactly like an undated feed item. A
+// day-precision date parses to midnight UTC and therefore almost
+// always fails the 240-min gate — honest: a bare date cannot prove
+// freshness inside 4 hours.
+// ------------------------------------------------------------------
+const SERPER_NEWS_URL = "https://google.serper.dev/news";
+function parseSerperDate(raw) {
+  if (!raw) return "";
+  const s = String(raw).replace(/[\u200e\u200f\u202a-\u202e]/g, "").trim();
+  let m = s.match(/^(\d+)\s*(minute|minutes|hour|hours|day|days)\s*ago$/i);
+  if (m) {
+    const n = parseInt(m[1], 10);
+    const unit = m[2].toLowerCase();
+    const ms = unit.startsWith("minute") ? n * 60000 : unit.startsWith("hour") ? n * 3600000 : n * 86400000;
+    return new Date(Date.now() - ms).toISOString();
+  }
+  if (/^an?\s+hour\s+ago$/i.test(s)) return new Date(Date.now() - 3600000).toISOString();
+  if (/^an?\s+day\s+ago$/i.test(s)) return new Date(Date.now() - 86400000).toISOString();
+  m = s.match(/^قبل\s+(\d+)\s*(دقيقة|دقائق|ساعة|ساعات|يوم|أيام)$/);
+  if (m) {
+    const n = parseInt(m[1], 10);
+    const unit = m[2];
+    const ms = (unit === "دقيقة" || unit === "دقائق") ? n * 60000 : (unit === "ساعة" || unit === "ساعات") ? n * 3600000 : n * 86400000;
+    return new Date(Date.now() - ms).toISOString();
+  }
+  if (/^قبل\s+ساعة\s+واحدة$/.test(s)) return new Date(Date.now() - 3600000).toISOString();
+  if (/^قبل\s+دقيقة\s+واحدة$/.test(s)) return new Date(Date.now() - 60000).toISOString();
+  if (/^قبل\s+يوم(\s+واحد)?$/.test(s)) return new Date(Date.now() - 86400000).toISOString();
+  m = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+  if (m) {
+    const d = new Date(Date.UTC(parseInt(m[3], 10), parseInt(m[2], 10) - 1, parseInt(m[1], 10)));
+    return Number.isNaN(d.getTime()) ? "" : d.toISOString();
+  }
+  const t = Date.parse(s);
+  return Number.isNaN(t) ? "" : new Date(t).toISOString();
+}
+async function searchSerper(env, page) {
+  const key = env.SERPER_API_KEY || "";
+  if (!key) { log("search_serper_skip", { page, reason: "no key" }); return []; }
+  const category = pageToCategory(page);
+  const query = KEENABLE_QUERIES[category] || KEENABLE_QUERIES.news;
+  try {
+    const res = await fetch(SERPER_NEWS_URL, { method: "POST",
+      headers: { "X-API-KEY": key, "Content-Type": "application/json", "User-Agent": "kahwa-worker/1.0" },
+      body: JSON.stringify({ q: query, hl: "ar", num: 5 }),
+      signal: AbortSignal.timeout(10000) });
+    if (res.status === 402 || res.status === 403) { log("search_serper_402", { page, status: res.status, reason: "allowance exhausted or key revoked, leg stopped" }); return []; }
+    if (!res.ok) { log("search_serper_fail", { page, status: res.status }); return []; }
+    const body = await res.json();
+    const results = Array.isArray(body.news) ? body.news : [];
+    log("search_serper_used", { page, query, count: results.length });
+    return results
+      .filter((r) => r && r.link && r.title)
+      .slice(0, 5)
+      .map((r) => ({ title: String(r.title), link: String(r.link), guid: String(r.link),
+        description: String(r.snippet || ""), pubDate: parseSerperDate(r.date),
+        sourceName: "Serper بحث" }));
+  } catch (e) {
+    log("search_serper_fail", { page, reason: String((e && e.message) || e).slice(0, 120) });
+    return [];
+  }
+}
+
 async function pickFreshItem(env, page, date, extraSeen = new Set()) {
   const category = pageToCategory(page);
   const feeds = FEEDS[category] || [];
@@ -3915,11 +3996,25 @@ async function pickFreshItem(env, page, date, extraSeen = new Set()) {
   // search failure (or a 402) returns [] and the slot stays empty,
   // exactly as before this leg existed.
   let searchPicked = null;
+  let viaSerper = false;
   try {
     const searchItems = await searchKeenable(env, page);
     if (searchItems.length > 0) searchPicked = selectFrom(searchItems);
   } catch { /* the search leg never fails the slot */ }
-  if (searchPicked) return { picked: searchPicked, seen, feedsChecked: feeds.length, viaSearch: true };
+  // Search fallback 2 (Serper, 2026-11-22): only when the feeds AND
+  // Keenable yielded no pick — one Serper news search, same gates,
+  // never overrides a feed or Keenable pick. A search failure (or a
+  // 402/403) returns [] and the slot stays empty, exactly as before.
+  if (!searchPicked) {
+    try {
+      const serperItems = await searchSerper(env, page);
+      if (serperItems.length > 0) {
+        searchPicked = selectFrom(serperItems);
+        viaSerper = !!searchPicked;
+      }
+    } catch { /* the search leg never fails the slot */ }
+  }
+  if (searchPicked) return { picked: searchPicked, seen, feedsChecked: feeds.length, viaSearch: true, viaSerper };
   return { picked: null, reason: "no fresh news item", seen, feedsChecked: feeds.length };
 }
 
@@ -5401,16 +5496,18 @@ export default {
       return Response.json({ ok: true }, { status: 200 });
     }
 
-    // --- GET /search-probe: admin-gated Keenable leg probe (no post) ---
-    // Proves the search leg fires: one realtime search for the page,
-    // normalized exactly like the slot fallback, read-only. Never posts.
+    // --- GET /search-probe: admin-gated search-leg probe (no post) ---
+    // Proves a search leg fires: one search for the page, normalized
+    // exactly like the slot fallback, read-only. Never posts.
+    // ?leg=keenable (default) or ?leg=serper — same endpoint, no duplicate.
     if (request.method === "GET" && url.pathname === "/search-probe") {
       if (!env.WORKER_ADMIN_KEY || url.searchParams.get("t") !== env.WORKER_ADMIN_KEY) {
         return Response.json({ ok: false, error: "unauthorized" }, { status: 401 });
       }
       const page = (url.searchParams.get("page") || "news").toLowerCase();
-      const items = await searchKeenable(env, page);
-      return Response.json({ ok: true, leg: "keenable", page, count: items.length,
+      const leg = (url.searchParams.get("leg") || "keenable").toLowerCase();
+      const items = leg === "serper" ? await searchSerper(env, page) : await searchKeenable(env, page);
+      return Response.json({ ok: true, leg: leg === "serper" ? "serper" : "keenable", page, count: items.length,
         top: items.slice(0, 3).map((it) => ({ title: it.title, url: it.link, pubDate: it.pubDate })) });
     }
 
@@ -5749,4 +5846,4 @@ export default {
 // F2 test surface (2026-11-21): named exports for the node test harness
 // (test-f2-arabic-ladder.mjs) only. The Worker entrypoint is the default
 // export above; these add no runtime behaviour.
-export { diagnoseSlotLlm, gradeSlotDiag, parseSlotLlm, validArabicText, arabicRatio, repairLegs, repairSlotLlm, slotLadder, postPickedItem, runSlot, pickFreshItem, searchKeenable, callLLM, llmLegs, loadBreakers, LLM_REPAIR_PROMPT, SLOT_LADDER_DEADLINE_MS, scoreSlotItem, hasConcreteFact, fnv1a };
+export { diagnoseSlotLlm, gradeSlotDiag, parseSlotLlm, validArabicText, arabicRatio, repairLegs, repairSlotLlm, slotLadder, postPickedItem, runSlot, pickFreshItem, searchKeenable, searchSerper, parseSerperDate, callLLM, llmLegs, loadBreakers, LLM_REPAIR_PROMPT, SLOT_LADDER_DEADLINE_MS, scoreSlotItem, hasConcreteFact, fnv1a };

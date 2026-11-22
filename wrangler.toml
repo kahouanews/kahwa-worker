@@ -81,7 +81,13 @@ BURST_MAX_PER_CALL = "2"        # max posts per /burst call (CPU: ~2–4 ms per 
 # absent from live secrets (ranks 7–9 never fire), and worker.js
 # falls back to the identical "qwen/qwen3.8-27b" if the var is
 # missing (v()/m() helpers). Do NOT re-add without freeing a slot.
-LLM_GROQ_ENDPOINT = "https://api.groq.com/openai/v1/chat/completions"
+# LLM_GROQ_ENDPOINT REMOVED 22 Nov 2026 (freed one var slot at the
+# 64-var Workers Free ceiling for SERPER_API_KEY): live value was
+# "https://api.groq.com/openai/v1/chat/completions", identical to the
+# code default at worker.js (v() in the groq-120b/groq-qwen/groq-20b
+# legs). Behaviour-neutral: the Groq key is PARKED and absent from live
+# secrets (ranks 8-10 never fire; signup BLOCKED), and the legs fall
+# back to the identical URL. Do NOT re-add without freeing a slot.
 # Z.ai (rank 3, TEST-FIRST): $0 on official pricing, no cap
 # published, UNPROVEN. Leave ZAI_TEST_ENABLED="false" until a live
 # test confirms signup works with no card/phone and a call succeeds.
@@ -365,6 +371,12 @@ FB_PAGE_ID_TECH = "REPLACE_WITH_TECH_PAGE_ID"
 #                        previously undocumented in this list (added in
 #                        the 2026-11-14 drift audit). Set via
 #                        `wrangler secret put` — never put the value here.
+#   KEENABLE_API_KEY     Keenable search API key — search fallback leg
+#                        (key "Key 2", last-4 e96e, 100k req/mo free).
+#                        Set live 22 Nov 2026 via `wrangler secret put`.
+#   SERPER_API_KEY       Serper API key — search fallback leg 2, after
+#                        Keenable (last-4 e1b4, 2,500 free credits).
+#                        Set live 22 Nov 2026 via `wrangler secret put`.
 # Rotate any token the same way: `wrangler secret put <NAME>` then
 # `npx wrangler deploy` is NOT needed for secrets (they apply live).
 
