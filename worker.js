@@ -1180,7 +1180,11 @@ function llmLegs(env, overrides) {
     // sentence; empty at 300, works at 1200).
     // EVAL-ONLY (NIM demotion 2026-11-15): NVIDIA API Trial Terms
     // §1.2/§1.4 bar production use, so the leg never fires on live
-    // traffic — only when NIM_EVAL_ONLY=true (explicit testing).
+    // traffic — only when NIM_EVAL_ONLY=true (explicit testing), or via
+    // the admin POST /chat {"evalLeg":"nim"} probe (2026-11-22), which
+    // runs this leg directly for one authenticated request (no var,
+    // no ladder effect — the live-firing proof, since the 64-var
+    // ceiling leaves no slot for an NIM_EVAL_ONLY var).
     // maxTokens 1200: the chain models are reasoning models — Kimi needed
     // 300 tokens for one sentence, Nemotron 720, Mistral 272; 1200 leaves
     // room for a rewrite answer. Models that answer early stop early, so
@@ -5879,6 +5883,29 @@ export default {
       if (Number.isFinite(Number(body.maxTokens)) && Number(body.maxTokens) > 0) maxTokens = Math.min(LLM_CHAT_MAX_TOKENS_MAX, Math.floor(Number(body.maxTokens)));
       let temperature = 0.4;
       if (typeof body.temperature === "number" && Number.isFinite(body.temperature)) temperature = Math.min(1, Math.max(0, body.temperature));
+      // Eval-only leg probe (2026-11-22): POST /chat with {"evalLeg":"nim"}
+      // runs ONE eval-only leg directly, bypassing the ladder's evalOnly
+      // gate for this admin-authenticated request only. No var, no
+      // live-traffic effect: the ladder gates (callLLM / callLLMChat /
+      // health) are untouched, and only legs with evalOnly:true can be
+      // probed. This is the live-firing proof for the NIM chain
+      // (nim_model_used in the tail) — the 64-var ceiling leaves no
+      // slot for an NIM_EVAL_ONLY var, and /chat has no per-leg switch.
+      if (typeof body.evalLeg === "string" && body.evalLeg.trim()) {
+        const evalId = body.evalLeg.trim().toLowerCase();
+        const evalLegs = llmLegs(env, await loadModelOverrides(env));
+        const evalLeg = evalLegs.find((l) => l.id === evalId);
+        if (!evalLeg) return Response.json({ ok: false, error: "unknown eval leg", leg: evalId }, { status: 400 });
+        if (!evalLeg.evalOnly) return Response.json({ ok: false, error: "evalLeg is only for eval-only legs", leg: evalId }, { status: 400 });
+        if (evalLeg.kind !== "openai" || !evalLeg.endpoint || !evalLeg.model || !evalLeg.key) {
+          return Response.json({ ok: false, error: "eval leg not configured", leg: evalId }, { status: 502 });
+        }
+        const evalMaxTokens = Math.min(evalLeg.maxTokens || maxTokens, LLM_CHAT_MAX_TOKENS_MAX);
+        log("llm_chat_eval", { leg: evalLeg.id, eval: true, maxTokens: evalMaxTokens });
+        const evalRes = await callOpenAIChatChain(env, evalLeg, norm, evalMaxTokens, temperature);
+        if (!evalRes || !evalRes.ok || !evalRes.text) return Response.json({ ok: false, error: "eval leg failed", leg: evalLeg.id, status: (evalRes && evalRes.status) || 0 }, { status: 502 });
+        return Response.json({ ok: true, leg: evalLeg.id, eval: true, text: evalRes.text });
+      }
       const res = await callLLMChat(env, norm, { maxTokens, temperature });
       if (!res || !res.text) return Response.json({ ok: false, error: "all legs failed", legs: (res && res.attempts) || [] }, { status: 502 });
       return Response.json({ ok: true, leg: res.leg, text: res.text });
