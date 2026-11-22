@@ -197,7 +197,13 @@ LLM_GEMINI_FLASHLITE_MODEL = "gemini-3.5-flash-lite"
 # drop / re-point nvidia-kimi in lane_proxy.py. PHONE/SMS
 # verification is REQUIRED to generate a (new) key; models EOL
 # with HTTP 410. Verify the model id at deploy; empty = leg skipped.
-LLM_NIM_ENDPOINT = "https://integrate.api.nvidia.com/v1/chat/completions"
+# NOTE 2026-11-22: LLM_NIM_ENDPOINT var DELETED to free a Free-plan var
+# slot for KEENABLE_API_KEY (secret, Keenable search fallback leg).
+# Behaviour-neutral: worker.js:1203 defaults the NIM endpoint to the
+# same "https://integrate.api.nvidia.com/v1/chat/completions", and the
+# leg is rank 26, eval-only, barred from production by NVIDIA trial
+# terms; its model id is dead (HTTP 410) and the account is blocked
+# (item 38 — re-add both vars with the live ids when that lands).
 # NOTE 2026-11-22: LLM_NIM_MODEL var DELETED to free a Free-plan var slot
 # for FANAR_TEST_ENABLED (re-enable of rank-2 Fanar). Behaviour-neutral:
 # worker.js:1204 defaults the NIM model to the same dead id
