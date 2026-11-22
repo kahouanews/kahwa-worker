@@ -3779,6 +3779,49 @@ function hasConcreteFact(it) {
   if (has(...SLOT_KNOCKOUT_MARKERS) && has(...SLOT_TOP_COMPETITIONS)) return true;
   return false;
 }
+// ------------------------------------------------------------------
+// Keenable search fallback (2026-11-22, item 40 replacement).
+// No Tavily call site exists in this worker (Tavily is VM-side agent
+// tooling only); Keenable is the worker's search leg, tried AFTER the
+// RSS feeds yield no pick, through the SAME scorer/age/facts gates
+// (see pickFreshItem below). Free tier: 100,000 requests/month,
+// resets Dec 21, 2026; key KEENABLE_API_KEY (secret). A 402 means
+// the allowance is exhausted: log and STOP — never top up, never
+// retry, never fall back to the keyless /v1/search/public endpoint
+// (its per-IP quota is shared). At most one call per empty slot.
+// ------------------------------------------------------------------
+const KEENABLE_SEARCH_URL = "https://api.keenable.ai/v1/search";
+const KEENABLE_QUERIES = {
+  news: "آخر الأخبار العاجلة",
+  sports: "آخر أخبار كرة القدم",
+  tech: "آخر أخبار التكنولوجيا",
+};
+async function searchKeenable(env, page) {
+  const key = env.KEENABLE_API_KEY || "";
+  if (!key) { log("search_keen_skip", { page, reason: "no key" }); return []; }
+  const category = pageToCategory(page);
+  const query = KEENABLE_QUERIES[category] || KEENABLE_QUERIES.news;
+  try {
+    const res = await fetch(KEENABLE_SEARCH_URL, { method: "POST",
+      headers: { Authorization: "Bearer " + key, "Content-Type": "application/json", "User-Agent": "kahwa-worker/1.0" },
+      body: JSON.stringify({ query, mode: "realtime", max_results: 5 }),
+      signal: AbortSignal.timeout(10000) });
+    if (res.status === 402) { log("search_keen_402", { page, reason: "allowance exhausted, leg stopped" }); return []; }
+    if (!res.ok) { log("search_keen_fail", { page, status: res.status }); return []; }
+    const body = await res.json();
+    const results = Array.isArray(body.results) ? body.results : [];
+    log("search_keen_used", { page, query, count: results.length });
+    return results
+      .filter((r) => r && r.url && r.title)
+      .map((r) => ({ title: String(r.title), link: String(r.url), guid: String(r.url),
+        description: String(r.snippet || r.description || ""), pubDate: String(r.published_at || ""),
+        sourceName: "Keenable بحث" }));
+  } catch (e) {
+    log("search_keen_fail", { page, reason: String((e && e.message) || e).slice(0, 120) });
+    return [];
+  }
+}
+
 async function pickFreshItem(env, page, date, extraSeen = new Set()) {
   const category = pageToCategory(page);
   const feeds = FEEDS[category] || [];
@@ -3867,6 +3910,16 @@ async function pickFreshItem(env, page, date, extraSeen = new Set()) {
   // return the photo gate above blocks them again automatically.
   const picked = selectFrom(candidates) || (fallbackCandidates.length > 0 ? selectFrom(fallbackCandidates) : null);
   if (picked) return { picked, seen, feedsChecked: feeds.length };
+  // Search fallback (Keenable, 2026-11-22): the feeds yielded no pick —
+  // one realtime search, same gates, never overrides a feed pick. A
+  // search failure (or a 402) returns [] and the slot stays empty,
+  // exactly as before this leg existed.
+  let searchPicked = null;
+  try {
+    const searchItems = await searchKeenable(env, page);
+    if (searchItems.length > 0) searchPicked = selectFrom(searchItems);
+  } catch { /* the search leg never fails the slot */ }
+  if (searchPicked) return { picked: searchPicked, seen, feedsChecked: feeds.length, viaSearch: true };
   return { picked: null, reason: "no fresh news item", seen, feedsChecked: feeds.length };
 }
 
@@ -5348,6 +5401,19 @@ export default {
       return Response.json({ ok: true }, { status: 200 });
     }
 
+    // --- GET /search-probe: admin-gated Keenable leg probe (no post) ---
+    // Proves the search leg fires: one realtime search for the page,
+    // normalized exactly like the slot fallback, read-only. Never posts.
+    if (request.method === "GET" && url.pathname === "/search-probe") {
+      if (!env.WORKER_ADMIN_KEY || url.searchParams.get("t") !== env.WORKER_ADMIN_KEY) {
+        return Response.json({ ok: false, error: "unauthorized" }, { status: 401 });
+      }
+      const page = (url.searchParams.get("page") || "news").toLowerCase();
+      const items = await searchKeenable(env, page);
+      return Response.json({ ok: true, leg: "keenable", page, count: items.length,
+        top: items.slice(0, 3).map((it) => ({ title: it.title, url: it.link, pubDate: it.pubDate })) });
+    }
+
     // --- GET /health: watchdog heartbeat (GLUE.md §3.1) ---
     if (request.method === "GET" && url.pathname === "/health") {
       const auth = glueAuth(request, env);
@@ -5683,4 +5749,4 @@ export default {
 // F2 test surface (2026-11-21): named exports for the node test harness
 // (test-f2-arabic-ladder.mjs) only. The Worker entrypoint is the default
 // export above; these add no runtime behaviour.
-export { diagnoseSlotLlm, gradeSlotDiag, parseSlotLlm, validArabicText, arabicRatio, repairLegs, repairSlotLlm, slotLadder, postPickedItem, runSlot, pickFreshItem, callLLM, llmLegs, loadBreakers, LLM_REPAIR_PROMPT, SLOT_LADDER_DEADLINE_MS, scoreSlotItem, hasConcreteFact, fnv1a };
+export { diagnoseSlotLlm, gradeSlotDiag, parseSlotLlm, validArabicText, arabicRatio, repairLegs, repairSlotLlm, slotLadder, postPickedItem, runSlot, pickFreshItem, searchKeenable, callLLM, llmLegs, loadBreakers, LLM_REPAIR_PROMPT, SLOT_LADDER_DEADLINE_MS, scoreSlotItem, hasConcreteFact, fnv1a };
