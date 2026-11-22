@@ -728,36 +728,15 @@ async function fetchFeed(feed, maxItems = MAX_ITEMS_PER_FEED) {
 //   deploy — Google renames models; a 404 moves to the next leg).
 //   InfraOne (community check) logged 7,726 successes vs 5,366
 //   failures on Gemini (mostly 429/503) — the breaker matters.
-//   Rank 26 (was 2) — NVIDIA NIM (EXISTING connected leg, NOT a candidate):
-//   secret NVIDIA_API_KEY already exists in ALL THREE repos and
-//   the NIM lane is wired into the project's lane_proxy.py
-//   (nvidia-ds, nvidia-mistral, nvidia-glm, nvidia-kimi; HANDOVER
-//   2026-11-05 + INFISICAL-SYNC-DESIGN.md). The account was opened
-//   with a phone (SMS) before, so the phone barrier is already
-//   passed. Was the IMMEDIATE BRIDGE / FIRST FAILOVER; DEMOTED 2026-11-13
-//   to rank 26 (last-resort, llm-chain audit) — Trial Terms ban production
-//   twice (§1.2/§1.4), so it fires only after every other leg fails.
-//   KEY VALIDITY UNVERIFIED — probe needs the key value (in GitHub
-//   secrets / vault; do NOT attempt to read it). Standing rule:
-//   the whole project must be on tffhjhfxdguu@gmail.com, so if the
-//   working key turns out to be momomani1995's, that is a MIGRATION
-//   item, not a reason to drop the leg. Model: DeepSeek-V4.1 Flash,
-//   the only DeepSeek model left free on NIM (R1/V3 removed 11 Sep
-//   2026; Llama retired 26 Aug, Qwen May–Jul). Reported ceiling
-//   40 RPM / 10,000 RPD — NVIDIA publishes no limit table: a
-//   ceiling, NOT a guarantee (in Hark's time the lane ran ~40
-//   req/min, ~10,000 req/day). Lane health (research 2026-11-08):
-//   nvidia-ds alive, nvidia-glm alive ONLY on glm-5.3-flash,
-//   nvidia-mistral alive (Large 4), nvidia-kimi DEAD. Fix
-//   nvidia-glm to glm-5.3-flash (glm-5.3 non-Flash dropped
-//   27–28 Oct 2026, now 410) and DROP / re-point nvidia-kimi
-//   (Kimi K3 retired from NIM free endpoints 15 Oct 2026) in
-//   lane_proxy.py — the Worker leg calls V4.1 Flash directly and
-//   is unaffected. PHONE/SMS VERIFICATION IS REQUIRED to generate
-//   a (new) key and the terms are trial/eval-only, NOT production
-//   (NVIDIA API Trial Terms §1.2/§1.4); models EOL with HTTP 410.
-//   Endpoint https://integrate.api.nvidia.com/v1/chat/completions.
-//   Model is a var (verify the id at deploy). Secret NIM_API_KEY.
+//   Rank 26 — RE-POINTED 2026-11-22 (Momo's order — the account works):
+//   NVIDIA NIM, primary moonshotai/kimi-k3.1-pro + auto-failover chain
+//   (minimax-m3.1-flash → muse-glimmer-30b → nemotron-3.5-lightning →
+//   mistral-large-4-1t; all live-probed 22 Nov 2026, see the leg entry).
+//   Account VERIFIED live 22 Nov (momomani1995, org "kahwa-coding",
+//   API User Verified, 40 rpm); old model deepseek-ai/deepseek-v4.1-flash
+//   EOL'd 16 Nov 2026 (HTTP 410). Key NIM_API_KEY in Infisical
+//   (Never Expire). Eval-only: Trial Terms bar production use.
+//   Ranks are not renumbered.
 // Rank 3 (PAPER #1, PROTOTYPE-ONLY) — Z.ai GLM-4.7-Flash —
 //   TEST-FIRST ONLY, never the default. Secret ZAI_API_KEY, flag
 //   ZAI_TEST_ENABLED="true" REQUIRED. $0 on official pricing, no
@@ -1185,30 +1164,33 @@ function llmLegs(env, overrides) {
     { id: "bazaarlink", rank: 25, status: "proven", kind: "openai",
       endpoint: v("LLM_BAZAARLINK_ENDPOINT", "https://api.bazaarlink.ai/v1/chat/completions"),
       model: m("bazaarlink", "LLM_BAZAARLINK_MODEL", "qwen/qwen3.7-flash:free"), key: env.BAZAARLINK_API_KEY },
-    // DEMOTED 2026-11-13 (llm-chain audit) to rank 26, last-resort; EVAL-ONLY since 2026-11-15
-    // (NIM demotion): NVIDIA API Trial Terms §1.2/§1.4 bar production use ("for limited trial
-    // purposes only and without use of the API Service or Generated Content in production"), so
-    // the leg never fires on live traffic — only when NIM_EVAL_ONLY=true (explicit testing).
-    // NIM_API_KEY is NOT set on the Worker today, so the leg skips until a key + slot exist.
-    // Keep/drop is an owner decision — kept per the never-delete rule. Rank 3 now vacant.
-    // EXISTING connected leg (not a candidate): secret NVIDIA_API_KEY
-    // already in all 3 repos; lane wired in lane_proxy.py
-    // (nvidia-ds, nvidia-mistral, nvidia-glm, nvidia-kimi). Was the IMMEDIATE
-    // BRIDGE / FIRST FAILOVER; DEMOTED 2026-11-13 to rank 26 (last-resort) —
-    // Trial Terms ban production twice. KEY VALIDITY
-    // UNVERIFIED — probe needs the key value (in GitHub secrets /
-    // vault; do NOT attempt to read it). If the working key is
-    // momomani1995's, migrate it to tffhjhfxdguu@gmail.com (whole
-    // project must be on tffh). Reported ceiling 40 RPM / 10,000 RPD
-    // — NVIDIA publishes no limit table: a ceiling, not a guarantee.
-    // Lane health (research 2026-11-08): nvidia-ds alive, nvidia-glm
-    // alive ONLY on glm-5.3-flash, nvidia-mistral alive (Large 4),
-    // nvidia-kimi DEAD. Fix nvidia-glm to glm-5.3-flash and drop /
-    // re-point nvidia-kimi in lane_proxy.py — the Worker leg calls
-    // V4.1 Flash directly and is unaffected.
+    // RE-POINTED 2026-11-22 (Momo's order — the account works, verified live
+    // 22 Nov: momomani1995, org "kahwa-coding", API User Verified, 40 rpm).
+    // Old model deepseek-ai/deepseek-v4.1-flash EOL'd 16 Nov 2026 (HTTP 410).
+    // Primary moonshotai/kimi-k3.1-pro — live-probed 22 Nov (HTTP 200,
+    // finish=stop, real Arabic). AUTO-FAILOVER inside the leg: `models`
+    // holds the chain in order (minimax-m3.1-flash → muse-glimmer-30b →
+    // nemotron-3.5-lightning → mistral-large-4-1t, all live-probed 22 Nov);
+    // a dead model (410/404/429/timeout/empty content) moves to the next
+    // model in the SAME call — no human step, no new invocation. The model
+    // that finally answers is logged as nim_model_used. EXCLUDED:
+    // z-ai/glm-5.3-flash (chat times out twice), google/gemma-3-12b-it
+    // (404 "not found for account"). Nemotron sits 4th and Mistral last:
+    // both need the 1200 budget (708 / 261 reasoning tokens for one
+    // sentence; empty at 300, works at 1200).
+    // EVAL-ONLY (NIM demotion 2026-11-15): NVIDIA API Trial Terms
+    // §1.2/§1.4 bar production use, so the leg never fires on live
+    // traffic — only when NIM_EVAL_ONLY=true (explicit testing).
+    // maxTokens 1200: the chain models are reasoning models — Kimi needed
+    // 300 tokens for one sentence, Nemotron 720, Mistral 272; 1200 leaves
+    // room for a rewrite answer. Models that answer early stop early, so
+    // the cap costs nothing when the primary answers. Key NIM_API_KEY
+    // (Infisical, Never Expire, minted 22 Nov 2026).
     { id: "nim", rank: 26, status: "legacy", kind: "openai", evalOnly: true,
       endpoint: v("LLM_NIM_ENDPOINT", "https://integrate.api.nvidia.com/v1/chat/completions"),
-      model: m("nim", "LLM_NIM_MODEL", "deepseek-ai/deepseek-v4.1-flash"), key: env.NIM_API_KEY },
+      model: m("nim", "LLM_NIM_MODEL", "moonshotai/kimi-k3.1-pro"),
+      models: ["minimaxai/minimax-m3.1-flash", "meta/muse-glimmer-30b", "nvidia/nemotron-3.5-lightning-30b-a3b", "mistralai/mistral-large-4-1t-a52b"],
+      maxTokens: 1200, key: env.NIM_API_KEY },
     // REMOVED 2026-11-14 (dormant-legs package, approved by Momo): rank 27 Cohere — trial terms bar production/commercial use; key kept in CircleCI/repos for evaluation only. Ranks are not renumbered.
   ];
 }
@@ -1361,7 +1343,7 @@ async function callLLM(env, item, opts = {}) {
 
     let res;
     try {
-      if (leg.kind === "openai") res = await callOpenAIChat(env, leg.endpoint, leg.key, leg.model, item, leg.reasoning, opts.systemPrompt, opts.bannedCheck);
+      if (leg.kind === "openai") res = await callOpenAIChain(env, leg, item, opts.systemPrompt, opts.bannedCheck);
       else if (leg.kind === "gemini") res = await callGemini(env, leg.key, leg.model, item, opts.systemPrompt, opts.bannedCheck);
       else res = await callWorkersAI(env, leg.model, item, leg.models, opts.systemPrompt, opts.bannedCheck);
     } catch (e) {
@@ -1415,6 +1397,9 @@ async function callLLM(env, item, opts = {}) {
 // One OpenAI-compatible chat-completions call. Timeout 8 s.
 // Returns { ok: true, text } or { ok: false, status, retryAfter,
 // dailyExhausted, resetAt }. Never throws past the caller.
+// Optional 9th arg `maxTokens`: a per-leg token budget (NIM chain: 1200 —
+// reasoning models need the headroom). Legs without it send max_tokens 150,
+// byte-identical to before.
 // Optional 6th arg `reasoning`: a per-leg OpenRouter `reasoning` object
 // (e.g. { effort: "none" }) spread into the request body only when
 // provided — legs without it send a byte-identical body to before.
@@ -1422,7 +1407,7 @@ async function callLLM(env, item, opts = {}) {
 // x-ratelimit-remaining-requests header is 0 (the day's request
 // budget is spent — retrying today is pointless); a plain 429 is
 // an RPM/TPM hit and the leg stays eligible after backoff.
-async function callOpenAIChat(env, endpoint, apiKey, model, item, reasoning, systemPrompt, bannedCheck) {
+async function callOpenAIChat(env, endpoint, apiKey, model, item, reasoning, systemPrompt, bannedCheck, maxTokens) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), LLM_TIMEOUT_MS);
   try {
@@ -1440,7 +1425,7 @@ async function callOpenAIChat(env, endpoint, apiKey, model, item, reasoning, sys
           { role: "system", content: systemPrompt || LLM_SYSTEM_PROMPT },
           { role: "user", content: `العنوان: ${item.title}\nالنص: ${firstSentence(item.description, 500)}\nالمصدر: ${item.sourceName}` },
         ],
-        max_tokens: 150,
+        max_tokens: maxTokens || 150,
         temperature: 0.3,
         ...(reasoning ? { reasoning } : {}),
       }),
@@ -1467,6 +1452,32 @@ async function callOpenAIChat(env, endpoint, apiKey, model, item, reasoning, sys
   } finally {
     clearTimeout(timer);
   }
+}
+
+// OpenAI-compatible leg with an in-leg model chain (NIM auto-failover,
+// 2026-11-22): tries leg.model then each of leg.models in order, in the
+// SAME call — a dead model (410/404/429/timeout/empty content) moves to
+// the next model automatically, no human step, no new invocation. The
+// model that finally answers is logged as nim_model_used; each failed
+// model is logged as nim_model_fail. Legs without leg.models behave
+// exactly as a single callOpenAIChat (no extra logs, byte-identical
+// request body). maxTokens comes from leg.maxTokens (NIM: 1200 —
+// reasoning models need the headroom; Kimi needed 300 for one sentence,
+// Mistral/Nemotron need ~1200); legs without it use 150.
+async function callOpenAIChain(env, leg, item, systemPrompt, bannedCheck) {
+  const models = [leg.model, ...(leg.models || [])];
+  const chained = models.length > 1;
+  let last = { ok: false, status: 0 };
+  for (const m of models) {
+    const res = await callOpenAIChat(env, leg.endpoint, leg.key, m, item, leg.reasoning, systemPrompt, bannedCheck, leg.maxTokens);
+    if (res.ok) {
+      if (chained) log("nim_model_used", { leg: leg.id, model: m });
+      return res;
+    }
+    last = res;
+    if (chained) log("nim_model_fail", { leg: leg.id, model: m, status: res.status || 0 });
+  }
+  return last;
 }
 
 // Gemini generateContent call (Google AI Studio). API key in the
@@ -1697,6 +1708,24 @@ async function callOpenAIChatRaw(env, endpoint, apiKey, model, messages, maxToke
   }
 }
 
+// /chat twin of callOpenAIChain (same in-leg model chain, 30 s timeout,
+// caller-supplied maxTokens). Used by callLLMChat.
+async function callOpenAIChatChain(env, leg, messages, maxTokens, temperature) {
+  const models = [leg.model, ...(leg.models || [])];
+  const chained = models.length > 1;
+  let last = { ok: false, status: 200, badShape: "empty_choices" };
+  for (const m of models) {
+    const res = await callOpenAIChatRaw(env, leg.endpoint, leg.key, m, messages, maxTokens, temperature);
+    if (res.ok) {
+      if (chained) log("nim_model_used", { leg: leg.id, model: m });
+      return res;
+    }
+    last = res;
+    if (chained) log("nim_model_fail", { leg: leg.id, model: m, status: res.status || 0 });
+  }
+  return last;
+}
+
 // One Gemini generateContent call with caller-supplied messages
 // (OpenAI shape, converted to Gemini contents). system messages become
 // systemInstruction; consecutive same-role messages are merged (Gemini
@@ -1883,7 +1912,7 @@ async function callLLMChat(env, messages, opts) {
 
     let res;
     try {
-      if (leg.kind === "openai") res = await callOpenAIChatRaw(env, leg.endpoint, leg.key, leg.model, messages, maxTokens, temperature);
+      if (leg.kind === "openai") res = await callOpenAIChatChain(env, leg, messages, maxTokens, temperature);
       else if (leg.kind === "gemini") res = await callGeminiRaw(env, leg.key, leg.model, messages, maxTokens, temperature);
       else res = await callWorkersAIRaw(env, leg.model, messages, maxTokens, temperature, leg.models);
     } catch (e) {
