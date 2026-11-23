@@ -1183,7 +1183,13 @@ const LLM_SLOT_PROMPT =
   // every name/club transliterated; short simple sentences instead of
   // generic filler when a clean Arabic sentence is hard.
   " اكتب عربية فصحى مبسطة خالصة، بلا أي كلمة إنجليزية أو لاتينية، وترجم كل اسم لاعب ونادٍ إلى العربية. " +
-  "إذا تعذّرت عليك جملة عربية سليمة، اكتب جملاً قصيرة بسيطة بدلاً من حشو عام.";
+  "إذا تعذّرت عليك جملة عربية سليمة، اكتب جملاً قصيرة بسيطة بدلاً من حشو عام." +
+  // 2026-11-23 (posts 122113745997518080 + 122113770801518080): prompt
+  // hardening to match the post-generation gate + canonicalization —
+  // the gate is the enforcement, this only helps the LLM get it right
+  // on the first try (and on re-picks).
+  " إذا كان الخبر عن منافسة نسائية (للسيدات)، استخدم صيغ المؤنث للاعبات في العنوان والخلاصة: قائدة، قادت، سجلت، قدمت، لاعبة، نجمة. " +
+  "واسم لامين يامال يكتب «لامين يامال» لا «لامين جمال».";
 
 // Haya slot prompt (owner 2026-11-21, Arabic-first headlines): Haya Tech
 // headlines are Arabic first; the English technical term stays in
@@ -2398,6 +2404,7 @@ function gradeSlotDiag(diag) {
     return (runs.length === 1 && runs[0].length <= 40) ? "B" : "C";
   }
   if (r === "fact-check") return "C"; // invented number/date — re-pick, never repair
+  if (r === "gender-check") return "C"; // 2026-11-23: headline/body gender mismatch — re-pick, never repair (the repair prompt preserves wording literally)
   if (r === "match-dup") return "C"; // already posted in the last 72 h — re-pick, never repair
   return "C";
 }
@@ -2614,6 +2621,194 @@ function checkSlotFacts(headline, body, item) {
   return bad.length === 0 ? { ok: true } : { ok: false, bad };
 }
 
+// 2026-11-23 (Sports posts 122113745997518080 + 122113770801518080) —
+// two LLM-text defects the Arabic gate and the fact check cannot see,
+// because both are about WORDS, not numbers:
+//   (1) GENDER: the LLM wrote a masculine headline ("درو سبنس قائد
+//       توتنهام يلهم الفريق") about a WOMAN — Tottenham women's
+//       captain Drew Spence — while the body correctly used feminine
+//       forms ("قائدة ... قادت ... فريقها"). The headline contradicted
+//       the body and misgendered her.
+//   (2) NAME: the LLM transliterated Lamine Yamal as "لامين جمال"
+//       (Jamal — a different person). The project's canonical form is
+//       "لامين يامال" (goalbot NICK + TAGS_SEED: "Lamine Yamal").
+// Both are fixed post-generation, deterministically, before the text
+// is accepted. The LLM is never trusted with either again: names are
+// canonicalized by exact rewrite, gender is a gate (Grade C, re-pick
+// — the repair prompt preserves wording literally, so it would keep
+// a gender error, exactly like an invented number).
+
+// Canonical Arabic names: [wrong form the LLM emits, correct form].
+// FULL-NAME match only, with Arabic-letter boundaries on both sides.
+// Bare "جمال" is a valid name on its own (Jamal Musiala = "جمال
+// موسيالا", Djamel = "جمال") and is NEVER rewritten — only the full
+// "لامين جمال" is. Extend this list when a new wrong-name case is
+// proven; never add a variant spelling (فيرتز/ويرتز are both fine).
+const AR_NAME_FIXES = [
+  ["لامين جمال", "لامين يامال"], // PROVEN 2026-11-23, post 122113770801518080
+];
+
+function escapeRegExp(s) {
+  return String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+// Deterministic name canonicalization: replace every whole occurrence
+// of a known-wrong Arabic name with the canonical form. Returns
+// {text, fixed} where fixed lists the wrong forms replaced.
+function canonicalizeArNames(text) {
+  let out = text || "";
+  const fixed = [];
+  for (const [bad, good] of AR_NAME_FIXES) {
+    const re = new RegExp(`(?<![\\p{L}])${escapeRegExp(bad)}(?![\\p{L}])`, "gu");
+    if (re.test(out)) {
+      out = out.replace(re, good);
+      fixed.push(bad);
+    }
+  }
+  return { text: out, fixed };
+}
+
+// Masculine -> feminine person-role pairs (singular). NOUNS only for
+// the contrast rules: verbs can take the team ("الفريق", a masculine
+// noun) as subject, so "سجل الفريق" is correct masculine and must
+// never fail the gate. Verbs are covered only by the name-anchored
+// rule below, where the subject is a known female player.
+const AR_GENDER_NOUN_PAIRS = [
+  ["قائد", "قائدة"],
+  ["لاعب", "لاعبة"],
+  ["نجم", "نجمة"],
+  ["هداف", "هدافة"],
+  ["حارس", "حارسة"],
+  ["مهاجم", "مهاجمة"],
+  ["مدافع", "مدافعة"],
+];
+const AR_GENDER_VERB_PAIRS = [
+  ["يلهم", "تلهم"],
+  ["قاد", "قادت"],
+  ["سجل", "سجلت"],
+  ["قدم", "قدمت"],
+];
+const AR_GENDER_VOCAB = new Set([...AR_GENDER_NOUN_PAIRS, ...AR_GENDER_VERB_PAIRS].flat());
+
+// Known female players (Arabic form as the LLM writes it). SEED ONLY:
+// the women's-league rule below is the primary mechanism and does not
+// depend on this list; the list only extends coverage to stories whose
+// league signal is missing.
+const FEMALE_PLAYERS_AR = [
+  "درو سبنس", "ماتيلدا فينبرج", "خديجة شو",
+  "لورين هيمب", "كلوي كيلي", "أليسيا روسو", "بيث ميد",
+  "فيفيان ميديما", "سام كير", "غورو رايتن", "لورين جيمس",
+  "مايرا راميريز", "كاتارينا ماكاريو", "ساندي بالتيمور",
+  "كاديدياتو دياني", "ماري أنطوانيت كاتوتو", "سكينة كرشاوي",
+  "سلمى باشا", "ويندي رينارد", "أيتانا بونماتي", "أليكسيا بوتياس",
+  "كارولين غراهام هانسن", "سلمى بارالويلو", "باتري غويخارو",
+  "كلاوديا بينا", "إيفا بايور", "بيرنيلي هاردر", "آدا هيغربرغ",
+  "ليندسي هوران", "ترينيتي رودمان", "صوفيا سميث", "مالوري سوانسون",
+  "ناومي غيرما", "أليسا نايهر",
+];
+
+// Base form of one Arabic token: strip one attached prefix (و/ف/ب/ل/ك)
+// and/or the definite article — but only when the stripped form is a
+// word we actually look up, so "لاعب" never becomes "اعب".
+function arBaseWord(w, vocab) {
+  if (vocab.has(w)) return w;
+  let b = w;
+  for (let i = 0; i < 3; i++) {
+    let next = null;
+    if (b.startsWith("ال")) next = b.slice(2);
+    else if (b.length > 3 && "وفبلك".includes(b[0])) next = b.slice(1);
+    if (!next) break;
+    if (vocab.has(next)) return next;
+    b = next;
+  }
+  return w;
+}
+
+// Set of base word forms in a text (for gender-marker lookup).
+function arWordSet(text) {
+  const out = new Set();
+  for (const w of String(text || "").split(/[^\p{L}]+/u)) {
+    if (!w) continue;
+    out.add(arBaseWord(w, AR_GENDER_VOCAB));
+  }
+  return out;
+}
+
+// Ordered base-word tokens of a text (for the name-anchored rule).
+function arWordTokens(text) {
+  return String(text || "").split(/[^\p{L}]+/u).filter(Boolean).map((w) => arBaseWord(w, AR_GENDER_VOCAB));
+}
+
+// A story is a women's competition when the SOURCE says so (English
+// feed title/description) or the Arabic text itself says "للسيدات".
+function isWomensStory(item, headline, body) {
+  const en = ((item?.title || "") + "\n" + slotSourceText(item || {})).toLowerCase();
+  if (/\bwomen'?s\b|\bwomen\b|\bladies\b|\bfemenino\b|\bfrauen\b|\bwsl\b|\buwcl\b/.test(en)) return true;
+  const ar = (headline || "") + " " + (body || "");
+  return /للسيدات|دوري السيدات|كأس السيدات/.test(ar);
+}
+
+// Gender-agreement gate for one slot draft. Returns {ok:true} or
+// {ok:false, bad:[...]}. Three rules, all deterministic:
+//   R1 — pair contrast in a women's story (or around a known female
+//        player): the SAME role word appears masculine in one part
+//        and feminine in the other (headline vs body). The Spence
+//        post: headline "قائد", body "قائدة".
+//   R2 — women's story, masculine role noun in the headline with no
+//        feminine role word anywhere: both parts misgendered.
+//   R3 — name-anchored verb contrast: a known female player's name
+//        in the headline within 4 words of a masculine verb whose
+//        feminine form is in the body. (Verbs are never judged without
+//        the name: "سجل الفريق" is correct masculine.)
+function checkGenderAgreement(headline, body, item) {
+  const h = headline || "", b = body || "";
+  const hSet = arWordSet(h), bSet = arWordSet(b);
+  const both = new Set([...hSet, ...bSet]);
+  const womens = isWomensStory(item, h, b);
+  const namedFemale = FEMALE_PLAYERS_AR.some((n) => (h + " " + b).includes(n));
+  const bad = [];
+  if (womens || namedFemale) {
+    for (const [m, f] of AR_GENDER_NOUN_PAIRS) {
+      if ((hSet.has(m) && bSet.has(f)) || (hSet.has(f) && bSet.has(m))) bad.push(`gender:${m}/${f}`);
+    }
+  }
+  if (womens && bad.length === 0) {
+    const mascInHeadline = AR_GENDER_NOUN_PAIRS.some(([m]) => hSet.has(m));
+    const femAnywhere = AR_GENDER_NOUN_PAIRS.some(([, f]) => both.has(f));
+    if (mascInHeadline && !femAnywhere) bad.push("gender:headline-masculine");
+  }
+  if (namedFemale && bad.length === 0) {
+    const hWords = arWordTokens(h);
+    for (const [m, f] of AR_GENDER_VERB_PAIRS) {
+      if (!bSet.has(f)) continue;
+      const verbIdx = hWords.map((w, i) => (w === m ? i : -1)).filter((i) => i >= 0);
+      if (!verbIdx.length) continue;
+      const nameSpans = [];
+      for (const name of FEMALE_PLAYERS_AR) {
+        const nt = name.split(/\s+/);
+        for (let j = 0; j + nt.length <= hWords.length; j++) {
+          if (nt.every((t, k) => hWords[j + k] === arBaseWord(t, AR_GENDER_VOCAB))) nameSpans.push([j, j + nt.length - 1]);
+        }
+      }
+      const anchored = verbIdx.some((i) => nameSpans.some(([a, z]) => (i >= a && i <= z) || Math.min(Math.abs(i - a), Math.abs(i - z)) <= 4));
+      if (anchored) bad.push(`gender:${m}/${f}`);
+    }
+  }
+  return bad.length === 0 ? { ok: true } : { ok: false, bad };
+}
+
+// Post-generation text finalization for one slot draft: canonicalize
+// known-wrong names (deterministic rewrite), then run the gender gate.
+// Returns {headline, body, fixed, gender}. Callers use the returned
+// headline/body from here on — never the raw LLM text.
+function finalizeSlotText(headline, body, item) {
+  const cH = canonicalizeArNames(headline);
+  const cB = canonicalizeArNames(body);
+  const fixed = [...new Set([...cH.fixed, ...cB.fixed])];
+  const gender = checkGenderAgreement(cH.text, cB.text, item);
+  return { headline: cH.text, body: cB.text, fixed, gender };
+}
+
 // F2 repair prompt: rewrite the failed draft in pure simple Arabic,
 // keep all names/numbers/results literally; line 1 short Arabic
 // headline, blank line, 2-sentence body; no English.
@@ -2622,7 +2817,11 @@ const LLM_REPAIR_PROMPT =
   "مع الحفاظ حرفياً على كل الأسماء والأرقام والنتائج والتواريخ كما هي، دون إضافة حقائق جديدة. " +
   "اكتب عنواناً عربياً قصيراً في السطر الأول، ثم سطراً فارغاً، ثم خلاصة في جملتين قصيرتين. " +
   "لا تكتب أي كلمة إنجليزية أو لاتينية في العنوان أو الخلاصة. الإجمالي أقل من 600 حرف. " +
-  "المسودة في حقل النص أدناه.";
+  "المسودة في حقل النص أدناه." +
+  // 2026-11-23: keep the gender/name rules through a repair — the
+  // repair preserves names literally, so a gender error would survive
+  // it unless the prompt restates the rule.
+  " إذا كان الخبر عن منافسة نسائية (للسيدات)، حافظ على صيغ المؤنث للاعبات (قائدة، قادت، سجلت). واسم «لامين يامال» يبقى «لامين يامال».";
 const SLOT_LADDER_DEADLINE_MS = 60000; // whole-slot LLM deadline, from ladder start
 const SLOT_LADDER_MAX_PICKS = 3; // 1 pick + 2 re-picks
 const SLOT_LADDER_MAX_REPAIRS = 2; // max repair attempts per slot
@@ -2713,6 +2912,20 @@ async function slotLadder(env, page, date, picked, seen, base, attempt, extraMat
     // accepting it. A fact fail is Grade C (re-pick, never repair: the
     // repair prompt keeps numbers literally, so it would preserve the
     // invention).
+    // 2026-11-23 (posts 122113745997518080 + 122113770801518080):
+    // canonicalize names + gender-agreement gate FIRST, so the fact
+    // check, the match-dup check and the posted message all see the
+    // fixed text. A gender fail is Grade C (re-pick, never repair).
+    if (diag.ok) {
+      const fin = finalizeSlotText(diag.headline, diag.body, cur);
+      if (!fin.gender.ok) {
+        log("slot_gender_fail", { ...base, pick: p + 1, bad: fin.gender.bad.join(",").slice(0, 120) });
+        diag = { ...diag, ok: false, reason: "gender-check" };
+      } else {
+        if (fin.fixed.length) log("slot_name_fix", { ...base, pick: p + 1, fixed: fin.fixed.join(",") });
+        diag = { ...diag, headline: fin.headline, body: fin.body };
+      }
+    }
     if (diag.ok) {
       const fc = checkSlotFacts(diag.headline, diag.body, cur);
       if (!fc.ok) {
@@ -2746,9 +2959,22 @@ async function slotLadder(env, page, date, picked, seen, base, attempt, extraMat
       repairs++;
       const rep = await repairSlotLlm(env, cur, llmText);
       if (rep && rep.text) {
-        const rdiag = diagnoseSlotLlm(rep.text, { strictFiller: true });
+        let rdiag = diagnoseSlotLlm(rep.text, { strictFiller: true });
         let rFactFailed = false;
         let rMatchDup = false;
+        // 2026-11-23: same name-canonicalization + gender gate on the
+        // repaired text (the repair preserves wording literally, so a
+        // gender error in the draft survives it — the gate must re-run).
+        if (rdiag.ok) {
+          const rfin = finalizeSlotText(rdiag.headline, rdiag.body, cur);
+          if (!rfin.gender.ok) {
+            log("slot_gender_fail", { ...base, pick: p + 1, bad: rfin.gender.bad.join(",").slice(0, 120), repaired: true });
+            rdiag = { ...rdiag, ok: false, reason: "gender-check" };
+          } else {
+            if (rfin.fixed.length) log("slot_name_fix", { ...base, pick: p + 1, fixed: rfin.fixed.join(","), repaired: true });
+            rdiag = { ...rdiag, headline: rfin.headline, body: rfin.body };
+          }
+        }
         if (rdiag.ok) {
           const rfc = checkSlotFacts(rdiag.headline, rdiag.body, cur);
           if (rfc.ok) {
@@ -4894,7 +5120,10 @@ async function postPickedItem(env, page, date, picked, seen, recordKey, base, at
     // feed text on the page (the 2026-11-20 disaster). A missed slot
     // is better than a bad post; the T+90 sweep retries the next slot.
     if (opts.breakingRewrite) {
-      const body = llmText || templateText(picked);
+      // 2026-11-23: canonicalize names in breaking text too (exact
+      // rewrite, zero risk). No gender gate here: breaking is urgent
+      // and exempt from slot gates, like the match-dup check.
+      const body = canonicalizeArNames(llmText || templateText(picked)).text;
       message = buildBreakingMessage(category, body, picked.sourceName);
       // MATCH-DEDUP write-only (2026-11-23): a breaking post is exempt
       // from the CHECK (urgency), but when it IS a match result it
@@ -4903,11 +5132,23 @@ async function postPickedItem(env, page, date, picked, seen, recordKey, base, at
       // it records nothing and never blocks the later FT post.
       matchKey = extractMatchKey(body, "ar") || extractMatchKey(body, "en");
     } else {
-      const parsed = parseSlotLlm(llmText, { strictFiller: category === "sports" });
+      let parsed = parseSlotLlm(llmText, { strictFiller: category === "sports" });
       if (!parsed) {
         log("slot_failed", { ...base, reason: "arabic gate: no usable Arabic headline+body, skipped" });
         return { ok: false, reason: "arabic gate" };
       }
+      // 2026-11-23 (posts 122113745997518080 + 122113770801518080):
+      // same name-canonicalization + gender gate as the Sports ladder,
+      // for the single-call path (News/Haya). A gender fail skips the
+      // slot (a missed slot is better than a bad post; the T+90 sweep
+      // retries). The fixed text drives the fact check below.
+      const fin = finalizeSlotText(parsed.headline, parsed.body, picked);
+      if (!fin.gender.ok) {
+        log("slot_gender_fail", { ...base, bad: fin.gender.bad.join(",").slice(0, 120) });
+        return { ok: false, reason: "gender-check" };
+      }
+      if (fin.fixed.length) log("slot_name_fix", { ...base, fixed: fin.fixed.join(",") });
+      parsed = { headline: fin.headline, body: fin.body };
       // 2026-11-23 (sports audit): same invented-fact class as Sports —
       // the Arabic gate never checked the numbers/dates against the
       // source. A fail skips the slot (a missed slot is better than a
@@ -6719,4 +6960,4 @@ export default {
 // F2 test surface (2026-11-21): named exports for the node test harness
 // (test-f2-arabic-ladder.mjs) only. The Worker entrypoint is the default
 // export above; these add no runtime behaviour.
-export { diagnoseSlotLlm, gradeSlotDiag, parseSlotLlm, validArabicText, arabicRatio, repairLegs, repairSlotLlm, slotLadder, postPickedItem, runSlot, pickFreshItem, searchKeenable, searchSerper, parseSerperDate, searchYoucom, parseYoucomSSE, mapYoucomResults, callLLM, llmLegs, loadBreakers, LLM_REPAIR_PROMPT, SLOT_LADDER_DEADLINE_MS, scoreSlotItem, hasConcreteFact, fnv1a, guardianArticlePhotoFromHtml, fetchGuardianArticlePhoto, upgradeGuardianPhotos, isGuardianItem, checkSlotFacts, slotSourceText, checkArabicTypos, extractMatchKey, extractMatchTeams, isMatchStory, loadPostedMatches, savePostedMatches, normArKey, normLatin, stripArTeamPrefix, arTeamTokens };
+export { diagnoseSlotLlm, gradeSlotDiag, parseSlotLlm, validArabicText, arabicRatio, repairLegs, repairSlotLlm, slotLadder, postPickedItem, runSlot, pickFreshItem, searchKeenable, searchSerper, parseSerperDate, searchYoucom, parseYoucomSSE, mapYoucomResults, callLLM, llmLegs, loadBreakers, LLM_SLOT_PROMPT, LLM_REPAIR_PROMPT, SLOT_LADDER_DEADLINE_MS, scoreSlotItem, hasConcreteFact, fnv1a, guardianArticlePhotoFromHtml, fetchGuardianArticlePhoto, upgradeGuardianPhotos, isGuardianItem, checkSlotFacts, slotSourceText, checkArabicTypos, extractMatchKey, extractMatchTeams, isMatchStory, loadPostedMatches, savePostedMatches, normArKey, normLatin, stripArTeamPrefix, arTeamTokens, canonicalizeArNames, checkGenderAgreement, finalizeSlotText, isWomensStory, AR_NAME_FIXES };
