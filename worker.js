@@ -378,6 +378,19 @@ function firstSentence(text, maxLen = 200) {
   return s.length > maxLen ? s.slice(0, maxLen - 1).trimEnd() + "…" : s;
 }
 
+// 2026-11-23 (sports audit): the LLM slot legs only saw the FIRST
+// sentence of the description (500 chars) — when the snippet lacked
+// the number/date, the model invented one (Man Utd "lost by three
+// goals" for a 4-0, "الرابع من الشهر" for 22 Nov, "Amelia Shaw 12'"
+// for Khadija Shaw 10', 1 Nov for a 22 Nov match). Give the legs the
+// FULL source: the whole description, HTML-stripped (RSS descriptions
+// carry <p>/<a> tags; JSON feeds are already clean via cleanText),
+// capped ~1500 chars. firstSentence stays for the template fallback.
+function slotSourceText(item) {
+  const d = cleanText(item.description || "");
+  return d.length > 1500 ? d.slice(0, 1499).trimEnd() + "…" : d;
+}
+
 function normTokens(title) {
   return (title || "").toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, " ").split(/\s+/).filter((w) => w.length > 2);
 }
@@ -994,7 +1007,9 @@ const LLM_SLOT_PROMPT =
   "بدون رأي شخصي، بدون أسئلة للجمهور، بدون دعوة للتفاعل، بدون روابط، " +
   "وبدون ذكر المغرب أو الإمارات أو الجزائر أو إسرائيل، وبدون أي عملة من هذه: ILS AED DZD MAD. " +
   "الإجمالي أقل من 600 حرف. لا تكتب أي كلمة إنجليزية في العنوان أو الخلاصة. " +
-  "الخلاصة يجب أن تذكر حقيقة ملموسة من الخبر: اسم لاعب أو فريق، ونتيجة أو رقم أو تاريخ. " +
+  "الخلاصة يجب أن تذكر حقيقة ملموسة من الخبر: اسم لاعب أو فريق، ونتيجة أو رقم أو تاريخ — " +
+  "فقط إن ذكرها الخبر حرفياً. لا تذكر أي رقم أو تاريخ أو اسم غير موجود حرفياً في الخبر؛ " +
+  "إذا لم يذكر الخبر النتيجة أو التاريخ فلا تخترعهما، واكتب الخلاصة بدونهما. " +
   "لا تبدأ بـ «ستستعرض» أو «تشير تقارير» ولا تكتب جملاً عامة بلا أسماء ولا أرقام." +
   // F2 §3D (2026-11-21): prompt hardening — pure simple Arabic only,
   // every name/club transliterated; short simple sentences instead of
@@ -1020,7 +1035,9 @@ const LLM_SLOT_PROMPT_HAYA =
   "عندما لا يوجد له مقابل عربي واضح، مثل «الذكاء الاصطناعي (AI)» و«وحدة معالجة الرسومات (GPU)»؛ " +
   "لا تكتب جملة إنجليزية كاملة ولا اسماً إنجليزياً طويلاً في العنوان أو الخلاصة. " +
   "الإجمالي أقل من 600 حرف. " +
-  "الخلاصة يجب أن تذكر حقيقة ملموسة من الخبر: اسم شركة أو منتج أو تقنية، ورقم أو تاريخ أو نتيجة. " +
+  "الخلاصة يجب أن تذكر حقيقة ملموسة من الخبر: اسم شركة أو منتج أو تقنية، ورقم أو تاريخ أو نتيجة — " +
+  "فقط إن ذكرها الخبر حرفياً. لا تذكر أي رقم أو تاريخ أو اسم غير موجود حرفياً في الخبر؛ " +
+  "إذا لم يذكر الخبر الرقم أو التاريخ فلا تخترعهما، واكتب الخلاصة بدونهما. " +
   "لا تبدأ بـ «ستستعرض» أو «تشير تقارير» ولا تكتب جملاً عامة بلا أسماء ولا أرقام.";
 
 // Ordered LLM leg table — BEST → WEAKEST, new legs on top, old
@@ -1548,7 +1565,7 @@ async function callOpenAIChat(env, endpoint, apiKey, model, item, reasoning, sys
         model,
         messages: [
           { role: "system", content: systemPrompt || LLM_SYSTEM_PROMPT },
-          { role: "user", content: `العنوان: ${item.title}\nالنص: ${firstSentence(item.description, 500)}\nالمصدر: ${item.sourceName}` },
+          { role: "user", content: `العنوان: ${item.title}\nالنص: ${slotSourceText(item)}\nالمصدر: ${item.sourceName}` },
         ],
         max_tokens: maxTokens || 150,
         temperature: 0.3,
@@ -1623,7 +1640,7 @@ async function callGemini(env, apiKey, model, item, systemPrompt, bannedCheck) {
       signal: ctrl.signal,
       headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
       body: JSON.stringify({
-        contents: [{ parts: [{ text: `${systemPrompt || LLM_SYSTEM_PROMPT}\n\nالعنوان: ${item.title}\nالنص: ${firstSentence(item.description, 500)}\nالمصدر: ${item.sourceName}` }] }],
+        contents: [{ parts: [{ text: `${systemPrompt || LLM_SYSTEM_PROMPT}\n\nالعنوان: ${item.title}\nالنص: ${slotSourceText(item)}\nالمصدر: ${item.sourceName}` }] }],
         generationConfig: { maxOutputTokens: 150, temperature: 0.3 },
       }),
     });
@@ -1670,7 +1687,7 @@ async function callWorkersAI(env, model, item, fallbacks, systemPrompt, bannedCh
       const out = await env.AI.run(m, {
         messages: [
           { role: "system", content: systemPrompt || LLM_SYSTEM_PROMPT },
-          { role: "user", content: `العنوان: ${item.title}\nالنص: ${firstSentence(item.description, 500)}\nالمصدر: ${item.sourceName}` },
+          { role: "user", content: `العنوان: ${item.title}\nالنص: ${slotSourceText(item)}\nالمصدر: ${item.sourceName}` },
         ],
         max_tokens: 150,
       });
@@ -2212,7 +2229,175 @@ function gradeSlotDiag(diag) {
     const runs = (diag.body || "").match(/[A-Za-z]{16,}/g) || [];
     return (runs.length === 1 && runs[0].length <= 40) ? "B" : "C";
   }
+  if (r === "fact-check") return "C"; // invented number/date — re-pick, never repair
   return "C";
+}
+
+// 2026-11-23 (sports audit) — deterministic fact check for slot LLM
+// output. The Arabic gate grades language only; it never checked whether
+// the numbers/dates the model wrote are in the source at all, so four
+// Sports posts invented facts (Man Utd "بثلاثة أهداف" for a 4-0,
+// "الرابع من الشهر" for 22 Nov, "Amelia Shaw 12'" for Khadija Shaw 10',
+// 1 Nov for a 22 Nov match). Every number/date in the LLM output must
+// appear in the source (title + full description). Pure function.
+// - Digits: Arabic-Indic (٠-٩) and Eastern Arabic-Indic (۰-۹) normalised
+//   to Western on both sides; thousand commas stripped.
+// - Number words on both sides: Arabic in the output, English in the
+//   source ("four" -> 4, "tenth" -> 10), cardinals and ordinals.
+// - Scores are checked as PAIRS ("4-0" must appear as 4-0 in the source,
+//   separators normalised) so a hallucinated 2-1 cannot hide behind the
+//   small-number exemption.
+// - Dates: a day+month ("22 نوفمبر") or an ordinal+"من الشهر" ("الرابع
+//   من الشهر الجاري") must match the item's publish date (that day or
+//   the day before — a match played yesterday is reported today).
+// - Exempt: 0-2 (too generic — "هدفان", "فريقان"), years 1900-2099.
+// - Names are NOT checked deterministically (Arabic vs English source
+//   needs transliteration) — the invented minute/score/date is what this
+//   catches. Known limit: a number that appears ANYWHERE in the source
+//   passes even in a different sense ("lost by three goals" passes if
+//   the snippet contains a "3-0" — the margin sense is not checked).
+//   A fail is Grade C in the ladder: re-pick, never repair (the repair
+//   prompt keeps numbers literally, so it would preserve the invention).
+const AR_WORD_NUMS = {
+  "واحد": 1, "واحدة": 1, "اثنان": 2, "اثنين": 2, "اثنتان": 2,
+  "ثلاثة": 3, "ثلاث": 3, "أربعة": 4, "أربع": 4, "خمسة": 5, "خمس": 5,
+  "ستة": 6, "ست": 6, "سبعة": 7, "سبع": 7, "ثمانية": 8, "ثمان": 8,
+  "تسعة": 9, "تسع": 9, "عشرة": 10, "عشر": 10,
+  "أحد عشر": 11, "اثنا عشر": 12, "ثلاثة عشر": 13, "أربعة عشر": 14, "خمسة عشر": 15,
+  "عشرون": 20, "ثلاثون": 30, "أربعون": 40, "خمسون": 50, "ستون": 60,
+  "سبعون": 70, "ثمانون": 80, "تسعون": 90, "مئة": 100, "مائة": 100,
+  // Sports -ية forms: "فاز برباعية" = won 4-0, "خسر بثلاثية" = lost by 3.
+  "ثنائية": 2, "ثلاثية": 3, "رباعية": 4, "خماسية": 5, "سداسية": 6,
+  "سباعية": 7, "تساعية": 9, "عشارية": 10,
+  "أول": 1, "ثاني": 2, "ثالث": 3, "رابع": 4, "خامس": 5, "سادس": 6,
+  "سابع": 7, "ثامن": 8, "تاسع": 9, "عاشر": 10,
+  "حادي عشر": 11, "ثاني عشر": 12, "ثالث عشر": 13, "رابع عشر": 14, "خامس عشر": 15,
+};
+const EN_WORD_NUMS = {
+  "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7,
+  "eight": 8, "nine": 9, "ten": 10, "eleven": 11, "twelve": 12, "thirteen": 13,
+  "fourteen": 14, "fifteen": 15, "twenty": 20, "thirty": 30, "forty": 40,
+  "fifty": 50, "sixty": 60, "seventy": 70, "eighty": 80, "ninety": 90,
+  "hundred": 100,
+  "first": 1, "second": 2, "third": 3, "fourth": 4, "fifth": 5, "sixth": 6,
+  "seventh": 7, "eighth": 8, "ninth": 9, "tenth": 10, "eleventh": 11,
+  "twelfth": 12, "thirteenth": 13, "fourteenth": 14, "fifteenth": 15,
+};
+const AR_MONTHS = {
+  "يناير": 1, "فبراير": 2, "مارس": 3, "أبريل": 4, "مايو": 5, "يونيو": 6,
+  "يوليو": 7, "أغسطس": 8, "سبتمبر": 9, "أكتوبر": 10, "نوفمبر": 11, "ديسمبر": 12,
+};
+function normDigitsStr(t) {
+  const ar = "٠١٢٣٤٥٦٧٨٩", fa = "۰۱۲۳۴۵۶۷۸۹";
+  return String(t || "")
+    .replace(/[٠-٩]/g, (d) => String(ar.indexOf(d)))
+    .replace(/[۰-۹]/g, (d) => String(fa.indexOf(d)))
+    .replace(/(\d),(\d)/g, "$1$2");
+}
+function stripArPrefix(w) {
+  let s = w;
+  if (s.startsWith("ال")) s = s.slice(2);
+  if (/^[بوفلك]/.test(s) && s.length > 3) s = s.slice(1);
+  return s;
+}
+function wordNumsIn(t) {
+  // -> [{n, index}] numbers written as words (Arabic or English).
+  const s = normDigitsStr(t);
+  const out = [];
+  const toks = [...s.matchAll(/[\p{L}]+/gu)].map((m) => ({ w: m[0], i: m.index }));
+  for (let k = 0; k < toks.length; k++) {
+    const w = stripArPrefix(toks[k].w);
+    if (AR_WORD_NUMS[w] !== undefined) { out.push({ n: AR_WORD_NUMS[w], i: toks[k].i }); continue; }
+    const lw = toks[k].w.toLowerCase();
+    if (EN_WORD_NUMS[lw] !== undefined) { out.push({ n: EN_WORD_NUMS[lw], i: toks[k].i }); continue; }
+    if (k + 1 < toks.length) {
+      const bi = stripArPrefix(toks[k].w) + " " + stripArPrefix(toks[k + 1].w);
+      if (AR_WORD_NUMS[bi] !== undefined) out.push({ n: AR_WORD_NUMS[bi], i: toks[k].i });
+    }
+  }
+  return out;
+}
+function allNumsIn(t) {
+  // -> Set of every number present (digits + words).
+  const s = normDigitsStr(t);
+  const out = new Set();
+  for (const m of s.matchAll(/\d+/g)) out.add(+m[0]);
+  for (const w of wordNumsIn(s)) out.add(w.n);
+  return out;
+}
+function scorePairsIn(t) {
+  // -> [{a, b, start, end}] for "X-Y" / "X:Y" / "X–Y", skipping year
+  // ranges and pairs followed by a month name (date ranges).
+  const s = normDigitsStr(t);
+  const out = [];
+  const re = /(\d+)\s*[-–—:]\s*(\d+)/g;
+  let m;
+  while ((m = re.exec(s))) {
+    const a = +m[1], b = +m[2];
+    if (a >= 1000 && b >= 1000) continue;
+    const tail = s.slice(m.index + m[0].length, m.index + m[0].length + 14).trimStart();
+    if (Object.keys(AR_MONTHS).some((mo) => tail.startsWith(mo))) continue;
+    out.push({ a, b, start: m.index, end: m.index + m[0].length });
+  }
+  return out;
+}
+function dateMentionsIn(t) {
+  // -> [{day, month|null, start, end}] for "22 نوفمبر", "الأول من
+  // نوفمبر" and "الرابع من الشهر (الجاري)". Ordinal keys are stored
+  // without ال; match the longest first so "حادي عشر" wins over "حادي".
+  const s = normDigitsStr(t);
+  const out = [];
+  const months = Object.keys(AR_MONTHS).join("|");
+  let m;
+  const re1 = new RegExp(`(\\d{1,2})\\s+(?:من\\s+)?(${months})`, "g");
+  while ((m = re1.exec(s))) out.push({ day: +m[1], month: AR_MONTHS[m[2]], start: m.index, end: m.index + m[0].length });
+  const ords = Object.keys(AR_WORD_NUMS).sort((a, b) => b.length - a.length).join("|");
+  const re2 = new RegExp(`(?:ال)?(${ords})\\s+(?:من\\s+)?الشهر(?:\\s+الجاري)?`, "g");
+  while ((m = re2.exec(s))) out.push({ day: AR_WORD_NUMS[m[1]], month: null, start: m.index, end: m.index + m[0].length });
+  const re3 = new RegExp(`(?:ال)?(${ords})\\s+(?:من\\s+)?(${months})`, "g");
+  while ((m = re3.exec(s))) out.push({ day: AR_WORD_NUMS[m[1]], month: AR_MONTHS[m[2]], start: m.index, end: m.index + m[0].length });
+  return out;
+}
+function checkSlotFacts(headline, body, item) {
+  const out = normDigitsStr((headline || "") + " " + (body || ""));
+  const src = normDigitsStr(cleanText(item.title || "") + "\n" + slotSourceText(item));
+  const srcNums = allNumsIn(src);
+  const srcPairs = new Set(scorePairsIn(src).map((p) => p.a + "-" + p.b));
+  const bad = [];
+  const pairs = scorePairsIn(out);
+  const dates = dateMentionsIn(out);
+  const covered = [...pairs, ...dates].map((x) => [x.start, x.end]);
+  const inside = (i) => covered.some(([a, b]) => i >= a && i < b);
+  for (const p of pairs) {
+    if (!srcPairs.has(p.a + "-" + p.b)) bad.push(`score:${p.a}-${p.b}`);
+  }
+  for (const m of out.matchAll(/\d+/g)) {
+    const n = +m[0];
+    if (n <= 2) continue;
+    if (n >= 1900 && n <= 2099) continue; // year
+    if (inside(m.index)) continue; // inside a checked pair/date
+    if (!srcNums.has(n)) bad.push(String(n));
+  }
+  for (const w of wordNumsIn(out)) {
+    if (w.n <= 2) continue;
+    if (inside(w.i)) continue; // ordinal inside a checked date mention
+    if (!srcNums.has(w.n)) bad.push("word:" + w.n);
+  }
+  const pub = Date.parse(item.pubDate || "");
+  if (!Number.isNaN(pub)) {
+    const d0 = new Date(pub), d1 = new Date(pub - 86400000);
+    const allowed = [
+      { day: d0.getUTCDate(), month: d0.getUTCMonth() + 1 },
+      { day: d1.getUTCDate(), month: d1.getUTCMonth() + 1 },
+    ];
+    for (const dm of dates) {
+      const ok = dm.month === null
+        ? allowed.some((a) => a.day === dm.day)
+        : allowed.some((a) => a.day === dm.day && a.month === dm.month);
+      if (!ok) bad.push(`date:${dm.day}${dm.month ? "/" + dm.month : ""}`);
+    }
+  }
+  return bad.length === 0 ? { ok: true } : { ok: false, bad };
 }
 
 // F2 repair prompt: rewrite the failed draft in pure simple Arabic,
@@ -2296,7 +2481,19 @@ async function slotLadder(env, page, date, picked, seen, base, attempt) {
     // returnBest: the ladder grades the best failed draft itself (Grade B
     // -> repair, Grade C -> re-pick) instead of receiving a bare null.
     const llmText = await callLLM(env, cur, { systemPrompt: LLM_SLOT_PROMPT, arabicOnly: true, returnBest: true });
-    const diag = diagnoseSlotLlm(llmText, { strictFiller: true });
+    let diag = diagnoseSlotLlm(llmText, { strictFiller: true });
+    // 2026-11-23 (sports audit): a draft that passes the Arabic gate
+    // can still invent facts — run the deterministic fact check before
+    // accepting it. A fact fail is Grade C (re-pick, never repair: the
+    // repair prompt keeps numbers literally, so it would preserve the
+    // invention).
+    if (diag.ok) {
+      const fc = checkSlotFacts(diag.headline, diag.body, cur);
+      if (!fc.ok) {
+        log("slot_fact_fail", { ...base, pick: p + 1, bad: fc.bad.join(",").slice(0, 120) });
+        diag = { ...diag, ok: false, reason: "fact-check" };
+      }
+    }
     if (diag.ok) {
       return { ok: true, picked: cur, seen: curSeen, message: buildMessage("sports", diag.headline, diag.body, cur.sourceName), llmText };
     }
@@ -2309,13 +2506,20 @@ async function slotLadder(env, page, date, picked, seen, base, attempt) {
       const rep = await repairSlotLlm(env, cur, llmText);
       if (rep && rep.text) {
         const rdiag = diagnoseSlotLlm(rep.text, { strictFiller: true });
+        let rFactFailed = false;
         if (rdiag.ok) {
-          return { ok: true, picked: cur, seen: curSeen, message: buildMessage("sports", rdiag.headline, rdiag.body, cur.sourceName), llmText: rep.text };
+          const rfc = checkSlotFacts(rdiag.headline, rdiag.body, cur);
+          if (rfc.ok) {
+            return { ok: true, picked: cur, seen: curSeen, message: buildMessage("sports", rdiag.headline, rdiag.body, cur.sourceName), llmText: rep.text };
+          }
+          log("slot_fact_fail", { ...base, pick: p + 1, bad: rfc.bad.join(",").slice(0, 120), repaired: true });
+          rFactFailed = true;
         }
-        const rgrade = gradeSlotDiag(rdiag);
+        const rgrade = rFactFailed ? "C" : gradeSlotDiag(rdiag);
+        const rreason = rFactFailed ? "fact-check" : rdiag.reason;
         const rratio = Math.max(rdiag.headlineRatio || 0, rdiag.bodyRatio || 0);
-        if (rratio > best.ratio) best = { grade: rgrade, ratio: rratio, leg: rep.leg, reason: rdiag.reason };
-        log("slot_grade", { ...base, pick: p + 1, grade: rgrade, reason: rdiag.reason, ratio: +rratio.toFixed(2), repaired: true });
+        if (rratio > best.ratio) best = { grade: rgrade, ratio: rratio, leg: rep.leg, reason: rreason };
+        log("slot_grade", { ...base, pick: p + 1, grade: rgrade, reason: rreason, ratio: +rratio.toFixed(2), repaired: true });
       }
     }
     if (p === SLOT_LADDER_MAX_PICKS - 1) break;
@@ -4294,6 +4498,16 @@ async function postPickedItem(env, page, date, picked, seen, recordKey, base, at
         log("slot_failed", { ...base, reason: "arabic gate: no usable Arabic headline+body, skipped" });
         return { ok: false, reason: "arabic gate" };
       }
+      // 2026-11-23 (sports audit): same invented-fact class as Sports —
+      // the Arabic gate never checked the numbers/dates against the
+      // source. A fail skips the slot (a missed slot is better than a
+      // bad post; the T+90 sweep retries). Breaking posts keep their
+      // own path above and are untouched.
+      const fc = checkSlotFacts(parsed.headline, parsed.body, picked);
+      if (!fc.ok) {
+        log("slot_fact_fail", { ...base, bad: fc.bad.join(",").slice(0, 120) });
+        return { ok: false, reason: "fact check" };
+      }
       message = buildMessage(category, parsed.headline, parsed.body, picked.sourceName);
     }
   }
@@ -6050,4 +6264,4 @@ export default {
 // F2 test surface (2026-11-21): named exports for the node test harness
 // (test-f2-arabic-ladder.mjs) only. The Worker entrypoint is the default
 // export above; these add no runtime behaviour.
-export { diagnoseSlotLlm, gradeSlotDiag, parseSlotLlm, validArabicText, arabicRatio, repairLegs, repairSlotLlm, slotLadder, postPickedItem, runSlot, pickFreshItem, searchKeenable, searchSerper, parseSerperDate, callLLM, llmLegs, loadBreakers, LLM_REPAIR_PROMPT, SLOT_LADDER_DEADLINE_MS, scoreSlotItem, hasConcreteFact, fnv1a, guardianArticlePhotoFromHtml, fetchGuardianArticlePhoto, upgradeGuardianPhotos, isGuardianItem };
+export { diagnoseSlotLlm, gradeSlotDiag, parseSlotLlm, validArabicText, arabicRatio, repairLegs, repairSlotLlm, slotLadder, postPickedItem, runSlot, pickFreshItem, searchKeenable, searchSerper, parseSerperDate, callLLM, llmLegs, loadBreakers, LLM_REPAIR_PROMPT, SLOT_LADDER_DEADLINE_MS, scoreSlotItem, hasConcreteFact, fnv1a, guardianArticlePhotoFromHtml, fetchGuardianArticlePhoto, upgradeGuardianPhotos, isGuardianItem, checkSlotFacts, slotSourceText };
