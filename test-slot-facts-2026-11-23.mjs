@@ -3,7 +3,7 @@
 // four Sports posts invented facts the source never stated. checkSlotFacts
 // requires every number/date in the LLM output to appear in the source
 // (title + full description). Run: node test-slot-facts-2026-11-23.mjs
-import { checkSlotFacts, slotSourceText } from "./worker.js";
+import { checkSlotFacts, slotSourceText, checkArabicTypos } from "./worker.js";
 
 let pass = 0, fail = 0;
 const check = (name, cond, extra = "") => { console.log((cond ? "PASS" : "FAIL") + " — " + name + (cond ? "" : " " + extra)); cond ? pass++ : fail++; };
@@ -83,6 +83,36 @@ const stLong = slotSourceText(longItem);
 check("slotSourceText caps at ~1500 chars with an ellipsis", stLong.length <= 1501 && stLong.endsWith("…"), String(stLong.length));
 check("checkSlotFacts uses the full description, not the first sentence",
   checkSlotFacts("ليفربول يفوز 4-0", "فاز ليفربول 4-0.", { ...MAN_UTD, description: "First sentence has no numbers. Second sentence: Liverpool beat Manchester United 4-0 at Anfield." }).ok === true);
+
+// ---------- (4) typo guard (sports audit item 2, 2026-11-23) ----------
+// The two attested corruptions from the audit: the Hull post's "منافسهق"
+// (BPE token-boundary gluing) and the Bruno Fernandes post's "قايد"
+// (dialectal spelling of قائد). Both must fail checkSlotFacts as
+// typo:<word> (Grade C -> re-pick), never reach a post.
+check("checkArabicTypos flags منافسهق",
+  checkArabicTypos("خسر مانشستر يونايتد أمام منافسهق في المباراة.").includes("منافسهق"));
+check("checkArabicTypos flags قايد",
+  checkArabicTypos("قال قايد الفريق إن المباراة كانت صعبة.").includes("قايد"));
+check("checkArabicTypos flags العباراة as text",
+  checkArabicTypos("انتهت العباراة بالتعادل.").includes("العباراة"));
+check("checkArabicTypos flags prefixed forms (القايد)",
+  checkArabicTypos("قال القايد إن الفريق جاهز.").includes("القايد"));
+check("checkArabicTypos flags triple-letter elongation (مبروووك)",
+  checkArabicTypos("سجل مبروووك هدفا جميلا.").length === 1);
+check("checkArabicTypos passes clean text (منافسه/قائد/القهوة)",
+  checkArabicTypos("فاز ليفربول على منافسه بأربعة أهداف، وقال قائد الفريق إن القهوة كانت حاضرة.").length === 0);
+check("checkArabicTypos passes المباراة (no العباراة false positive)",
+  checkArabicTypos("نهاية المباراة بالتعادل بين الفريقين.").length === 0);
+check("checkArabicTypos passes شاهق (4 letters) and الممر (double letter)",
+  checkArabicTypos("سجل هدفا شاهقا من مسافة بعيدة في الممر الأيمن.").length === 0);
+check("checkArabicTypos ignores diacritics (قَايد still flags)",
+  checkArabicTypos("قال قَايد الفريق إن المباراة كانت صعبة.").length === 1);
+check("Hull typo fails checkSlotFacts as typo:منافسهق",
+  (() => { const r = checkSlotFacts("هال سيتي يخسر", "خسر هال سيتي أمام منافسهق في المباراة.", MAN_UTD); return r.ok === false && (r.bad || []).some((b) => b === "typo:منافسهق"); })());
+check("Fernandes typo fails checkSlotFacts as typo:قايد",
+  (() => { const r = checkSlotFacts("برونو فرنانديز قائد يونايتد", "قال قايد الفريق إن المباراة كانت صعبة.", MAN_UTD); return r.ok === false && (r.bad || []).some((b) => b === "typo:قايد"); })());
+check("a clean draft still passes checkSlotFacts (no typo false positive)",
+  checkSlotFacts("ليفربول يفوز 4-0", "فاز ليفربول على مانشستر يونايتد بأربعة أهداف دون رد في أنفيلد.", MAN_UTD).ok === true);
 
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

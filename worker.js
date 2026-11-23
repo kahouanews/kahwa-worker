@@ -2358,12 +2358,57 @@ function dateMentionsIn(t) {
   while ((m = re3.exec(s))) out.push({ day: AR_WORD_NUMS[m[1]], month: AR_MONTHS[m[2]], start: m.index, end: m.index + m[0].length });
   return out;
 }
+// 2026-11-23 (sports audit, item 2): deterministic Arabic-typo guard.
+// Two mechanisms produce these corruptions in LLM Arabic output:
+//  (a) BPE token-boundary gluing — frequency-driven subword merges ignore
+//      morpheme boundaries in Arabic (ACL 2026 "Orthographic Structure
+//      Matters", MorphBPE), so the model can emit a token merging the tail
+//      of one word with the head of the next ("منافسه" + "ق" -> "منافسهق").
+//  (b) Dialectal spelling leak — training data in dialect writes قائد as
+//      "قايد" (Egyptian/Gulf), which is not MSA.
+// The guard is deliberately narrow (whole-word deny-list + two structural
+// patterns with no valid MSA counter-example) so a false positive can only
+// cost a re-pick, never a good post. "شاهق" is valid, so the هق rule has a
+// length floor of 5 letters; the triple-letter rule also catches emphatic
+// elongation ("مبروووك"), which has no place in a news post anyway.
+// Written as a char loop (no \u regex escapes — they do not survive the
+// edit channel intact for combining marks). Keep in sync with the
+// goalbot's hasArabicTypo (same list + rules, same attested words).
+const AR_TYPO_DENY = new Set(["منافسهق", "قايد", "العباراة"]); // attested corruptions (audit 23 Nov); "العباراة" as TEXT is a genuine misspelling of "المباراة" (the Le Mans case was an image-OCR false positive, not text)
+function checkArabicTypos(text) { // -> [offending words] — deny-list (+ ال/و/ف/ب/ل/ك prefixes stripped) + structural patterns
+  const words = [];
+  let cur = "";
+  for (const ch of String(text || "")) {
+    const c = ch.codePointAt(0);
+    if (c >= 0x064B && c <= 0x0652) continue; // tashkeel: ignore for matching
+    if (c >= 0x0600 && c <= 0x06FF) cur += ch;
+    else { if (cur) { words.push(cur); cur = ""; } }
+  }
+  if (cur) words.push(cur);
+  const out = [];
+  for (const w of words) {
+    let base = w;
+    for (;;) {
+      if (base.startsWith("ال")) base = base.slice(2);
+      else if (base[0] && "وفبلك".includes(base[0])) base = base.slice(1);
+      else break;
+      if (!base) break;
+    }
+    if (AR_TYPO_DENY.has(w) || AR_TYPO_DENY.has(base)) { if (!out.includes(w)) out.push(w); continue; }
+    if (w.length >= 5 && w.endsWith("هق")) { if (!out.includes(w)) out.push(w); continue; } // glued stray ق after the ه suffix ("منافسهق"); "شاهق" (4 letters, valid) is excluded by the length floor
+    let triple = false;
+    for (let i = 2; i < w.length; i++) if (w[i] === w[i - 1] && w[i] === w[i - 2]) { triple = true; break; }
+    if (triple && !out.includes(w)) out.push(w); // 3+ identical letters in a row — no valid MSA word has them
+  }
+  return out;
+}
 function checkSlotFacts(headline, body, item) {
   const out = normDigitsStr((headline || "") + " " + (body || ""));
   const src = normDigitsStr(cleanText(item.title || "") + "\n" + slotSourceText(item));
   const srcNums = allNumsIn(src);
   const srcPairs = new Set(scorePairsIn(src).map((p) => p.a + "-" + p.b));
   const bad = [];
+  for (const w of checkArabicTypos(out)) bad.push("typo:" + w); // 2026-11-23 (item 2): a typo is a fact fail — Grade C (re-pick, never repair) on Sports, skip on News/Haya
   const pairs = scorePairsIn(out);
   const dates = dateMentionsIn(out);
   const covered = [...pairs, ...dates].map((x) => [x.start, x.end]);
@@ -6264,4 +6309,4 @@ export default {
 // F2 test surface (2026-11-21): named exports for the node test harness
 // (test-f2-arabic-ladder.mjs) only. The Worker entrypoint is the default
 // export above; these add no runtime behaviour.
-export { diagnoseSlotLlm, gradeSlotDiag, parseSlotLlm, validArabicText, arabicRatio, repairLegs, repairSlotLlm, slotLadder, postPickedItem, runSlot, pickFreshItem, searchKeenable, searchSerper, parseSerperDate, callLLM, llmLegs, loadBreakers, LLM_REPAIR_PROMPT, SLOT_LADDER_DEADLINE_MS, scoreSlotItem, hasConcreteFact, fnv1a, guardianArticlePhotoFromHtml, fetchGuardianArticlePhoto, upgradeGuardianPhotos, isGuardianItem, checkSlotFacts, slotSourceText };
+export { diagnoseSlotLlm, gradeSlotDiag, parseSlotLlm, validArabicText, arabicRatio, repairLegs, repairSlotLlm, slotLadder, postPickedItem, runSlot, pickFreshItem, searchKeenable, searchSerper, parseSerperDate, callLLM, llmLegs, loadBreakers, LLM_REPAIR_PROMPT, SLOT_LADDER_DEADLINE_MS, scoreSlotItem, hasConcreteFact, fnv1a, guardianArticlePhotoFromHtml, fetchGuardianArticlePhoto, upgradeGuardianPhotos, isGuardianItem, checkSlotFacts, slotSourceText, checkArabicTypos };
