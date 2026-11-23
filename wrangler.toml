@@ -388,10 +388,19 @@ FB_PAGE_ID_TECH = "REPLACE_WITH_TECH_PAGE_ID"
 # both a fresh hour and a sweep hour); other :30s log
 # scheduled_ignored. Do NOT add a second trigger here without
 # checking the account-wide cron budget first (5 max on Free).
+# 2026-11-23 (sports audit, item 5): the "*/5 * * * *" trigger was
+# REMOVED from the crons list below. It was never live: the account is
+# at 5/5 cron triggers (kahwa-dispatcher 2, kahwa-goalbot 1, kahwa-hook
+# 1, kahwa-worker 1 — enumerated live 23 Nov 09:36 CET), so every deploy
+# failed the trigger write with 10072 while the code itself deployed
+# fine. It was also redundant: the breaking sweep it ran (runBreaking)
+# is triggered externally every 2 min by cron-job.org job 8901995 via
+# GET /breaking-check, which calls the same runBreaking(). The
+# scheduled() branch for "*/5 * * * *" stays in worker.js, dormant —
+# re-adding the toml line reactivates it if a cron slot ever frees up.
 [triggers]
 crons = [
   "30 * * * *",
-  "*/5 * * * *",
 ]
 
 # --- KV (dedup + state) -------------------------------------------------
