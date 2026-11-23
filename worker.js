@@ -4526,6 +4526,110 @@ async function searchSerper(env, page) {
   }
 }
 
+// ------------------------------------------------------------------
+// you.com search fallback (2026-11-23, fourth leg after Serper).
+// Failover order: RSS feeds -> Keenable -> Serper -> you.com, tried
+// ONLY when feeds AND Keenable AND Serper yield no pick, through the
+// SAME scorer/age/facts gates (see pickFreshItem below). Keyless:
+// the public MCP endpoint https://api.you.com/mcp/free needs NO
+// account, NO key, NO card (verified live 2026-11-23: initialize
+// returns You.com v4.2.0; a live Arabic search returned 5 current
+// results). It is a single stateless tools/call POST per slot — no
+// initialize handshake needed (proven live: a bare tools/call POST
+// with no session id returns results). Daily cap 50 (well under the
+// announced 100/day) tracked in KAHWA_STATE via the shared budget
+// counters; at the cap the leg returns [] and the slot stays empty,
+// exactly as before this leg existed. A failure (timeout, non-200,
+// bad SSE/JSON) returns [] and never fails the slot. At most one
+// call per empty slot. NO new secret, NO new var (the endpoint URL
+// and the cap are code constants — the worker is at the 64-var
+// Free ceiling).
+// MCP responses are SSE: `event: message` + `data: {...}` lines;
+// the tools/call result arrives as content[0].text holding a JSON
+// string with results.web[] / results.news[]. Dates come as
+// page_age (ISO, precise to the second); undated items stay undated
+// and are skipped by the gate, exactly like an undated feed item.
+// ------------------------------------------------------------------
+const YOUCOM_MCP_URL = "https://api.you.com/mcp/free";
+const YOUCOM_DAILY_CAP = 50;
+const YOUCOM_DAY_KEY = "kahwa:youcom-day:";
+const YOUCOM_DAY_TTL_S = 48 * 3600;
+function parseYoucomSSE(text) {
+  if (!text) return null;
+  const s = String(text).trim();
+  if (!s) return null;
+  // Non-SSE JSON response (defensive): accept a bare JSON object.
+  if (s.startsWith("{")) {
+    try { return JSON.parse(s); } catch { return null; }
+  }
+  // SSE: collect `data:` payloads per event; a data payload may span
+  // several consecutive `data:` lines (joined with "\n" per SSE).
+  const events = [];
+  let dataLines = [];
+  const flush = () => {
+    if (dataLines.length === 0) return;
+    try { events.push(JSON.parse(dataLines.join("\n"))); } catch { /* malformed event: skip */ }
+    dataLines = [];
+  };
+  for (const line of s.split(/\r?\n/)) {
+    if (line.startsWith("data:")) dataLines.push(line.slice(5).replace(/^ /, ""));
+    else if (line === "") flush();
+    // any other line (event:, id:, comments) is ignored
+  }
+  flush();
+  // Skip progress notifications; take the tools/call result event.
+  for (const ev of events) {
+    if (ev && ev.result && Array.isArray(ev.result.content)) return ev.result;
+  }
+  return null;
+}
+function mapYoucomResults(result) {
+  if (!result || !Array.isArray(result.content)) return [];
+  let payload = null;
+  for (const c of result.content) {
+    if (c && c.type === "text" && typeof c.text === "string") {
+      try { payload = JSON.parse(c.text); break; } catch { /* try the next part */ }
+    }
+  }
+  if (!payload || typeof payload !== "object") return [];
+  const res = payload.results || {};
+  const all = [...(Array.isArray(res.web) ? res.web : []), ...(Array.isArray(res.news) ? res.news : [])];
+  return all
+    .filter((r) => r && r.url && r.title)
+    .slice(0, 5)
+    .map((r) => ({ title: String(r.title), link: String(r.url), guid: String(r.url),
+      description: String(((r.contents && Array.isArray(r.contents.highlights) ? r.contents.highlights.join(" ") : "") || r.description || "")),
+      pubDate: String(r.page_age || r.date || ""),
+      sourceName: "You.com بحث" }));
+}
+async function searchYoucom(env, page) {
+  const category = pageToCategory(page);
+  const query = KEENABLE_QUERIES[category] || KEENABLE_QUERIES.news;
+  const key = YOUCOM_DAY_KEY + utcDayKey();
+  try {
+    if ((await budgetRead(env, key)) >= YOUCOM_DAILY_CAP) {
+      log("search_youcom_cap", { page, cap: YOUCOM_DAILY_CAP });
+      return [];
+    }
+  } catch { /* cap read is best-effort; proceed */ }
+  try {
+    const res = await fetch(YOUCOM_MCP_URL, { method: "POST",
+      headers: { "Content-Type": "application/json", "Accept": "application/json, text/event-stream", "User-Agent": "kahwa-worker/1.0" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call",
+        params: { name: "you-search", arguments: { query, count: 5, freshness: "day" } } }),
+      signal: AbortSignal.timeout(10000) });
+    if (!res.ok) { log("search_youcom_fail", { page, status: res.status }); return []; }
+    await budgetClaim(env, key, YOUCOM_DAY_TTL_S);
+    const result = parseYoucomSSE(await res.text());
+    const items = mapYoucomResults(result);
+    log("search_youcom_used", { page, query, count: items.length });
+    return items;
+  } catch (e) {
+    log("search_youcom_fail", { page, reason: String((e && e.message) || e).slice(0, 120) });
+    return [];
+  }
+}
+
 async function pickFreshItem(env, page, date, extraSeen = new Set(), extraMatches = new Set()) {
   const category = pageToCategory(page);
   const feeds = FEEDS[category] || [];
@@ -4675,7 +4779,22 @@ async function pickFreshItem(env, page, date, extraSeen = new Set(), extraMatche
       }
     } catch { /* the search leg never fails the slot */ }
   }
-  if (searchPicked) return { picked: searchPicked, seen, feedsChecked: feeds.length, viaSearch: true, viaSerper };
+  // Search fallback 3 (you.com, 2026-11-23): only when the feeds AND
+  // Keenable AND Serper yielded no pick — one keyless MCP search,
+  // same gates, never overrides any earlier pick. A search failure
+  // (or the daily cap) returns [] and the slot stays empty, exactly
+  // as before this leg existed.
+  let viaYoucom = false;
+  if (!searchPicked) {
+    try {
+      const youcomItems = await searchYoucom(env, page);
+      if (youcomItems.length > 0) {
+        searchPicked = selectFrom(youcomItems);
+        viaYoucom = !!searchPicked;
+      }
+    } catch { /* the search leg never fails the slot */ }
+  }
+  if (searchPicked) return { picked: searchPicked, seen, feedsChecked: feeds.length, viaSearch: true, viaSerper, viaYoucom };
   return { picked: null, reason: "no fresh news item", seen, feedsChecked: feeds.length };
 }
 
@@ -6230,15 +6349,15 @@ export default {
     // --- GET /search-probe: admin-gated search-leg probe (no post) ---
     // Proves a search leg fires: one search for the page, normalized
     // exactly like the slot fallback, read-only. Never posts.
-    // ?leg=keenable (default) or ?leg=serper — same endpoint, no duplicate.
+    // ?leg=keenable (default) or ?leg=serper or ?leg=youcom — same endpoint, no duplicate.
     if (request.method === "GET" && url.pathname === "/search-probe") {
       if (!env.WORKER_ADMIN_KEY || url.searchParams.get("t") !== env.WORKER_ADMIN_KEY) {
         return Response.json({ ok: false, error: "unauthorized" }, { status: 401 });
       }
       const page = (url.searchParams.get("page") || "news").toLowerCase();
       const leg = (url.searchParams.get("leg") || "keenable").toLowerCase();
-      const items = leg === "serper" ? await searchSerper(env, page) : await searchKeenable(env, page);
-      return Response.json({ ok: true, leg: leg === "serper" ? "serper" : "keenable", page, count: items.length,
+      const items = leg === "serper" ? await searchSerper(env, page) : leg === "youcom" ? await searchYoucom(env, page) : await searchKeenable(env, page);
+      return Response.json({ ok: true, leg: leg === "serper" ? "serper" : leg === "youcom" ? "youcom" : "keenable", page, count: items.length,
         top: items.slice(0, 3).map((it) => ({ title: it.title, url: it.link, pubDate: it.pubDate })) });
     }
 
@@ -6600,4 +6719,4 @@ export default {
 // F2 test surface (2026-11-21): named exports for the node test harness
 // (test-f2-arabic-ladder.mjs) only. The Worker entrypoint is the default
 // export above; these add no runtime behaviour.
-export { diagnoseSlotLlm, gradeSlotDiag, parseSlotLlm, validArabicText, arabicRatio, repairLegs, repairSlotLlm, slotLadder, postPickedItem, runSlot, pickFreshItem, searchKeenable, searchSerper, parseSerperDate, callLLM, llmLegs, loadBreakers, LLM_REPAIR_PROMPT, SLOT_LADDER_DEADLINE_MS, scoreSlotItem, hasConcreteFact, fnv1a, guardianArticlePhotoFromHtml, fetchGuardianArticlePhoto, upgradeGuardianPhotos, isGuardianItem, checkSlotFacts, slotSourceText, checkArabicTypos, extractMatchKey, extractMatchTeams, isMatchStory, loadPostedMatches, savePostedMatches, normArKey, normLatin, stripArTeamPrefix, arTeamTokens };
+export { diagnoseSlotLlm, gradeSlotDiag, parseSlotLlm, validArabicText, arabicRatio, repairLegs, repairSlotLlm, slotLadder, postPickedItem, runSlot, pickFreshItem, searchKeenable, searchSerper, parseSerperDate, searchYoucom, parseYoucomSSE, mapYoucomResults, callLLM, llmLegs, loadBreakers, LLM_REPAIR_PROMPT, SLOT_LADDER_DEADLINE_MS, scoreSlotItem, hasConcreteFact, fnv1a, guardianArticlePhotoFromHtml, fetchGuardianArticlePhoto, upgradeGuardianPhotos, isGuardianItem, checkSlotFacts, slotSourceText, checkArabicTypos, extractMatchKey, extractMatchTeams, isMatchStory, loadPostedMatches, savePostedMatches, normArKey, normLatin, stripArTeamPrefix, arTeamTokens };
