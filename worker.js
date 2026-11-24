@@ -5124,7 +5124,19 @@ async function postPickedItem(env, page, date, picked, seen, recordKey, base, at
       // 2026-11-23: canonicalize names in breaking text too (exact
       // rewrite, zero risk). No gender gate here: breaking is urgent
       // and exempt from slot gates, like the match-dup check.
-      const body = canonicalizeArNames(llmText || templateText(picked)).text;
+      let body = canonicalizeArNames(llmText || templateText(picked)).text;
+      // 2026-11-24 (morning-audit follow-up, Vinberg "scored twice"):
+      // verify scorer-count claims against FotMob before posting.
+      // crosscheckBreakingScorers never throws; a skip means the
+      // scorer claim could not be verified and nothing postable
+      // remains, so the post is skipped (a missed post beats a
+      // false scorer count).
+      const checked = await crosscheckBreakingScorers(env, body, picked, base);
+      if (checked.action === "skip" || !checked.text) {
+        log("slot_failed", { ...base, reason: "scorer claim unverified, nothing left to post" });
+        return { ok: false, reason: "scorer-unverified" };
+      }
+      body = checked.text;
       message = buildBreakingMessage(category, body, picked.sourceName);
       // MATCH-DEDUP write-only (2026-11-23): a breaking post is exempt
       // from the CHECK (urgency), but when it IS a match result it
@@ -6393,6 +6405,448 @@ async function fetchFotMobNews(league) {
   }
 }
 
+// ------------------------------------------------------------------
+// FotMob scorer cross-check (2026-11-24, morning-audit follow-up).
+// The live Vinberg case (post 122113745997518080, 23 Nov 2026):
+// "ماتيلدا فينبرج سجلت هدفين" — she scored ONCE (74') and assisted
+// Jess Naz (79'); the other Spurs goal was Tandberg (40'). The SOURCE
+// itself said "scored twice", so no prompt rule could catch it. This
+// check verifies scorer-count claims in a breaking draft against
+// FotMob match data BEFORE the post goes out.
+// Rules: (1) runs ONLY on the breaking path and ONLY when the draft
+// carries a scorer-count claim (N>=2) — non-scorer posts cost zero
+// fetches; (2) finished matches only — a live match is confirm-only
+// (fail-open); (3) a claim FotMob contradicts is corrected from
+// FotMob data when a safe count replacement exists, else the sentence
+// is dropped — NEVER invent, NEVER post an unverified count; (4) a
+// FotMob FETCH failure fails open to the old prompt-rule behaviour
+// (post as-is, guard-log line) — publishing never stops on it;
+// (5) FotMob reachable but NO match for the teams -> the claims are
+// dropped (unverifiable), the rest of the post goes out.
+// Cost: at most 2 day-bundle fetches (parallel, per-invocation
+// cached) + 1 matchDetails fetch, only when a claim exists.
+// ------------------------------------------------------------------
+const FMUA = { headers: { "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36", "accept": "application/json" } };
+
+// --- FotMob fetch layer (per-invocation cache; never from this VM) ---
+async function fmFetchJson(url) {
+  try {
+    const r = await fetchWithTimeout(url, FMUA);
+    if (!r || !r.ok) return null;
+    return await r.json();
+  } catch { return null; }
+}
+async function fmDayBundle(env, ymd) {
+  if (!env) return null;
+  if (!env.__fmBundle) env.__fmBundle = new Map();
+  if (env.__fmBundle.has(ymd)) return env.__fmBundle.get(ymd);
+  const j = await fmFetchJson(`https://www.fotmob.com/api/data/matches?date=${ymd}`);
+  env.__fmBundle.set(ymd, j);
+  return j;
+}
+async function fmDetails(env, mid) {
+  if (!env) return null;
+  if (!env.__fmDetails) env.__fmDetails = new Map();
+  if (env.__fmDetails.has(mid)) return env.__fmDetails.get(mid);
+  const j = await fmFetchJson(`https://www.fotmob.com/api/data/matchDetails?matchId=${mid}`);
+  env.__fmDetails.set(mid, j);
+  return j;
+}
+function fmDateStr(d) { return d.toISOString().slice(0, 10).replace(/-/g, ""); }
+function fmSearchDates(nowMs = Date.now()) {
+  return [fmDateStr(new Date(nowMs)), fmDateStr(new Date(nowMs - 86400000))];
+}
+
+// --- FotMob team key (port of the goalbot's teamKey, simplified) ---
+const FM_NM_DROP = new Set(["fc", "cf", "afc", "sfc", "sc", "ac", "as", "ssc", "cd", "ud", "club", "de", "del", "calcio", "football", "futbol", "foot", "the", "and", "fk", "sk", "bk", "ec", "se", "cr", "1907", "estac"]);
+const FM_NM_W = new Set(["women", "woman", "w", "wfc", "femenino", "feminin", "feminine", "femminile", "frauen", "ladies", "fem"]);
+const fmNmBase = (s) => String(s || "").replace(/ø/g, "o").replace(/Ø/g, "O").replace(/æ/g, "ae").replace(/Æ/g, "Ae").replace(/ß/g, "ss").replace(/[łŁ]/g, "l").replace(/[đĐ]/g, "d").replace(/ı/g, "i").replace(/œ/g, "oe").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+function fmTeamKey(s) {
+  const toks = fmNmBase(s).replace(/[-.]/g, " ").replace(/[^a-z0-9 ]/g, " ").split(/\s+/).filter(Boolean)
+    .map((t) => (t === "st" || t === "ste" ? "saint" : t));
+  const women = toks.some((t) => FM_NM_W.has(t));
+  const body = toks.filter((t) => !FM_NM_DROP.has(t) && !FM_NM_W.has(t) && !/^u1[789]$|^u2[0123]$/.test(t)).join(" ");
+  return { k: body.replace(/^1\.?\s+/, ""), women };
+}
+async function fmFindMatch(env, homeLatin, awayLatin, dates) {
+  const hk = fmTeamKey(homeLatin), ak = fmTeamKey(awayLatin);
+  if (!hk.k || !ak.k) return { mid: null, fetchFailed: false };
+  let fetchFailed = false;
+  const bundles = await Promise.all(dates.map(async (d) => {
+    const j = await fmDayBundle(env, d);
+    if (!j) fetchFailed = true;
+    return j;
+  }));
+  const pref = (a, b) => a && b && (a === b || a.startsWith(b + " ") || b.startsWith(a + " "));
+  const pool = [];
+  for (const j of bundles) {
+    if (!j) continue;
+    for (const lg of (j.leagues || [])) for (const m of (lg.matches || [])) {
+      const mh = fmTeamKey(m.home?.name || ""), ma = fmTeamKey(m.away?.name || "");
+      if (mh.women !== hk.women || ma.women !== ak.women) continue;
+      if ((mh.k === hk.k && ma.k === ak.k) || (mh.k === ak.k && ma.k === hk.k)) return { mid: m.id, fetchFailed: false };
+      if (mh.k && ma.k) pool.push({ id: m.id, mh, ma });
+    }
+  }
+  // Unique short-name prefix pass (goalbot pattern): the found match
+  // must be the ONLY one whose team keys prefix-match both sides.
+  const cands = pool.filter(({ mh, ma }) =>
+    (pref(mh.k, hk.k) && pref(ma.k, ak.k)) || (pref(mh.k, ak.k) && pref(ma.k, hk.k)));
+  if (cands.length === 1) return { mid: cands[0].id, fetchFailed: false };
+  return { mid: null, fetchFailed: cands.length === 0 ? fetchFailed : false };
+}
+function fmScorerCounts(det) {
+  const evs = (det?.content?.matchFacts?.events?.events || []).filter((x) => x && x.type === "Goal");
+  const counts = new Map();
+  const teamGoals = { home: 0, away: 0 };
+  for (const e of evs) {
+    teamGoals[e.isHome ? "home" : "away"]++;
+    if (e.ownGoal === true || e.suffix === "OG") continue; // OG: credited to the TEAM, not the player's tally
+    const nm = (e.player && e.player.name) || "";
+    if (!nm) continue;
+    counts.set(nm, (counts.get(nm) || 0) + 1);
+  }
+  return { counts, teamGoals };
+}
+
+// --- Arabic <-> Latin name skeleton matcher (conservative) ---
+// Arabic: consonants only (ا أ إ آ ة ى ع ء dropped; word-initial ي/و kept);
+// Latin: vowels dropped, ph->v, gh->g, th->t, dh->d, sh->sh, kh->kh,
+// ch->sh, p/b->b, f/v->v, c->s before e/i/y else k, x->ks; g stays g
+// (Egyptian ج for /g/ is the exception, not the rule — "Erling" must
+// stay "rlng" like Arabic "إرلينغ"); y/w are vocalic except
+// word-initially ("Harry" -> "hr" like "هاري", "Yamal" -> "yml").
+// Both sides dedupe consecutive duplicate letters ("Mohammed"->"mhmd",
+// "Messi"->"ms" like Arabic "ميسي"). A claim links only when EVERY
+// Arabic token matches a Latin token in order; a failed link drops
+// the claim, never confirms a wrong player.
+const AR_SKEL_MAP = { "ب": "b", "ت": "t", "ث": "t", "ج": "j", "ح": "h", "خ": "kh", "د": "d", "ذ": "d", "ر": "r", "ز": "z", "س": "s", "ش": "sh", "ص": "s", "ض": "d", "ط": "t", "ظ": "z", "غ": "g", "ف": "v", "ق": "q", "ك": "k", "ل": "l", "م": "m", "ن": "n", "ه": "h", "و": "w", "ي": "y", "ؤ": "w", "ئ": "y" };
+function dedupeConsonants(s) { return s.replace(/(.)\1+/g, "$1"); }
+function arNameSkeleton(name) {
+  const toks = String(name || "").replace(/[^\u0621-\u064A\u066E-\u06D3\s]/g, " ").split(/\s+/).filter(Boolean)
+    .map((t) => (t.length > 3 && t.startsWith("ال") ? t.slice(2) : t));
+  return toks.map((t) => {
+    let out = "";
+    [...t].forEach((ch, i) => {
+      if (i > 0 && (ch === "ي" || ch === "و")) return; // vocalic, dropped
+      const m = AR_SKEL_MAP[ch];
+      if (m) out += m;
+    });
+    return dedupeConsonants(out);
+  }).filter(Boolean);
+}
+function latinNameSkeleton(name) {
+  const toks = normLatin(name).split(/[^a-z0-9]+/).filter(Boolean)
+    .filter((t) => t !== "al" && t !== "el");
+  return toks.map((t) => {
+    let out = "", i = 0;
+    while (i < t.length) {
+      const two = t.slice(i, i + 2);
+      if (two === "ph") { out += "v"; i += 2; continue; }
+      if (two === "gh") { out += "g"; i += 2; continue; }
+      if (two === "th") { out += "t"; i += 2; continue; }
+      if (two === "dh") { out += "d"; i += 2; continue; }
+      if (two === "sh") { out += "sh"; i += 2; continue; }
+      if (two === "kh") { out += "kh"; i += 2; continue; }
+      if (two === "ch") { out += "sh"; i += 2; continue; }
+      const ch = t[i];
+      if ("aeiou".includes(ch)) { i++; continue; }
+      // y/w are vocalic except word-initially (mirrors the Arabic
+      // rule: "Harry" -> "hr" like "هاري", "Yamal" -> "yml").
+      if ((ch === "y" || ch === "w") && i > 0) { i++; continue; }
+      if (ch === "c") { out += (t[i + 1] === "e" || t[i + 1] === "i" || t[i + 1] === "y") ? "s" : "k"; i++; continue; }
+      if (ch === "p" || ch === "b") { out += "b"; i++; continue; }
+      if (ch === "f" || ch === "v") { out += "v"; i++; continue; }
+      if (ch === "x") { out += "ks"; i++; continue; }
+      out += ch; i++;
+    }
+    return dedupeConsonants(out);
+  }).filter(Boolean);
+}
+function levenshtein(a, b) {
+  const m = a.length, n = b.length;
+  if (!m) return n; if (!n) return m;
+  let prev = Array.from({ length: n + 1 }, (_, j) => j);
+  for (let i = 1; i <= m; i++) {
+    const cur = [i];
+    for (let j = 1; j <= n; j++) cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    prev = cur;
+  }
+  return prev[n];
+}
+function skelTokenMatch(a, b) {
+  if (!a || !b) return false;
+  if (a === b) return true;
+  if (Math.min(a.length, b.length) >= 5 && levenshtein(a, b) <= 1) return true;
+  if (Math.min(a.length, b.length) >= 4 && (a.startsWith(b) || b.startsWith(a))) return true;
+  return false;
+}
+function scorerNamesMatch(arName, latinName) {
+  const at = arNameSkeleton(arName), lt = latinNameSkeleton(latinName);
+  if (!at.length || !lt.length) return false;
+  let li = 0;
+  for (const a of at) {
+    let ok = false;
+    while (li < lt.length) {
+      if (skelTokenMatch(a, lt[li])) { ok = true; li++; break; }
+      li++;
+    }
+    if (!ok) return false;
+  }
+  return true;
+}
+
+// --- Scorer-claim extraction (pure) ---
+// Claim = a scorer-count assertion of N>=2 in one sentence: verb kind
+// ("سجلت ماتيلدا فينبرج هدفين", "ماتيلدا سجلت هدفين") or noun kind
+// ("ثنائية ماتيلدا فينبرج", "قادت فينبرج توتنهام بثنائية").
+// N=1 ("سجل هدفا") is not a claim — nothing to overstate. Team names
+// and generic words are NOT players: a team-level "brace" becomes a
+// nameless claim, verified against the TEAM's goal total.
+const AR_DIAC = "\\u064B-\\u0652\\u0670\\u0640";
+function arLetterRe(ch) {
+  if ("اأإآ".includes(ch)) return "[اأإآ]";
+  if ("يى".includes(ch)) return "[يى]";
+  if ("ةه".includes(ch)) return "[ةه]";
+  return ch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+function arWordRe(word) {
+  return [...word].map((ch) => arLetterRe(ch) + `[${AR_DIAC}]*`).join("");
+}
+function countWordRe(word) {
+  const parts = word.split(/\s+/).map(arWordRe);
+  const core = parts.join("\\s+");
+  return parts.length === 1 ? `(?:ال)?${core}` : core;
+}
+const SCORER_VERBS = ["سجل", "سجلت", "أحرز", "أحرزت"];
+const VERB_ALT = SCORER_VERBS.map(arWordRe).join("|");
+const VERB_COUNTS = [
+  { n: 2, re: countWordRe("هدفين") }, { n: 2, re: countWordRe("هدفان") },
+  { n: 3, re: countWordRe("ثلاثة أهداف") }, { n: 4, re: countWordRe("أربعة أهداف") },
+  { n: 5, re: countWordRe("خمسة أهداف") },
+];
+const NOUN_COUNTS = [
+  { n: 2, re: `ب?${countWordRe("ثنائية")}` },
+  { n: 3, re: `ب?${countWordRe("ثلاثية")}` }, { n: 3, re: `ب?${countWordRe("هاتريك")}` },
+  { n: 4, re: `ب?${countWordRe("رباعية")}` }, { n: 4, re: `ب?${countWordRe("سوبر هاتريك")}` },
+  { n: 5, re: `ب?${countWordRe("خماسية")}` },
+];
+const VERB_COUNT_WORD = { 1: "هدفًا", 2: "هدفين", 3: "ثلاثة أهداف", 4: "أربعة أهداف", 5: "خمسة أهداف" };
+const NOUN_COUNT_WORD = { 1: "هدف", 2: "ثنائية", 3: "ثلاثية", 4: "رباعية", 5: "خماسية" };
+// Verb patterns (A/B) accept EITHER count kind: "سجل هالاند هدفين"
+// and "سجل هالاند هاتريك" are both natural Arabic.
+const ALL_COUNTS = [
+  ...VERB_COUNTS.map((c) => ({ ...c, kind: "verb" })),
+  ...NOUN_COUNTS.map((c) => ({ ...c, kind: "noun" })),
+];
+const AR_LETTER = "[\\u0621-\\u064A\\u066E-\\u06D3]";
+const AR_TOKEN_RE = AR_LETTER + "+";
+const NAME_G = `(${AR_TOKEN_RE}(?:\\s+${AR_TOKEN_RE}){0,2})`;
+// A name never starts with a leading verb ("قادت ماتيلدا…"): the
+// negative lookahead forces patterns B/D to start the name at the
+// player, not at the verb. The inner lookahead is a whole-word
+// boundary, so a surname like "قادري" is NOT blocked.
+const LEAD_VERBS = ["قاد", "قادت", "يقود", "تقود", "سجل", "سجلت", "أحرز", "أحرزت"];
+const LEAD_NOT = `(?!${LEAD_VERBS.map(arWordRe).join("|")}(?!${AR_LETTER}))`;
+// A match must start at a word boundary: without this the engine
+// slides one character into "قادت" and captures "ادت ماتيلدا…".
+const WORD_START = `(?<!${AR_LETTER})`;
+const CLAIM_GENERIC_TITLES = ["النجم", "النجمة", "النجمه", "اللاعب", "اللاعبة", "اللاعبه", "القائد", "القائدة", "القائده", "الهداف", "الهدافة", "الهدافه", "المهاجم", "المهاجمة", "المهاجمه", "نجم", "نجمة", "نجمه"];
+const NAME_STOP = new Set(["في", "على", "إلى", "الى", "من", "مع", "و", "بعد", "قبل", "خلال", "أمام", "امام", "ضد", "بين", "حين", "عند", "لدى", "فى", "الفوز", "المباراة", "اللقاء", "المواجهة", "الدوري", "الجولة", "البطولة", "الكأس", "الهدف", "هدف", "هدفا", "هدفين", "أهداف", "اهداف", "الشباك", "المرمى", "الدقيقة", "الموسم", "اليوم", "أمس", "غدا", "الليلة", "الليله", "نظيفة", "نظيفه", "نظيف", "رائعة", "رائعه", "رائع", "مذهلة", "مذهله", "مذهل", "جميلة", "جميله", "جميل", "كبيرة", "كبيره", "كبير", "تاريخية", "تاريخيه", "تاريخي", "مثالية", "مثاليه", "مثالي", "خارقة", "ساحقة", "مبهرة", "مبهره", "مبهر", "قاتلة", "قاتله", "قاتل", "يقود", "تقود", "قاد", "قادت", "يمنح", "تمنح", "يحسم", "تحسم", "يهدي", "تهدي", "يحقق", "تحقق", "يصنع", "تصنع", "يهز", "تهز", "يخطف", "تخطف", "يؤهل", "تؤهل", "يضع", "تضع", "يساهم", "تساهم"]);
+function normArLoose(s) {
+  return String(s || "").replace(/[\u064B-\u0652\u0670\u0640]/g, "").replace(/[أإآٱ]/g, "ا").replace(/ى/g, "ي").replace(/ة/g, "ه").replace(/\s+/g, " ").trim();
+}
+let _teamPhrasesAr = null;
+function teamPhrasesAr() {
+  if (!_teamPhrasesAr) {
+    _teamPhrasesAr = new Set();
+    for (const [phrase] of MATCH_TEAMS_AR) _teamPhrasesAr.add(normArLoose(phrase));
+    for (const [, ar] of MATCH_TEAMS_EN) _teamPhrasesAr.add(normArLoose(ar));
+  }
+  return _teamPhrasesAr;
+}
+function isTeamPhrase(name) { return teamPhrasesAr().has(normArLoose(name)); }
+function cleanClaimName(raw) {
+  if (!raw) return null;
+  let toks = String(raw).trim().split(/\s+/).filter(Boolean);
+  const cut = [];
+  for (const t of toks) { if (NAME_STOP.has(normArLoose(t))) break; cut.push(t); }
+  toks = cut;
+  while (toks.length > 1 && CLAIM_GENERIC_TITLES.includes(normArLoose(toks[0]))) toks.shift();
+  while (toks.length > 2 && isTeamPhrase(toks.slice(0, 2).join(" "))) toks.splice(0, 2);
+  while (toks.length > 1 && isTeamPhrase(toks[0])) toks.shift();
+  while (toks.length > 2 && isTeamPhrase(toks.slice(-2).join(" "))) toks.splice(-2, 2);
+  while (toks.length > 1 && isTeamPhrase(toks[toks.length - 1])) toks.pop();
+  const name = toks.join(" ").trim();
+  if (!name) return null;
+  if (isTeamPhrase(name)) return null;
+  return name;
+}
+function splitSentences(text) {
+  const parts = String(text || "").match(/[^.!؟\n]+[.!؟\n]*/g) || [];
+  return parts.map((p) => p.trim()).filter(Boolean);
+}
+function extractScorerClaims(text) {
+  const sentences = splitSentences(text);
+  const claims = [];
+  const seenSpans = new Map();
+  const add = (sentence, si, playerRaw, count, kind, m) => {
+    const span = m.indices.groups.count;
+    const key = `${si}:${span[0]}:${span[1]}`;
+    const countWord = sentence.slice(span[0], span[1]);
+    const player = cleanClaimName(playerRaw);
+    const prev = seenSpans.get(key);
+    if (prev !== undefined) {
+      // Same count word matched by two patterns (e.g. noun-after
+      // "بثنائية نظيفة" + noun-before "… بثنائية"): keep the claim
+      // WITH a player name over a nameless one.
+      if (claims[prev].player === null && player !== null) {
+        claims[prev] = { ...claims[prev], player, kind, countWord, prefix: kind === "noun" && countWord.startsWith("ب") ? "ب" : "" };
+      }
+      return;
+    }
+    seenSpans.set(key, claims.length);
+    claims.push({
+      sentenceIdx: si,
+      player,
+      count, kind,
+      countStart: span[0], countEnd: span[1],
+      countWord,
+      prefix: kind === "noun" && countWord.startsWith("ب") ? "ب" : "",
+    });
+  };
+  sentences.forEach((sentence, si) => {
+    // A: verb name count — "سجلت ماتيلدا فينبرج هدفين" / "سجل هالاند هاتريك"
+    for (const c of ALL_COUNTS) {
+      const re = new RegExp(`${WORD_START}(?:${VERB_ALT})\\s+${NAME_G}\\s+(?<count>${c.re})`, "gdu");
+      for (const m of sentence.matchAll(re)) add(sentence, si, m[1], c.n, c.kind, m);
+    }
+    // B: name verb count — "ماتيلدا فينبرج سجلت هدفين" / "هالاند سجل هاتريك"
+    for (const c of ALL_COUNTS) {
+      const re = new RegExp(`${WORD_START}${LEAD_NOT}${NAME_G}\\s+(?:${VERB_ALT})\\s+(?<count>${c.re})`, "gdu");
+      for (const m of sentence.matchAll(re)) add(sentence, si, m[1], c.n, c.kind, m);
+    }
+    // C: count name — "ثنائية ماتيلدا فينبرج" / "بثنائية فينبرج"
+    for (const c of NOUN_COUNTS) {
+      const re = new RegExp(`${WORD_START}(?<count>${c.re})\\s+${NAME_G}`, "gdu");
+      for (const m of sentence.matchAll(re)) add(sentence, si, m[2], c.n, "noun", m);
+    }
+    // D: name ... count — "قادت فينبرج توتنهام بثنائية"
+    for (const c of NOUN_COUNTS) {
+      const re = new RegExp(`${WORD_START}${LEAD_NOT}${NAME_G}\\s+(?:${AR_TOKEN_RE}\\s+){0,2}(?<count>${c.re})`, "gdu");
+      for (const m of sentence.matchAll(re)) add(sentence, si, m[1], c.n, "noun", m);
+    }
+  });
+  return { sentences, claims };
+}
+function applyClaimVerdicts(ext, verdicts) {
+  const dropSentences = new Set();
+  const replacements = [];
+  for (const v of verdicts) {
+    if (v.action === "drop") { dropSentences.add(v.claim.sentenceIdx); continue; }
+    if (v.action === "correct") {
+      const c = v.claim;
+      const rep = c.kind === "verb" ? VERB_COUNT_WORD[v.newCount] : (c.prefix || "") + NOUN_COUNT_WORD[v.newCount];
+      if (!rep) { dropSentences.add(c.sentenceIdx); continue; }
+      replacements.push({ sentenceIdx: c.sentenceIdx, start: c.countStart, end: c.countEnd, text: rep });
+    }
+  }
+  const out = [];
+  ext.sentences.forEach((s, si) => {
+    if (dropSentences.has(si)) return;
+    let t = s;
+    const reps = replacements.filter((r) => r.sentenceIdx === si).sort((a, b) => b.start - a.start);
+    for (const r of reps) t = t.slice(0, r.start) + r.text + t.slice(r.end);
+    out.push(t);
+  });
+  const text = out.join(" ").replace(/\s+/g, " ").trim();
+  return { text, dropped: dropSentences.size, corrected: replacements.filter((r) => !dropSentences.has(r.sentenceIdx)).length };
+}
+
+// --- Team pair for the FotMob lookup (Arabic id -> longest Latin) ---
+let _arToLatinTeam = null;
+function arToLatinTeamMap() {
+  if (!_arToLatinTeam) {
+    _arToLatinTeam = new Map();
+    for (const [latin, ar] of MATCH_TEAMS_EN) {
+      const cur = _arToLatinTeam.get(ar);
+      if (!cur || latin.length > cur.length) _arToLatinTeam.set(ar, latin);
+    }
+  }
+  return _arToLatinTeam;
+}
+function breakingLatinTeams(picked, body) {
+  const src = ((picked?.title || "") + " " + (picked?.description || "")).trim();
+  const ids = extractMatchTeams(src, "en") || extractMatchTeams(src, "ar")
+    || extractMatchTeams(body, "ar") || extractMatchTeams(body, "en");
+  if (!ids) return null;
+  const m = arToLatinTeamMap();
+  const latins = ids.map((id) => m.get(id)).filter(Boolean);
+  return latins.length === 2 ? latins : null;
+}
+
+// --- Orchestrator: verify a breaking draft's scorer claims ---
+// Returns { text, action }: "no-claim" (nothing to check), "kept",
+// "corrected", "dropped" (claims removed, rest posts), "failopen"
+// (FotMob fetch failed — post as-is, old prompt-rule behaviour),
+// "live-match" (match not finished — confirm-only, post as-is),
+// "skip" (text null — nothing postable remains after dropping).
+async function crosscheckBreakingScorers(env, body, picked, base) {
+  const ext = extractScorerClaims(body);
+  if (!ext.claims.length) return { text: body, action: "no-claim" };
+  const teamPair = breakingLatinTeams(picked, body);
+  if (!teamPair) {
+    const r = applyClaimVerdicts(ext, ext.claims.map((c) => ({ claim: c, action: "drop" })));
+    log("breaking_fotmob_check", { ...base, action: "no-teams", claims: ext.claims.length, droppedSentences: r.dropped });
+    return r.text.length >= 20 ? { text: r.text, action: "dropped" } : { text: null, action: "skip" };
+  }
+  const dates = fmSearchDates();
+  let found;
+  try { found = await fmFindMatch(env, teamPair[0], teamPair[1], dates); }
+  catch { found = { mid: null, fetchFailed: true }; }
+  if (found.fetchFailed) {
+    log("breaking_fotmob_check", { ...base, action: "failopen", reason: "fotmob-fetch-failed" });
+    return { text: body, action: "failopen" };
+  }
+  if (!found.mid) {
+    const r = applyClaimVerdicts(ext, ext.claims.map((c) => ({ claim: c, action: "drop" })));
+    log("breaking_fotmob_check", { ...base, action: "no-match", claims: ext.claims.length, droppedSentences: r.dropped });
+    return r.text.length >= 20 ? { text: r.text, action: "dropped" } : { text: null, action: "skip" };
+  }
+  let det = null;
+  try { det = await fmDetails(env, found.mid); } catch { det = null; }
+  if (!det) {
+    log("breaking_fotmob_check", { ...base, action: "failopen", reason: "fotmob-details-failed" });
+    return { text: body, action: "failopen" };
+  }
+  if (det?.header?.status?.finished !== true) {
+    log("breaking_fotmob_check", { ...base, action: "live-match", matchId: found.mid });
+    return { text: body, action: "live-match" };
+  }
+  const { counts, teamGoals } = fmScorerCounts(det);
+  const verdicts = ext.claims.map((c) => {
+    if (c.player) {
+      let linked = null;
+      for (const [nm, g] of counts) if (scorerNamesMatch(c.player, nm)) { linked = { nm, g }; break; }
+      if (!linked) return { claim: c, action: "drop" };
+      if (linked.g === c.count) return { claim: c, action: "keep" };
+      if (linked.g >= 1 && linked.g <= 5) return { claim: c, action: "correct", newCount: linked.g };
+      return { claim: c, action: "drop" };
+    }
+    // Nameless (team) claim: keep only if some team scored exactly N.
+    return (teamGoals.home === c.count || teamGoals.away === c.count)
+      ? { claim: c, action: "keep" }
+      : { claim: c, action: "drop" };
+  });
+  const r = applyClaimVerdicts(ext, verdicts);
+  const kept = verdicts.filter((v) => v.action === "keep").length;
+  const corrected = verdicts.filter((v) => v.action === "correct").length;
+  const dropped = verdicts.filter((v) => v.action === "drop").length;
+  log("breaking_fotmob_check", { ...base, action: "checked", matchId: found.mid, kept, corrected, dropped });
+  if (r.text.length < 20) return { text: null, action: "skip" };
+  return { text: r.text, action: corrected ? "corrected" : (dropped ? "dropped" : "kept") };
+}
+
 // Pick the HIGHEST-SCORING fresh breaking item: published within
 // BREAKING_MAX_AGE_MIN, unseen today, sports-clean, score >=
 // BREAKING_MIN_SCORE, and not the same EVENT as a breaking post already
@@ -6963,4 +7417,4 @@ export default {
 // F2 test surface (2026-11-21): named exports for the node test harness
 // (test-f2-arabic-ladder.mjs) only. The Worker entrypoint is the default
 // export above; these add no runtime behaviour.
-export { diagnoseSlotLlm, gradeSlotDiag, parseSlotLlm, validArabicText, arabicRatio, repairLegs, repairSlotLlm, slotLadder, postPickedItem, runSlot, pickFreshItem, searchKeenable, searchSerper, parseSerperDate, searchYoucom, parseYoucomSSE, mapYoucomResults, callLLM, llmLegs, loadBreakers, LLM_SLOT_PROMPT, LLM_REPAIR_PROMPT, LLM_SYSTEM_PROMPT_SPORTS, SLOT_LADDER_DEADLINE_MS, scoreSlotItem, hasConcreteFact, fnv1a, guardianArticlePhotoFromHtml, fetchGuardianArticlePhoto, upgradeGuardianPhotos, isGuardianItem, checkSlotFacts, slotSourceText, checkArabicTypos, extractMatchKey, extractMatchTeams, isMatchStory, loadPostedMatches, savePostedMatches, normArKey, normLatin, stripArTeamPrefix, arTeamTokens, canonicalizeArNames, checkGenderAgreement, finalizeSlotText, isWomensStory, AR_NAME_FIXES };
+export { diagnoseSlotLlm, gradeSlotDiag, parseSlotLlm, validArabicText, arabicRatio, repairLegs, repairSlotLlm, slotLadder, postPickedItem, runSlot, pickFreshItem, searchKeenable, searchSerper, parseSerperDate, searchYoucom, parseYoucomSSE, mapYoucomResults, callLLM, llmLegs, loadBreakers, LLM_SLOT_PROMPT, LLM_REPAIR_PROMPT, LLM_SYSTEM_PROMPT_SPORTS, SLOT_LADDER_DEADLINE_MS, scoreSlotItem, hasConcreteFact, fnv1a, guardianArticlePhotoFromHtml, fetchGuardianArticlePhoto, upgradeGuardianPhotos, isGuardianItem, checkSlotFacts, slotSourceText, checkArabicTypos, extractMatchKey, extractMatchTeams, isMatchStory, loadPostedMatches, savePostedMatches, normArKey, normLatin, stripArTeamPrefix, arTeamTokens, canonicalizeArNames, checkGenderAgreement, finalizeSlotText, isWomensStory, AR_NAME_FIXES, extractScorerClaims, applyClaimVerdicts, crosscheckBreakingScorers, breakingLatinTeams, fmFindMatch, fmScorerCounts, fmTeamKey, arNameSkeleton, latinNameSkeleton, scorerNamesMatch };
