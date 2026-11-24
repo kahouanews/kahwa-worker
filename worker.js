@@ -1189,7 +1189,13 @@ const LLM_SLOT_PROMPT =
   // the gate is the enforcement, this only helps the LLM get it right
   // on the first try (and on re-picks).
   " إذا كان الخبر عن منافسة نسائية (للسيدات)، استخدم صيغ المؤنث للاعبات في العنوان والخلاصة: قائدة، قادت، سجلت، قدمت، لاعبة، نجمة. " +
-  "واسم لامين يامال يكتب «لامين يامال» لا «لامين جمال».";
+  "واسم لامين يامال يكتب «لامين يامال» لا «لامين جمال»." +
+  // 2026-11-24 (post 122114107827518080, Senegal/CAS): the model wrote
+  // "السنغال تُعيد لقب" — BACKWARDS (تُعيد = gives the title back).
+  // Restoration verbs + why-context + tense rules.
+  " إذا كان الخبر عن استعادة لقب أو بطولة أو كأس، استخدم «تستعيد» أو «أُعيد اللقب إلى» — ولا تكتب أبداً «تُعيد» أو «يعيد» أو «أعاد» أو «أعادت» عن الطرف الذي استعاد اللقب، فهي تعني أنه يرجعه لا أنه يستعيده. " +
+  "وإذا كان الخبر عن لقب سُحب ثم أُعيد، اذكر في الخلاصة السبب كاملاً: من سحب اللقب ومتى، ومن أعاده ومتى — فقط إن ذكرها الخبر حرفياً. " +
+  "ولا تكتب عن مباراة أو نهائي بصيغة المستقبل (ستقام، المقبلة، قبل المباراة، لضمان سير) إذا كان الخبر نفسه يذكر أن المباراة انتهت أو يذكر نتيجتها.";
 
 // Haya slot prompt (owner 2026-11-21, Arabic-first headlines): Haya Tech
 // headlines are Arabic first; the English technical term stays in
@@ -2406,6 +2412,9 @@ function gradeSlotDiag(diag) {
   if (r === "fact-check") return "C"; // invented number/date — re-pick, never repair
   if (r === "gender-check") return "C"; // 2026-11-23: headline/body gender mismatch — re-pick, never repair (the repair prompt preserves wording literally)
   if (r === "match-dup") return "C"; // already posted in the last 72 h — re-pick, never repair
+  if (r === "restoration-verb") return "C"; // 2026-11-24: reversed restoration verb (تُعيد for the regaining side) — re-pick, never repair
+  if (r === "restoration-context") return "C"; // 2026-11-24: restoration story without the why (who stripped it, who restored it, when) — re-pick, never repair
+  if (r === "stale-framing") return "C"; // 2026-11-24: future framing of an event the source says is over — re-pick, never repair
   return "C";
 }
 
@@ -2810,6 +2819,197 @@ function finalizeSlotText(headline, body, item) {
   return { headline: cH.text, body: cB.text, fixed, gender };
 }
 
+// 2026-11-24 (Sports posts 122114107827518080 + 122114102445518080,
+// 24 Nov 15:35 + 15:55 CET): two LLM-text defects the Arabic gate,
+// the fact check and the gender gate cannot see, because both are
+// about MEANING, not numbers or names:
+//   (1) RESTORATION VERB: the model wrote "السنغال تُعيد لقب كأس الأمم
+//       الأفريقية 2025" — BACKWARDS. تُعيد (form IV أَعَادَ) means to
+//       return/give something back; the truth was the opposite (CAS
+//       restored the title TO Senegal). Correct: "تستعيد" (to regain)
+//       or the passive "أُعيد اللقب إلى السنغال".
+//   (2) MISSING WHY: the body never said why the title was gone —
+//       Senegal won the final 1-0 in Jan 2026, CAF stripped the title
+//       in March and gave it to Morocco, CAS restored it today. A
+//       reader who does not know the saga cannot follow the post.
+//   (3) STALE FRAMING (15:55 post): a Moroccan FA complaint written
+//       as if the final has not happened yet ("ضمان سير المواجهة
+//       النهائية") ten months after the final.
+// All three are Grade C (re-pick, never repair): the repair prompt
+// preserves wording literally, so a repair would keep a reversed verb
+// and cannot add missing context (it may add no new facts) — same
+// doctrine as fact-check (23 Nov) and gender-check (23 Nov).
+// No deterministic REWRITE for the verb: "أعاد الاتحاد اللقب إلى
+// السنغال" is CORRECT usage of أعاد (someone returns something TO
+// someone), and "ريال مدريد يعيد لقب الدوري" is correct when the
+// team re-won it on the pitch — a blind تُعيد→تستعيد rewrite would
+// break both. Gate only, and only in a court/decision restoration
+// story, where the active verb implies the team did it.
+
+// Normalized Arabic word tokens of a text: tashkeel stripped, أ/إ/آ→ا،
+// ى→ي، ة→ه. Used by the restoration/staleness gates so تُعيد == تعيد
+// and إلى == الى. Each token maps to a small SET of candidate stems:
+// the token itself plus what remains after stripping one affix, then
+// another — because a prefix letter can also be a stem letter
+// ("لقب" starts with ل, so a strip loop would eat it into "قب").
+// Affixes tried: ال, and one of و/ف/ب/ل/ك. Returns {raw, stems}
+// where stems[i] is the candidate set for raw[i].
+function stemCandidates(w) {
+  const out = new Set([w]);
+  const strip1 = (s) => {
+    const r = [];
+    if (s.startsWith("ال")) r.push(s.slice(2));
+    if (s[0] && "وفبكل".includes(s[0])) r.push(s.slice(1));
+    return r;
+  };
+  for (const a of strip1(w)) {
+    out.add(a);
+    for (const b of strip1(a)) out.add(b);
+  }
+  return out;
+}
+function normArTokens(text) {
+  const norm = String(text || "")
+    .replace(/[\u064B-\u0652\u0670\u0640]/g, "")
+    .replace(/[أإآٱ]/g, "ا")
+    .replace(/ى/g, "ي")
+    .replace(/ة/g, "ه");
+  const raw = norm.split(/[^\u0600-\u06FF]+/).filter(Boolean);
+  return { raw, stems: raw.map(stemCandidates) };
+}
+// Does any candidate stem of token i belong to the set?
+function tokenIn(stems, i, set) {
+  for (const c of stems[i]) if (set.has(c)) return true;
+  return false;
+}
+// Union of all candidate stems in the text — for marker membership.
+function allStems(stems) {
+  const out = new Set();
+  for (const s of stems) for (const c of s) out.add(c);
+  return out;
+}
+
+// Restoration story? Headline/body about a title/cup being regained:
+// a regain verb (استعاد family, passive أُعيد, AND the active
+// تُعيد/يعيد/أعاد family — the active forms signal the topic even
+// though the verb gate judges them) + لقب/بطولة/كأس. Ordinary title
+// wins ("فازت السنغال باللقب") do not match — no regain verb.
+function isRestorationStory(headline, body) {
+  const { stems } = normArTokens((headline || "") + " " + (body || ""));
+  const set = allStems(stems);
+  // ة→ه makes استعادة == استعاده, so only the ه form is listed.
+  const verbs = ["استعاد", "يستعيد", "تستعيد", "استعادت", "استعاده", "اعيد", "اعيدت", "تعيد", "يعيد", "اعاد", "اعادت"];
+  const prizes = ["لقب", "بطوله", "كاس"];
+  return verbs.some((v) => set.has(v)) && prizes.some((p) => set.has(p));
+}
+
+// (1) Restoration-verb gate. Fires only in a court/decision
+// restoration story (محكمة/التحكيم/الاستئناف/الطاس in the text): an
+// ACTIVE أَعَادَ-family verb (تعيد/يعيد/اعاد/اعادت, incl. س- future)
+// with لقب/بطولة/كأس as its object, and NO recipient (إلى X / لـX)
+// after the noun, says the regaining side GIVES the title back —
+// the live Senegal headline. Correct forms never fire: استعاد family,
+// passive أُعيد + إلى, and أعاد WITH a recipient ("أعاد الاتحاد
+// اللقب إلى السنغال"). Returns {ok} or {ok:false, bad:["verb:<phrase>"]}.
+function checkRestorationVerbs(headline, body) {
+  const { raw, stems } = normArTokens((headline || "") + " " + (body || ""));
+  const set = allStems(stems);
+  const court = ["محكمه", "تحكيم", "استئناف", "طاس"].some((w) => set.has(w));
+  if (!court) return { ok: true };
+  const verbs = new Set(["تعيد", "يعيد", "اعاد", "اعادت"]);
+  const prizes = new Set(["لقب", "بطوله", "كاس"]);
+  const isVerb = (i) => { for (const c of stems[i]) if (verbs.has(c) || verbs.has(c.replace(/^س/, ""))) return true; return false; };
+  for (let i = 0; i < stems.length; i++) {
+    if (!isVerb(i)) continue;
+    for (let j = i + 1; j <= Math.min(i + 4, stems.length - 1); j++) {
+      if (!tokenIn(stems, j, prizes)) continue;
+      // Recipient after the noun? إلى X, or لـX (للسنغال، للمغرب…).
+      // "للمرة" also starts with ل — accepted: it reads as winning
+      // the title again, a legitimate on-pitch regain, not a court case.
+      let recipient = false;
+      for (let k = j + 1; k <= Math.min(j + 3, raw.length - 1); k++) {
+        if (raw[k] === "الي" || (raw[k].startsWith("ل") && raw[k].length > 2)) { recipient = true; break; }
+      }
+      if (!recipient) return { ok: false, bad: ["verb:" + raw.slice(i, j + 1).join(" ")] };
+      break; // noun found with a recipient — this verb is fine
+    }
+  }
+  return { ok: true };
+}
+
+// (2) Restoration-context gate ("why"). On a restoration story the
+// body must carry all three: a STRIP marker (the title was taken
+// away: سحب/جرّد/نزع/حرم/سلب/حجب/فقد/خسر + forms), a RESTORE marker
+// (who gave it back: محكمة/التحكيم/قرر/أعاد/استعاد/نقض/ألغى…), and
+// a TIME marker (a month name, اليوم/أمس, or شهر/أسبوع/عام). The
+// live post had the time ("بعد عشرة أشهر") and the restore marker
+// (محكمة التحكيم) but NO strip marker — a reader cannot follow it.
+// "when" is enforced here as a time token; any DATE in the output
+// stays honest via checkSlotFacts (it must appear in the source).
+function checkRestorationContext(headline, body) {
+  const { stems } = normArTokens((headline || "") + " " + (body || ""));
+  const set = allStems(stems);
+  const strip = ["سحب", "سحبت", "سحبها", "سحبه", "سحبوا", "جرد", "جردت", "جردها", "جرده", "نزع", "نزعت", "نزعها", "حرم", "حرمت", "سلب", "سلبت", "سلبها", "حجب", "حجبت", "فقد", "فقدت", "فقدها", "خسر", "خسرت"];
+  const restore = ["محكمه", "تحكيم", "قرر", "قررت", "اعاد", "اعادت", "اعيد", "اعيدت", "استعاد", "استعادت", "نقض", "نقضت", "الغي", "الغت"];
+  const time = ["يناير", "فبراير", "مارس", "ابريل", "مايو", "يونيو", "يوليو", "اغسطس", "سبتمبر", "اكتوبر", "نوفمبر", "ديسمبر", "اليوم", "امس", "اشهر", "شهر", "اسبوع", "عام", "سنه"];
+  const missing = [];
+  if (!strip.some((w) => set.has(w))) missing.push("no-strip");
+  if (!restore.some((w) => set.has(w))) missing.push("no-restore");
+  if (!time.some((w) => set.has(w))) missing.push("no-time");
+  return missing.length === 0 ? { ok: true } : { ok: false, bad: missing };
+}
+
+// (3) Stale-framing gate. Fires only when BOTH hold: the output
+// frames the FINAL in the future (ستقام/ستلعب/ستجري… + النهائي، or
+// "لضمان سير" + النهائي، or "النهائي المقبل") AND the source itself
+// proves the final is over (a score pair in the source, or a
+// past-result verb + النهائي). A future-year mention (2027+) means
+// the post is about a FUTURE edition — never stale. Known limit: a
+// preview source that mentions an old score pair can false-positive —
+// the cost is one re-pick, never a bad post.
+function checkStaleFraming(headline, body, item) {
+  const out = String((headline || "") + " " + (body || "")).replace(/[\u064B-\u0652\u0670\u0640]/g, "");
+  if (/(202[7-9]|20[3-9]\d)/.test(normDigitsStr(out))) return { ok: true };
+  const futureFinal =
+    /(ستقام|ستلعب|ستجري|ستنطلق|ستشهد|سيقام|سيلعب|سينطلق|لضمان سير|ضمان سير)[^\n]{0,40}(النهائي|النهائية)/.test(out) ||
+    /(النهائي|النهائية)[^\n]{0,40}(ستقام|ستلعب|ستجري|ستنطلق|ستشهد|سيقام|سيلعب|سينطلق|المقبل|مقبلة)/.test(out) ||
+    /(النهائي المقبل|نهائي مقبل)/.test(out);
+  if (!futureFinal) return { ok: true };
+  const src = cleanText(item?.title || "") + "\n" + slotSourceText(item || {});
+  const completed = scorePairsIn(src).length > 0 ||
+    (/(فاز|فازت|توج|توجت|انتهت|انتهى|حسم|حسمت)/.test(src) && /(النهائي|نهائي)/.test(src));
+  return completed ? { ok: false, bad: ["stale:final"] } : { ok: true };
+}
+
+// Decision-based restoration? The text signals the title was restored
+// by a decision, not re-won on the pitch: a court/appeal marker
+// (محكمة/التحكيم/الاستئناف/الطاس) or a strip verb (سحب/جرّد/نزع…).
+// An on-pitch regain ("ريال مدريد يعيد لقب الدوري" after winning the
+// final) has neither — the why-context gate does not apply to it.
+function isDecisionRestoration(headline, body) {
+  const { stems } = normArTokens((headline || "") + " " + (body || ""));
+  const set = allStems(stems);
+  const court = ["محكمه", "تحكيم", "استئناف", "طاس"].some((w) => set.has(w));
+  const stripVerb = ["سحب", "سحبت", "سحبها", "سحبه", "سحبوا", "جرد", "جردت", "جردها", "جرده", "نزع", "نزعت", "نزعها", "حرم", "حرمت", "سلب", "سلبت", "سلبها", "حجب", "حجبت", "فقد", "فقدت", "فقدها", "خسر", "خسرت"].some((w) => set.has(w));
+  return court || stripVerb;
+}
+
+// One call for the ladder: restoration verb, then (on a DECISION-based
+// restoration story) the why-context, then staleness. Returns {ok:true}
+// or {ok:false, reason, bad} with reason in restoration-verb |
+// restoration-context | stale-framing. Pure function — the ladder logs.
+function checkWriterMeaning(headline, body, item) {
+  const rv = checkRestorationVerbs(headline, body);
+  if (!rv.ok) return { ok: false, reason: "restoration-verb", bad: rv.bad };
+  if (isRestorationStory(headline, body) && isDecisionRestoration(headline, body)) {
+    const rc = checkRestorationContext(headline, body);
+    if (!rc.ok) return { ok: false, reason: "restoration-context", bad: rc.bad };
+  }
+  const sf = checkStaleFraming(headline, body, item);
+  if (!sf.ok) return { ok: false, reason: "stale-framing", bad: sf.bad };
+  return { ok: true };
+}
+
 // F2 repair prompt: rewrite the failed draft in pure simple Arabic,
 // keep all names/numbers/results literally; line 1 short Arabic
 // headline, blank line, 2-sentence body; no English.
@@ -2822,7 +3022,11 @@ const LLM_REPAIR_PROMPT =
   // 2026-11-23: keep the gender/name rules through a repair — the
   // repair preserves names literally, so a gender error would survive
   // it unless the prompt restates the rule.
-  " إذا كان الخبر عن منافسة نسائية (للسيدات)، حافظ على صيغ المؤنث للاعبات (قائدة، قادت، سجلت). واسم «لامين يامال» يبقى «لامين يامال».";
+  " إذا كان الخبر عن منافسة نسائية (للسيدات)، حافظ على صيغ المؤنث للاعبات (قائدة، قادت، سجلت). واسم «لامين يامال» يبقى «لامين يامال»." +
+  // 2026-11-24 (Senegal/CAS): keep the restoration rules through a
+  // repair — the repair preserves wording literally, so a reversed
+  // verb would survive it unless the prompt restates the rule.
+  " وإذا كان الخبر عن استعادة لقب، حافظ على «تستعيد» أو «أُعيد اللقب إلى» — ولا تكتب «تُعيد» أو «يعيد» أو «أعاد» عن الطرف الذي استعاد اللقب. ولا تكتب عن مباراة انتهت بصيغة المستقبل.";
 const SLOT_LADDER_DEADLINE_MS = 60000; // whole-slot LLM deadline, from ladder start
 const SLOT_LADDER_MAX_PICKS = 3; // 1 pick + 2 re-picks
 const SLOT_LADDER_MAX_REPAIRS = 2; // max repair attempts per slot
@@ -2928,6 +3132,16 @@ async function slotLadder(env, page, date, picked, seen, base, attempt, extraMat
       }
     }
     if (diag.ok) {
+      // 2026-11-24 (Senegal/CAS): restoration-verb + why-context +
+      // staleness gates. Grade C (re-pick, never repair) — same
+      // doctrine as fact/gender: the repair preserves wording literally.
+      const wm = checkWriterMeaning(diag.headline, diag.body, cur);
+      if (!wm.ok) {
+        log(wm.reason === "stale-framing" ? "slot_stale_fail" : "slot_restoration_fail", { ...base, pick: p + 1, bad: wm.bad.join(",").slice(0, 120) });
+        diag = { ...diag, ok: false, reason: wm.reason };
+      }
+    }
+    if (diag.ok) {
       const fc = checkSlotFacts(diag.headline, diag.body, cur);
       if (!fc.ok) {
         log("slot_fact_fail", { ...base, pick: p + 1, bad: fc.bad.join(",").slice(0, 120) });
@@ -2974,6 +3188,16 @@ async function slotLadder(env, page, date, picked, seen, base, attempt, extraMat
           } else {
             if (rfin.fixed.length) log("slot_name_fix", { ...base, pick: p + 1, fixed: rfin.fixed.join(","), repaired: true });
             rdiag = { ...rdiag, headline: rfin.headline, body: rfin.body };
+          }
+        }
+        // 2026-11-24 (Senegal/CAS): same restoration/staleness gates
+        // on the repaired text (the repair preserves wording literally,
+        // so a reversed verb or missing why in the draft survives it).
+        if (rdiag.ok) {
+          const rwm = checkWriterMeaning(rdiag.headline, rdiag.body, cur);
+          if (!rwm.ok) {
+            log(rwm.reason === "stale-framing" ? "slot_stale_fail" : "slot_restoration_fail", { ...base, pick: p + 1, bad: rwm.bad.join(",").slice(0, 120), repaired: true });
+            rdiag = { ...rdiag, ok: false, reason: rwm.reason };
           }
         }
         if (rdiag.ok) {
@@ -6198,6 +6422,8 @@ const LLM_SYSTEM_PROMPT_SPORTS =
   "(4) «رسمي» فقط إذا كان الخبر مؤكداً رسمياً. (5) من جملتين إلى ثلاث جمل قصيرة، 120–450 حرفاً. " +
   "(6) التاريخ: تاريخ المباراة هو التاريخ المذكور في نص الخبر نفسه — وليس تاريخ نشر الخبر. إذا لم يذكر النص تاريخ المباراة صراحةً، فلا تذكر أي تاريخ. " +
   "(7) الأهداف: لا تنسب للاعب أكثر من هدف إلا إذا ذكر النص صراحةً عدد أهدافه — الهدف الواحد مع تمريرة حاسمة ليس هدفين، والثنائية تعني هدفين للاعب نفسه. " +
+  "(8) الاستعادة: إذا كان الخبر عن لقب أو بطولة استُعيدت، اكتب «تستعيد» أو «أُعيد اللقب إلى» — ولا تكتب أبداً «تُعيد» أو «يعيد» أو «أعاد» أو «أعادت» عن الطرف الذي استعاد اللقب. واذكر من سحب اللقب ومتى ومن أعاده ومتى، فقط إن ذكرها النص حرفياً. " +
+  "(9) الزمن: لا تكتب عن مباراة أو نهائي بصيغة المستقبل (ستقام، المقبلة، قبل المباراة، لضمان سير) إذا كان النص نفسه يذكر أن المباراة انتهت أو يذكر نتيجتها. " +
   "لا عنوان ولا مقدمة ولا روابط. اكتب نص المنشور كاملاً — سيُنشر كما كتبته، دون عنوان المصدر. " +
   "لا تذكر إسرائيل أو الإمارات، ولا أي عملة من هذه: ILS AED.";
 
@@ -7417,4 +7643,4 @@ export default {
 // F2 test surface (2026-11-21): named exports for the node test harness
 // (test-f2-arabic-ladder.mjs) only. The Worker entrypoint is the default
 // export above; these add no runtime behaviour.
-export { diagnoseSlotLlm, gradeSlotDiag, parseSlotLlm, validArabicText, arabicRatio, repairLegs, repairSlotLlm, slotLadder, postPickedItem, runSlot, pickFreshItem, searchKeenable, searchSerper, parseSerperDate, searchYoucom, parseYoucomSSE, mapYoucomResults, callLLM, llmLegs, loadBreakers, LLM_SLOT_PROMPT, LLM_REPAIR_PROMPT, LLM_SYSTEM_PROMPT_SPORTS, SLOT_LADDER_DEADLINE_MS, scoreSlotItem, hasConcreteFact, fnv1a, guardianArticlePhotoFromHtml, fetchGuardianArticlePhoto, upgradeGuardianPhotos, isGuardianItem, checkSlotFacts, slotSourceText, checkArabicTypos, extractMatchKey, extractMatchTeams, isMatchStory, loadPostedMatches, savePostedMatches, normArKey, normLatin, stripArTeamPrefix, arTeamTokens, canonicalizeArNames, checkGenderAgreement, finalizeSlotText, isWomensStory, AR_NAME_FIXES, extractScorerClaims, applyClaimVerdicts, crosscheckBreakingScorers, breakingLatinTeams, fmFindMatch, fmScorerCounts, fmTeamKey, arNameSkeleton, latinNameSkeleton, scorerNamesMatch };
+export { diagnoseSlotLlm, gradeSlotDiag, parseSlotLlm, validArabicText, arabicRatio, repairLegs, repairSlotLlm, slotLadder, postPickedItem, runSlot, pickFreshItem, searchKeenable, searchSerper, parseSerperDate, searchYoucom, parseYoucomSSE, mapYoucomResults, callLLM, llmLegs, loadBreakers, LLM_SLOT_PROMPT, LLM_REPAIR_PROMPT, LLM_SYSTEM_PROMPT_SPORTS, SLOT_LADDER_DEADLINE_MS, scoreSlotItem, hasConcreteFact, fnv1a, guardianArticlePhotoFromHtml, fetchGuardianArticlePhoto, upgradeGuardianPhotos, isGuardianItem, checkSlotFacts, checkRestorationVerbs, checkRestorationContext, checkStaleFraming, checkWriterMeaning, isRestorationStory, isDecisionRestoration, normArTokens, slotSourceText, checkArabicTypos, extractMatchKey, extractMatchTeams, isMatchStory, loadPostedMatches, savePostedMatches, normArKey, normLatin, stripArTeamPrefix, arTeamTokens, canonicalizeArNames, checkGenderAgreement, finalizeSlotText, isWomensStory, AR_NAME_FIXES, extractScorerClaims, applyClaimVerdicts, crosscheckBreakingScorers, breakingLatinTeams, fmFindMatch, fmScorerCounts, fmTeamKey, arNameSkeleton, latinNameSkeleton, scorerNamesMatch };
