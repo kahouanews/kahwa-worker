@@ -2646,6 +2646,7 @@ function checkSlotFacts(headline, body, item) {
 // proven; never add a variant spelling (فيرتز/ويرتز are both fine).
 const AR_NAME_FIXES = [
   ["لامين جمال", "لامين يامال"], // PROVEN 2026-11-23, post 122113770801518080
+  ["محكمة التحقيق الرياضية", "محكمة التحكيم الرياضية"], // PROVEN 2026-11-24, post 122113760433518080 (AFCON 2025 / CAS): the model wrote "التحقيق" (investigation) for the Court of Arbitration for Sport — the court is "التحكيم" (arbitration). Full-phrase match only; bare "التحقيق" elsewhere is untouched.
 ];
 
 function escapeRegExp(s) {
@@ -6183,6 +6184,8 @@ const LLM_SYSTEM_PROMPT_SPORTS =
   "(2) أضف جملة سياق واحدة: ماذا يعني الخبر (للصدارة، للفريق، للاعب) أو ما الخطوة التالية (المباراة المقبلة، الموعد، القرار المنتظر). " +
   "(3) ابدأ بالخبر نفسه (من + ماذا)، لغة عربية فصحى بسيطة ومباشرة، بلا رأي وبلا مبالغة وبلا أسئلة وبلا دعوات وبلا روابط. " +
   "(4) «رسمي» فقط إذا كان الخبر مؤكداً رسمياً. (5) من جملتين إلى ثلاث جمل قصيرة، 120–450 حرفاً. " +
+  "(6) التاريخ: تاريخ المباراة هو التاريخ المذكور في نص الخبر نفسه — وليس تاريخ نشر الخبر. إذا لم يذكر النص تاريخ المباراة صراحةً، فلا تذكر أي تاريخ. " +
+  "(7) الأهداف: لا تنسب للاعب أكثر من هدف إلا إذا ذكر النص صراحةً عدد أهدافه — الهدف الواحد مع تمريرة حاسمة ليس هدفين، والثنائية تعني هدفين للاعب نفسه. " +
   "لا عنوان ولا مقدمة ولا روابط. اكتب نص المنشور كاملاً — سيُنشر كما كتبته، دون عنوان المصدر. " +
   "لا تذكر إسرائيل أو الإمارات، ولا أي عملة من هذه: ILS AED.";
 
@@ -6960,4 +6963,4 @@ export default {
 // F2 test surface (2026-11-21): named exports for the node test harness
 // (test-f2-arabic-ladder.mjs) only. The Worker entrypoint is the default
 // export above; these add no runtime behaviour.
-export { diagnoseSlotLlm, gradeSlotDiag, parseSlotLlm, validArabicText, arabicRatio, repairLegs, repairSlotLlm, slotLadder, postPickedItem, runSlot, pickFreshItem, searchKeenable, searchSerper, parseSerperDate, searchYoucom, parseYoucomSSE, mapYoucomResults, callLLM, llmLegs, loadBreakers, LLM_SLOT_PROMPT, LLM_REPAIR_PROMPT, SLOT_LADDER_DEADLINE_MS, scoreSlotItem, hasConcreteFact, fnv1a, guardianArticlePhotoFromHtml, fetchGuardianArticlePhoto, upgradeGuardianPhotos, isGuardianItem, checkSlotFacts, slotSourceText, checkArabicTypos, extractMatchKey, extractMatchTeams, isMatchStory, loadPostedMatches, savePostedMatches, normArKey, normLatin, stripArTeamPrefix, arTeamTokens, canonicalizeArNames, checkGenderAgreement, finalizeSlotText, isWomensStory, AR_NAME_FIXES };
+export { diagnoseSlotLlm, gradeSlotDiag, parseSlotLlm, validArabicText, arabicRatio, repairLegs, repairSlotLlm, slotLadder, postPickedItem, runSlot, pickFreshItem, searchKeenable, searchSerper, parseSerperDate, searchYoucom, parseYoucomSSE, mapYoucomResults, callLLM, llmLegs, loadBreakers, LLM_SLOT_PROMPT, LLM_REPAIR_PROMPT, LLM_SYSTEM_PROMPT_SPORTS, SLOT_LADDER_DEADLINE_MS, scoreSlotItem, hasConcreteFact, fnv1a, guardianArticlePhotoFromHtml, fetchGuardianArticlePhoto, upgradeGuardianPhotos, isGuardianItem, checkSlotFacts, slotSourceText, checkArabicTypos, extractMatchKey, extractMatchTeams, isMatchStory, loadPostedMatches, savePostedMatches, normArKey, normLatin, stripArTeamPrefix, arTeamTokens, canonicalizeArNames, checkGenderAgreement, finalizeSlotText, isWomensStory, AR_NAME_FIXES };
