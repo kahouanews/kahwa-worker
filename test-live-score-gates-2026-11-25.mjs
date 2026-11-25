@@ -137,9 +137,13 @@ check("claims: unknown teams -> 0 claims (fail open)", extractScoreClaims("تع�
 // ---------- (3) the PR #74 gap, reproduced on main ----------
 // Main has no #74 gates at all; the gap-proof showed #74's freshness
 // gate passes this post with a fresh source too (age-only, <=15 min).
+// Rebase 2026-11-26: nowMs is pinned to POST_TIME so "fresh source" is
+// deterministic. Without it the call uses wall-clock Date.now() and
+// #74's 15-min freshness gate (correctly) rejects this 25-Nov post
+// whenever the suite runs >15 min after POST_TIME.
 {
   const freshItem = { ...DUMMY_ITEM, pubDate: new Date(POST_TIME - 5 * 60000).toISOString() };
-  check("GAP: checkWriterMeaning PASSES verbatim post, fresh source", checkWriterMeaning(GORDON_H, GORDON_B, freshItem).ok === true);
+  check("GAP: checkWriterMeaning PASSES verbatim post, fresh source", checkWriterMeaning(GORDON_H, GORDON_B, freshItem, POST_TIME).ok === true);
   check("GAP: checkSlotFacts PASSES verbatim post, fresh source", checkSlotFacts(GORDON_H, GORDON_B, freshItem).ok === true);
   check("GAP: checkGoallessContradiction PASSES verbatim post", checkGoallessContradiction(GORDON_H, GORDON_B, freshItem).ok === true);
 }

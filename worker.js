@@ -1204,7 +1204,15 @@ const LLM_SLOT_PROMPT =
   " وإذا كان الخبر عن منتخب وطني، اذكر اسم بلده صراحةً في العنوان أو الخلاصة (مثل «المنتخب السنغالي»)، ولا تكتب «المنتخب الوطني» وحده إلا إذا كان الخبر عن المنتخب الجزائري. " +
   "وإذا كان الخبر عن منافسة نسائية، اذكر «للسيدات» صراحةً في العنوان أو الخلاصة. " +
   "ولا تخلط لقطة قديمة من مباراة (مثل التعادل السلبي بعد 75 دقيقة) مع هدف أحدث في نفس المباراة — إذا ذُكر هدف في المباراة فلا تكتب أن التعادل السلبي سيطر عليها. " +
-  "ولا تنسب واقعة إلى ما قبل المباراة النهائية إلا إذا ذكر الخبر صراحةً أنها وقعت قبلها؛ وإذا ذكر الخبر تاريخ الواقعة فاذكره كما هو.";
+  "ولا تنسب واقعة إلى ما قبل المباراة النهائية إلا إذا ذكر الخبر صراحةً أنها وقعت قبلها؛ وإذا ذكر الخبر تاريخ الواقعة فاذكره كما هو." +
+  // 2026-11-25 (Sports posts 122114317233518080 + 122114400597518080
+  // + 122114395185518080 + 122114354751518080): temporal grounding —
+  // the gates enforce these; this only helps the LLM get it right
+  // on the first try (and on re-picks).
+  " وإذا ذكرت شهراً بلا يوم فليكن شهر النشر الحالي أو الشهر الذي قبله فقط (مثل «في نوفمبر الجاري» أو «في أكتوبر الماضي»)، ولا تنسب حدثاً إلى شهر أقدم دون سنة أو يوم. " +
+  "ولا تكتب «النتائج الحالية» إلا إذا كان الخبر نفسه حديثاً، ولا تذكر نتائج حالية من خبر قديم. " +
+  "وإذا كان العنوان عن الوضع الحالي للاعب (مثل «وضعيته الحالية») فاذكر وضعه الحالي في الخلاصة: أين يلعب الآن، وهل هو أساسي أم مستبعد، وأرقامه هذا الموسم. " +
+  "ولا تكتب «نصف طائرة» إلا إذا ذكر الخبر صراحةً أنها نصف طائرة (half-volley) — والتسديدة الطائرة الكاملة هي «تسديدة طائرة» لا «نصف طائرة».";
 
 // Haya slot prompt (owner 2026-11-21, Arabic-first headlines): Haya Tech
 // headlines are Arabic first; the English technical term stays in
@@ -1738,6 +1746,19 @@ async function callLLM(env, item, opts = {}) {
 // x-ratelimit-remaining-requests header is 0 (the day's request
 // budget is spent — retrying today is pointless); a plain 429 is
 // an RPM/TPM hit and the leg stays eligible after backoff.
+  // (5) Writer user message (fix 2026-11-25): the writer's user
+  // message carried NO date at all — no pubDate, no today — so the
+  // model conflated the source's two dates (Ronaldinho: Sept 2015 vs
+  // 15 Nov 2026) and the "dates literally in the source" rule blessed
+  // the wrong month. The message now carries the item's publish date
+  // and today's date (UTC) whenever a pubDate exists; items without
+  // one (repair drafts) get the byte-identical old message.
+  function writerUserMessage(item) {
+    const base = `العنوان: ${item.title}\nالنص: ${slotSourceText(item)}\nالمصدر: ${item.sourceName}`;
+    if (!item.pubDate) return base;
+    return base + `\nتاريخ نشر الخبر: ${item.pubDate}\nتاريخ اليوم: ${new Date().toISOString().slice(0, 10)}`;
+  }
+
 async function callOpenAIChat(env, endpoint, apiKey, model, item, reasoning, systemPrompt, bannedCheck, maxTokens) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), LLM_TIMEOUT_MS);
@@ -1754,7 +1775,7 @@ async function callOpenAIChat(env, endpoint, apiKey, model, item, reasoning, sys
         model,
         messages: [
           { role: "system", content: systemPrompt || LLM_SYSTEM_PROMPT },
-          { role: "user", content: `العنوان: ${item.title}\nالنص: ${slotSourceText(item)}\nالمصدر: ${item.sourceName}` },
+          { role: "user", content: writerUserMessage(item) },
         ],
         max_tokens: maxTokens || 150,
         temperature: 0.3,
@@ -1829,7 +1850,7 @@ async function callGemini(env, apiKey, model, item, systemPrompt, bannedCheck) {
       signal: ctrl.signal,
       headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
       body: JSON.stringify({
-        contents: [{ parts: [{ text: `${systemPrompt || LLM_SYSTEM_PROMPT}\n\nالعنوان: ${item.title}\nالنص: ${slotSourceText(item)}\nالمصدر: ${item.sourceName}` }] }],
+        contents: [{ parts: [{ text: `${systemPrompt || LLM_SYSTEM_PROMPT}\n\n${writerUserMessage(item)}` }] }],
         generationConfig: { maxOutputTokens: 150, temperature: 0.3 },
       }),
     });
@@ -1876,7 +1897,7 @@ async function callWorkersAI(env, model, item, fallbacks, systemPrompt, bannedCh
       const out = await env.AI.run(m, {
         messages: [
           { role: "system", content: systemPrompt || LLM_SYSTEM_PROMPT },
-          { role: "user", content: `العنوان: ${item.title}\nالنص: ${slotSourceText(item)}\nالمصدر: ${item.sourceName}` },
+          { role: "user", content: writerUserMessage(item) },
         ],
         max_tokens: 150,
       });
@@ -2473,6 +2494,8 @@ function gradeSlotDiag(diag) {
   if (r === "result-finality") return "C"; // 2026-11-25: unfinished match presented as a finished result — re-pick, never repair
   if (r === "fixture-pairing") return "C"; // 2026-11-25: named pairing is no real fixture that day — re-pick, never repair
   if (r === "womens-qualifier") return "C"; // 2026-11-25: women's story without "للسيدات" — re-pick, never repair
+  if (r === "stale-current-scores") return "C"; // 2026-11-25: "current results" from a >15-min-old source — re-pick, never repair
+  if (r === "headline-body-current") return "C"; // 2026-11-25: headline promises the present, body is history only — re-pick, never repair
   return "C";
 }
 
@@ -2601,6 +2624,68 @@ function dateMentionsIn(t) {
   while ((m = re3.exec(s))) out.push({ day: AR_WORD_NUMS[m[1]], month: AR_MONTHS[m[2]], start: m.index, end: m.index + m[0].length });
   return out;
 }
+// Bare-month mentions (fix 2026-11-25, Sports post 122114317233518080):
+// Ronaldinho "لعب مع رافينا في سبتمبر الماضي" — WRONG. Ravenna–Forlì
+// was Sunday 15 Nov 2026 (2-0, 45 min); September 2015 was his last
+// match BEFORE the return. dateMentionsIn only sees day+month ("22
+// نوفمبر"), so a BARE month was invisible to the pubDate check — and
+// the prompt rule "mention only dates literally in the source" blessed
+// the wrong month, since "September" IS literally in the source (the
+// 2015 match). Rule, MARKER-CARRYING mentions only: "الماضي"/
+// "الماضية" must equal the month before publication; "الجاري"/
+// "الحالي" (and their feminine forms) must equal the publication
+// month. Year-qualified ("سبتمبر 2015") is an explicit historical
+// reference — exempt. "الشهر الماضي" with no name is already
+// consistent — nothing to check. Missing/unparseable pubDate → pass
+// (fail-open, like the existing date check). "منذ <month>" is exempt:
+// it anchors a span starting in that month, not a point in it.
+// NARROWED FROM THE FIRST DRAFT (25 Nov, before shipping): a bare
+// month with NO marker is fail-open, NOT checked against the pub
+// month — the no-marker reading is genuinely ambiguous and two live
+// fixtures prove it: the PR #72 GOOD text "سحب الكاف اللقب في مارس"
+// (March 2026, published 24 Nov 2026) and the Diallo post "المقررة
+// في شهر مارس" (the March 2027 FIFA election, published 24 Nov 2026).
+// Enforcing pub-month on unmarked months would re-pick both good
+// posts. A writer that wants an unmarked bare month checked must add
+// a marker, a year, or a day ("في مارس 2026", "في 15 مارس").
+const normTemporalAr = (s) => String(s || "").replace(/[\u064B-\u0652\u0670\u0640]/g, "").replace(/[أإآٱ]/g, "ا").replace(/ى/g, "ي");
+function bareMonthsIn(t) {
+  // -> [{month, name, start, end, past}] for a month name with no day
+  // number and no year nearby AND a temporal marker (الماضي/الجاري/
+  // الحالي…). Hamza-normalised so "ابريل" matches "أبريل"; tashkeel
+  // stripped. Day-qualified ("15 سبتمبر", "15 من سبتمبر") is
+  // dateMentionsIn's territory — skipped here.
+  const s = normTemporalAr(t);
+  const names = Object.keys(AR_MONTHS).map((n) => normTemporalAr(n));
+  const byName = new Map(names.map((n, i) => [n, AR_MONTHS[Object.keys(AR_MONTHS)[i]]]));
+  const re = new RegExp(`(?<![\\p{L}])(${names.join("|")})(?![\\p{L}])`, "gu");
+  const out = [];
+  let m;
+  while ((m = re.exec(s))) {
+    const name = m[1], start = m.index, end = m.index + m[0].length;
+    const before = s.slice(Math.max(0, start - 10), start);
+    if (/\d{1,2}\s+(من\s+)?$/.test(before)) continue; // day-qualified
+    if (/منذ\s*$/.test(before)) continue; // span start, not a point
+    const after = s.slice(end, end + 20);
+    if (/\b(19|20)\d{2}\b/.test(after)) continue; // year-qualified
+    const marker = after.match(/الماضي|الماضية|الجاري|الجارية|الحالي|الحالية|المقبل|القادم/);
+    if (!marker) continue; // no temporal marker — genuinely ambiguous (March 2026 strip / March 2027 election), fail open
+    if (/المقبل|القادم/.test(marker[0])) continue; // future month — fail open
+    out.push({ month: byName.get(name), name, start, end, past: /الماضي|الماضية/.test(marker[0]) });
+  }
+  return out;
+}
+function checkBareMonths(headline, body, item) {
+  const pub = Date.parse(item?.pubDate || "");
+  if (Number.isNaN(pub)) return { ok: true };
+  const d = new Date(pub);
+  const cur = d.getUTCMonth() + 1, prev = cur === 1 ? 12 : cur - 1;
+  const bad = [];
+  for (const bm of bareMonthsIn((headline || "") + " " + (body || ""))) {
+    if (bm.month !== (bm.past ? prev : cur)) bad.push(`bare-month:${bm.month}`);
+  }
+  return bad.length === 0 ? { ok: true } : { ok: false, bad: [...new Set(bad)] };
+}
 // 2026-11-23 (sports audit, item 2): deterministic Arabic-typo guard.
 // Two mechanisms produce these corruptions in LLM Arabic output:
 //  (a) BPE token-boundary gluing — frequency-driven subword merges ignore
@@ -2654,6 +2739,8 @@ function checkSlotFacts(headline, body, item) {
   for (const w of checkArabicTypos(out)) bad.push("typo:" + w); // 2026-11-23 (item 2): a typo is a fact fail — Grade C (re-pick, never repair) on Sports, skip on News/Haya
   const pd = checkPointsDeduction(headline, body, item); // 2026-11-25 (post 122114119707518080): "خصم نقطتين" for a 3-point deduction — the dual form escapes the number-word check and numbers <= 2 are exempt
   if (!pd.ok) bad.push(...pd.bad);
+  const tt = checkTechnicalTermGrounding(headline, body, item); // 2026-11-25 (post 122114354751518080): "نصف طائرة" for a full volley — narrow grounding check, same pattern as AR_TYPO_DENY
+  if (!tt.ok) bad.push(...tt.bad);
   const pairs = scorePairsIn(out);
   const dates = dateMentionsIn(out);
   const covered = [...pairs, ...dates].map((x) => [x.start, x.end]);
@@ -2687,6 +2774,8 @@ function checkSlotFacts(headline, body, item) {
       if (!ok) bad.push(`date:${dm.day}${dm.month ? "/" + dm.month : ""}`);
     }
   }
+  const bm = checkBareMonths(headline, body, item); // 2026-11-25 (post 122114317233518080): bare "سبتمبر الماضي" — invisible to the day+month check above
+  if (!bm.ok) bad.push(...bm.bad);
   return bad.length === 0 ? { ok: true } : { ok: false, bad };
 }
 
@@ -3453,14 +3542,82 @@ function checkGoallessContradiction(headline, body, item) {
   return { ok: true };
 }
 
+// Current-scores freshness (fix 2026-11-25, Sports post 122114400597518080):
+// "تشير النتائج الحالية إلى تقدم برشلونة على صباح بهدف مقابل لا شيء،
+// وتعادل سلافيا براغ مع فياريال بدون أهداف" — STALE. At post time
+// (20:05 CET) the live scores were Sabah 0–4 Barcelona (goals 31'/51'/
+// 55'/60') and Slavia–Villarreal 0–1; the writer presented HT scores
+// as "current". A "current results" claim is only as fresh as its
+// source: when the body frames scores as current AND the source item
+// is older than 15 minutes at post time, the scores cannot be trusted
+// as current. Fires ONLY on "النتائج الحالية"/"النتائج حتى الآن" + at
+// least one score (a digit pair, or a worded score phrase — the live
+// post's scores were worded, not digitised) + pubDate > 15 min old.
+// Missing/unparseable pubDate → pass (fail-open). Grade C (re-pick,
+// never repair). nowMs is an optional post-time override (tests);
+// production callers omit it and the gate uses Date.now().
+const WORDED_SCORE_RE = /(بهدف مقابل|بهدفين مقابل|بثلاثة أهداف مقابل|بدون أهداف|دون أهداف|تعادل سلبي|التعادل السلبي|بهدف نظيف|بهدفين نظيفين)/;
+function checkCurrentScoresFreshness(headline, body, item, nowMs) {
+  const text = (headline || "") + " " + (body || "");
+  if (!/النتائج الحالية|النتائج حتى الآن/.test(text)) return { ok: true };
+  if (scorePairsIn(text).length === 0 && !WORDED_SCORE_RE.test(text)) return { ok: true };
+  const pub = Date.parse(item?.pubDate || "");
+  if (Number.isNaN(pub)) return { ok: true };
+  const now = nowMs || Date.now();
+  if (now - pub > 15 * 60 * 1000) return { ok: false, bad: ["stale:current-scores"] };
+  return { ok: true };
+}
+
+// Headline–body current-situation coverage (fix 2026-11-25, Sports post
+// 122114395185518080): the headline promised Garnacho's CURRENT
+// situation at Aston Villa; the body was history only (Nov 2023, May
+// 2024) — the verified current facts (season-long loan from Chelsea,
+// frozen out, 95 min in 7 apps, left out of the UCL squad vs
+// Galatasaray 24 Nov) were nowhere in it. When the headline promises
+// the present ("الحالية", "وضعيته"), the body must carry at least one
+// current-status marker. Matching is token-based (whole word, or the
+// word starting with the marker, after ال/prefix stripping) so "تأخر"
+// does not match "آخر". Known false-positive risk: a body that states
+// the present in words outside the marker list fails and costs one
+// re-pick — never a bad post. Grade C (re-pick, never repair).
+const CURRENT_STATUS_WORDS = ["حاليا", "الان", "منذ", "اخر", "يلعب", "يجلس", "مستبعد", "مجمد", "يعاني", "يتدرب"];
+const CURRENT_STATUS_PHRASES = ["هذا الموسم"];
+function checkCurrentSituationCoverage(headline, body) {
+  const h = normTemporalAr(headline || "");
+  if (!/الحالية|وضعيته/.test(h)) return { ok: true };
+  const text = normTemporalAr(body || "");
+  if (CURRENT_STATUS_PHRASES.some((p) => text.includes(p))) return { ok: true };
+  const words = text.split(/[^\u0600-\u06FF]+/).filter(Boolean).map(stripArPrefix);
+  const hit = words.some((w) => CURRENT_STATUS_WORDS.some((m) => w === m || w.startsWith(m)));
+  return hit ? { ok: true } : { ok: false, bad: ["headline-body-current"] };
+}
+
+// Technical-term grounding (fix 2026-11-25, Sports post 122114354751518080):
+// Bellingham's 60' goal was a full VOLLEY (FotMob "stunning 60th-minute
+// volley", Al Jazeera "flicked it up and then sliced a stunning volley");
+// the post wrote "تسديدة نصف طائرة" (half-volley). Narrow check in the
+// fact-check path, same pattern as AR_TYPO_DENY: "نصف طائرة" in the
+// output must be grounded in the source ("half-volley"/"half volley"
+// or Arabic "نصف طائرة"). A genuine half-volley story passes.
+// Grade C (re-pick, never repair) via the fact-check path.
+function checkTechnicalTermGrounding(headline, body, item) {
+  const out = normTemporalAr((headline || "") + " " + (body || ""));
+  if (!out.includes("نصف طائرة")) return { ok: true };
+  const src = normTemporalAr((item?.title || "") + "\n" + slotSourceText(item || {})).toLowerCase();
+  if (src.includes("half-volley") || src.includes("half volley") || src.includes("halfvolley") || src.includes("نصف طائرة")) return { ok: true };
+  return { ok: false, bad: ["term:نصف-طائرة"] };
+}
+
 // One call for the ladder: restoration verb, then (on a DECISION-based
 // restoration story) the why-context, then national-team country,
-// women's qualifier, goalless contradiction, then staleness.
-// Returns {ok:true} or {ok:false, reason, bad} with reason in
+// women's qualifier, goalless contradiction, then staleness, then
+// current-scores freshness, then headline–body current-situation
+// coverage. Returns {ok:true} or {ok:false, reason, bad} with reason in
 // restoration-verb | restoration-context | national-team-country |
-// womens-qualifier | goalless-contradiction | stale-framing. Pure
-// function — the ladder logs.
-function checkWriterMeaning(headline, body, item) {
+// womens-qualifier | goalless-contradiction | stale-framing |
+// stale-current-scores | headline-body-current. Pure function — the
+// ladder logs.
+function checkWriterMeaning(headline, body, item, nowMs) {
   const rv = checkRestorationVerbs(headline, body);
   if (!rv.ok) return { ok: false, reason: "restoration-verb", bad: rv.bad };
   if (isRestorationStory(headline, body) && isDecisionRestoration(headline, body)) {
@@ -3479,6 +3636,10 @@ function checkWriterMeaning(headline, body, item) {
   if (!gc.ok) return { ok: false, reason: "goalless-contradiction", bad: gc.bad };
   const sf = checkStaleFraming(headline, body, item);
   if (!sf.ok) return { ok: false, reason: "stale-framing", bad: sf.bad };
+  const cs = checkCurrentScoresFreshness(headline, body, item, nowMs);
+  if (!cs.ok) return { ok: false, reason: "stale-current-scores", bad: cs.bad };
+  const cc = checkCurrentSituationCoverage(headline, body);
+  if (!cc.ok) return { ok: false, reason: "headline-body-current", bad: cc.bad };
   return { ok: true };
 }
 
@@ -3500,6 +3661,8 @@ function checkBreakingText(body, item) {
   if (!wm.ok) return wm;
   const pd = checkPointsDeduction("", body, item);
   if (!pd.ok) return { ok: false, reason: "fact-check", bad: pd.bad };
+  const tt = checkTechnicalTermGrounding("", body, item);
+  if (!tt.ok) return { ok: false, reason: "fact-check", bad: tt.bad };
   return { ok: true };
 }
 
@@ -3632,7 +3795,7 @@ async function slotLadder(env, page, date, picked, seen, base, attempt, extraMat
       // doctrine as fact/gender: the repair preserves wording literally.
       const wm = checkWriterMeaning(diag.headline, diag.body, cur);
       if (!wm.ok) {
-        log(wm.reason === "stale-framing" ? "slot_stale_fail" : "slot_restoration_fail", { ...base, pick: p + 1, bad: wm.bad.join(",").slice(0, 120) });
+        log(wm.reason === "stale-framing" || wm.reason === "stale-current-scores" ? "slot_stale_fail" : wm.reason === "headline-body-current" ? "slot_current_fail" : "slot_restoration_fail", { ...base, pick: p + 1, bad: wm.bad.join(",").slice(0, 120) });
         diag = { ...diag, ok: false, reason: wm.reason };
       }
     }
@@ -3704,7 +3867,7 @@ async function slotLadder(env, page, date, picked, seen, base, attempt, extraMat
         if (rdiag.ok) {
           const rwm = checkWriterMeaning(rdiag.headline, rdiag.body, cur);
           if (!rwm.ok) {
-            log(rwm.reason === "stale-framing" ? "slot_stale_fail" : "slot_restoration_fail", { ...base, pick: p + 1, bad: rwm.bad.join(",").slice(0, 120), repaired: true });
+            log(rwm.reason === "stale-framing" || rwm.reason === "stale-current-scores" ? "slot_stale_fail" : rwm.reason === "headline-body-current" ? "slot_current_fail" : "slot_restoration_fail", { ...base, pick: p + 1, bad: rwm.bad.join(",").slice(0, 120), repaired: true });
             rdiag = { ...rdiag, ok: false, reason: rwm.reason };
           }
         }
@@ -6968,6 +7131,10 @@ const LLM_SYSTEM_PROMPT_SPORTS =
   "(10) المنتخب الوطني: إذا كان الخبر عن منتخب وطني فاذكر اسم بلده صراحةً (مثل «المنتخب السنغالي»)، ولا تكتب «المنتخب الوطني» وحده إلا إذا كان الخبر عن المنتخب الجزائري. وإذا كان الخبر عن منافسة نسائية فاذكر «للسيدات» صراحةً. " +
   "(11) التعادل السلبي: لا تخلط لقطة قديمة من مباراة (مثل التعادل السلبي بعد 75 دقيقة) مع هدف أحدث في نفس المباراة — إذا ذُكر هدف في المباراة فلا تكتب أن التعادل السلبي سيطر عليها. " +
   "(12) توقيت الواقعة: لا تنسب واقعة إلى ما قبل المباراة النهائية إلا إذا ذكر النص صراحةً أنها وقعت قبلها؛ وإذا ذكر النص تاريخ الواقعة فاذكره كما هو. " +
+  // 2026-11-25 (Sports posts 122114317233518080 + 122114354751518080):
+  // (13) bare month + technical terms — the breaking path gates the
+  // term (checkBreakingText); the prompt is the first-try help.
+  "(13) الزمن والمصطلحات: إذا ذكرت شهراً بلا يوم فليكن شهر النشر الحالي أو الشهر الذي قبله فقط؛ ولا تكتب «نصف طائرة» إلا إذا ذكر النص صراحةً أنها نصف طائرة (half-volley) — والتسديدة الطائرة الكاملة هي «تسديدة طائرة». " +
   "لا عنوان ولا مقدمة ولا روابط. اكتب نص المنشور كاملاً — سيُنشر كما كتبته، دون عنوان المصدر. " +
   "لا تذكر إسرائيل أو الإمارات، ولا أي عملة من هذه: ILS AED.";
 
@@ -8436,4 +8603,4 @@ export default {
 // F2 test surface (2026-11-21): named exports for the node test harness
 // (test-f2-arabic-ladder.mjs) only. The Worker entrypoint is the default
 // export above; these add no runtime behaviour.
-export { diagnoseSlotLlm, gradeSlotDiag, parseSlotLlm, validArabicText, arabicRatio, repairLegs, repairSlotLlm, slotLadder, postPickedItem, runSlot, pickFreshItem, searchKeenable, searchSerper, parseSerperDate, searchYoucom, parseYoucomSSE, mapYoucomResults, callLLM, llmLegs, loadBreakers, LLM_SLOT_PROMPT, LLM_REPAIR_PROMPT, LLM_SYSTEM_PROMPT_SPORTS, SLOT_LADDER_DEADLINE_MS, scoreSlotItem, hasConcreteFact, fnv1a, guardianArticlePhotoFromHtml, fetchGuardianArticlePhoto, upgradeGuardianPhotos, isGuardianItem, checkSlotFacts, checkRestorationVerbs, checkRestorationContext, checkStaleFraming, checkWriterMeaning, isRestorationStory, isDecisionRestoration, normArTokens, slotSourceText, checkArabicTypos, extractMatchKey, extractMatchTeams, isMatchStory, loadPostedMatches, savePostedMatches, normArKey, normLatin, stripArTeamPrefix, arTeamTokens, canonicalizeArNames, checkGenderAgreement, finalizeSlotText, isWomensStory, AR_NAME_FIXES, extractScorerClaims, applyClaimVerdicts, crosscheckBreakingScorers, breakingLatinTeams, fmFindMatch, fmScorerCounts, fmTeamKey, arNameSkeleton, latinNameSkeleton, scorerNamesMatch, foreignScriptLetters, checkScriptPurity, correctNearMissTeamNames, editDistIsOne, checkNationalTeamCountry, detectSourceCountries, checkWomensQualifier, checkGoallessContradiction, checkPointsDeduction, checkBreakingText, checkLiveMatchFacts, extractScoreClaims, wordedScoreIn, liveGoalsCount, fmFindMatchEntry, fmHalfTimeScore };
+export { diagnoseSlotLlm, gradeSlotDiag, parseSlotLlm, validArabicText, arabicRatio, repairLegs, repairSlotLlm, slotLadder, postPickedItem, runSlot, pickFreshItem, searchKeenable, searchSerper, parseSerperDate, searchYoucom, parseYoucomSSE, mapYoucomResults, callLLM, llmLegs, loadBreakers, LLM_SLOT_PROMPT, LLM_REPAIR_PROMPT, LLM_SYSTEM_PROMPT_SPORTS, SLOT_LADDER_DEADLINE_MS, scoreSlotItem, hasConcreteFact, fnv1a, guardianArticlePhotoFromHtml, fetchGuardianArticlePhoto, upgradeGuardianPhotos, isGuardianItem, checkSlotFacts, checkRestorationVerbs, checkRestorationContext, checkStaleFraming, checkWriterMeaning, isRestorationStory, isDecisionRestoration, normArTokens, slotSourceText, checkArabicTypos, extractMatchKey, extractMatchTeams, isMatchStory, loadPostedMatches, savePostedMatches, normArKey, normLatin, stripArTeamPrefix, arTeamTokens, canonicalizeArNames, checkGenderAgreement, finalizeSlotText, isWomensStory, AR_NAME_FIXES, extractScorerClaims, applyClaimVerdicts, crosscheckBreakingScorers, breakingLatinTeams, fmFindMatch, fmScorerCounts, fmTeamKey, arNameSkeleton, latinNameSkeleton, scorerNamesMatch, foreignScriptLetters, checkScriptPurity, correctNearMissTeamNames, editDistIsOne, checkNationalTeamCountry, detectSourceCountries, checkWomensQualifier, checkGoallessContradiction, checkPointsDeduction, checkBreakingText, checkLiveMatchFacts, extractScoreClaims, wordedScoreIn, liveGoalsCount, fmFindMatchEntry, fmHalfTimeScore, checkBareMonths, checkCurrentScoresFreshness, checkCurrentSituationCoverage, checkTechnicalTermGrounding, writerUserMessage };
