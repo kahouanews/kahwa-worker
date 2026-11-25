@@ -2469,6 +2469,9 @@ function gradeSlotDiag(diag) {
   if (r === "script-purity") return "C"; // 2026-11-25: garbled foreign-script letters — re-pick, never repair (the repair preserves names literally)
   if (r === "national-team-country") return "C"; // 2026-11-25: bare "المنتخب الوطني" for a non-Algerian team — re-pick, never repair
   if (r === "goalless-contradiction") return "C"; // 2026-11-25: stale 0-0 line contradicting a goal in the same post — re-pick, never repair
+  if (r === "live-score") return "C"; // 2026-11-25: claimed score contradicted by FotMob live/final — re-pick, never repair
+  if (r === "result-finality") return "C"; // 2026-11-25: unfinished match presented as a finished result — re-pick, never repair
+  if (r === "fixture-pairing") return "C"; // 2026-11-25: named pairing is no real fixture that day — re-pick, never repair
   if (r === "womens-qualifier") return "C"; // 2026-11-25: women's story without "للسيدات" — re-pick, never repair
   return "C";
 }
@@ -3639,18 +3642,29 @@ async function slotLadder(env, page, date, picked, seen, base, attempt, extraMat
         log("slot_fact_fail", { ...base, pick: p + 1, bad: fc.bad.join(",").slice(0, 120) });
         diag = { ...diag, ok: false, reason: "fact-check" };
       } else {
-        // MATCH-DEDUP post-time check (2026-11-23): the Arabic text's
-        // pair. Catches the roundup case (feed item was a multi-match
-        // article, so the pick-time check saw no pair) and any
-        // pick-time miss. A hit is Grade C -> re-pick below.
-        const mk = extractMatchKey(diag.headline + "\n" + diag.body, "ar");
-        if (mk) {
-          acceptedMatchKey = mk;
-          if (matchKeySet.has(mk) || rejectedMatchKeys.has(mk)) {
-            log("slot_match_dup", { ...base, pick: p + 1, key: mk });
-            rejectedMatchKeys.add(mk);
-            acceptedMatchKey = null;
-            diag = { ...diag, ok: false, reason: "match-dup" };
+        // 2026-11-25 (Gordon live-score incident): verify any score /
+        // fixture claim against FotMob live data BEFORE the match-dedup
+        // accept. A stale 1-0 presented as "current", or an unfinished
+        // match presented as a finished result, is Grade C (re-pick,
+        // never repair). Fetch failure fails OPEN (post as-is, logged).
+        const live = await checkLiveMatchFacts(env, diag.headline, diag.body, cur, Date.now(), base);
+        if (!live.ok) {
+          log(live.reason === "fixture-pairing" ? "slot_fixture_fail" : "slot_live_score_fail", { ...base, pick: p + 1, bad: (live.bad || []).join(",").slice(0, 120) });
+          diag = { ...diag, ok: false, reason: live.reason };
+        } else {
+          // MATCH-DEDUP post-time check (2026-11-23): the Arabic text's
+          // pair. Catches the roundup case (feed item was a multi-match
+          // article, so the pick-time check saw no pair) and any
+          // pick-time miss. A hit is Grade C -> re-pick below.
+          const mk = extractMatchKey(diag.headline + "\n" + diag.body, "ar");
+          if (mk) {
+            acceptedMatchKey = mk;
+            if (matchKeySet.has(mk) || rejectedMatchKeys.has(mk)) {
+              log("slot_match_dup", { ...base, pick: p + 1, key: mk });
+              rejectedMatchKeys.add(mk);
+              acceptedMatchKey = null;
+              diag = { ...diag, ok: false, reason: "match-dup" };
+            }
           }
         }
       }
@@ -3669,6 +3683,8 @@ async function slotLadder(env, page, date, picked, seen, base, attempt, extraMat
         let rdiag = diagnoseSlotLlm(rep.text, { strictFiller: true });
         let rFactFailed = false;
         let rMatchDup = false;
+        let rLiveFailed = false;
+        let rLiveReason = "";
         // 2026-11-23: same name-canonicalization + gender gate on the
         // repaired text (the repair preserves wording literally, so a
         // gender error in the draft survives it — the gate must re-run).
@@ -3695,19 +3711,30 @@ async function slotLadder(env, page, date, picked, seen, base, attempt, extraMat
         if (rdiag.ok) {
           const rfc = checkSlotFacts(rdiag.headline, rdiag.body, cur);
           if (rfc.ok) {
-            // MATCH-DEDUP on the repaired text (same backstop as the
-            // main path). A hit is Grade C -> re-pick, never a second
-            // repair (the repair prompt preserves the match).
-            const rmk = extractMatchKey(rdiag.headline + "\n" + rdiag.body, "ar");
-            if (rmk && (matchKeySet.has(rmk) || rejectedMatchKeys.has(rmk))) {
-              log("slot_match_dup", { ...base, pick: p + 1, key: rmk, repaired: true });
-              rejectedMatchKeys.add(rmk);
-              rMatchDup = true;
+            // 2026-11-25 (Gordon): same live-score / result-finality
+            // gate on the repaired text (the repair preserves numbers
+            // literally, so a stale score in the draft survives it).
+            const rlive = await checkLiveMatchFacts(env, rdiag.headline, rdiag.body, cur, Date.now(), base);
+            if (!rlive.ok) {
+              log(rlive.reason === "fixture-pairing" ? "slot_fixture_fail" : "slot_live_score_fail", { ...base, pick: p + 1, bad: (rlive.bad || []).join(",").slice(0, 120), repaired: true });
+              rLiveFailed = true;
+              rLiveReason = rlive.reason;
+              rFactFailed = true;
             } else {
-              return { ok: true, picked: cur, seen: curSeen, message: buildMessage("sports", rdiag.headline, rdiag.body, cur.sourceName), llmText: rep.text, matchKey: rmk || cur.matchKey || null };
+              // MATCH-DEDUP on the repaired text (same backstop as the
+              // main path). A hit is Grade C -> re-pick, never a second
+              // repair (the repair prompt preserves the match).
+              const rmk = extractMatchKey(rdiag.headline + "\n" + rdiag.body, "ar");
+              if (rmk && (matchKeySet.has(rmk) || rejectedMatchKeys.has(rmk))) {
+                log("slot_match_dup", { ...base, pick: p + 1, key: rmk, repaired: true });
+                rejectedMatchKeys.add(rmk);
+                rMatchDup = true;
+              } else {
+                return { ok: true, picked: cur, seen: curSeen, message: buildMessage("sports", rdiag.headline, rdiag.body, cur.sourceName), llmText: rep.text, matchKey: rmk || cur.matchKey || null };
+              }
             }
           }
-          if (!rMatchDup) {
+          if (!rMatchDup && !rLiveFailed) {
             log("slot_fact_fail", { ...base, pick: p + 1, bad: rfc.bad.join(",").slice(0, 120), repaired: true });
             rFactFailed = true;
           } else {
@@ -3715,7 +3742,7 @@ async function slotLadder(env, page, date, picked, seen, base, attempt, extraMat
           }
         }
         const rgrade = rFactFailed ? "C" : gradeSlotDiag(rdiag);
-        const rreason = rMatchDup ? "match-dup" : rFactFailed ? "fact-check" : rdiag.reason;
+        const rreason = rMatchDup ? "match-dup" : rLiveFailed ? rLiveReason : rFactFailed ? "fact-check" : rdiag.reason;
         const rratio = Math.max(rdiag.headlineRatio || 0, rdiag.bodyRatio || 0);
         if (rratio > best.ratio) best = { grade: rgrade, ratio: rratio, leg: rep.leg, reason: rreason };
         log("slot_grade", { ...base, pick: p + 1, grade: rgrade, reason: rreason, ratio: +rratio.toFixed(2), repaired: true });
@@ -5912,6 +5939,15 @@ async function postPickedItem(env, page, date, picked, seen, recordKey, base, at
           return { ok: false, reason: "match-dup" };
         }
       }
+      // 2026-11-25 (Gordon live-score incident): same live-score /
+      // result-finality gate as the Sports ladder, for the News/Haya
+      // single-call path (otherwise the fix stays Sports-only — the
+      // same coverage gap PR #74 already has). Grade C: skip the slot.
+      const live = await checkLiveMatchFacts(env, parsed.headline, parsed.body, picked, Date.now(), base);
+      if (!live.ok) {
+        log(live.reason === "fixture-pairing" ? "slot_fixture_fail" : "slot_live_score_fail", { ...base, bad: (live.bad || []).join(",").slice(0, 120) });
+        return { ok: false, reason: live.reason };
+      }
       matchKey = mk || picked.matchKey || null;
       message = buildMessage(category, parsed.headline, parsed.body, picked.sourceName);
     }
@@ -7202,9 +7238,13 @@ function fmTeamKey(s) {
   const body = toks.filter((t) => !FM_NM_DROP.has(t) && !FM_NM_W.has(t) && !/^u1[789]$|^u2[0123]$/.test(t)).join(" ");
   return { k: body.replace(/^1\.?\s+/, ""), women };
 }
-async function fmFindMatch(env, homeLatin, awayLatin, dates) {
+async function fmFindMatchEntry(env, homeLatin, awayLatin, dates) {
+  // Same lookup as fmFindMatch, but returns the whole day-bundle
+  // entry ({id, home:{name, score}, away:{name, score}, status})
+  // so a caller can read the live/final score without a second fetch.
+  // 2026-11-25: split out of fmFindMatch for the live-score gates.
   const hk = fmTeamKey(homeLatin), ak = fmTeamKey(awayLatin);
-  if (!hk.k || !ak.k) return { mid: null, fetchFailed: false };
+  if (!hk.k || !ak.k) return { entry: null, fetchFailed: false };
   let fetchFailed = false;
   const bundles = await Promise.all(dates.map(async (d) => {
     const j = await fmDayBundle(env, d);
@@ -7218,16 +7258,34 @@ async function fmFindMatch(env, homeLatin, awayLatin, dates) {
     for (const lg of (j.leagues || [])) for (const m of (lg.matches || [])) {
       const mh = fmTeamKey(m.home?.name || ""), ma = fmTeamKey(m.away?.name || "");
       if (mh.women !== hk.women || ma.women !== ak.women) continue;
-      if ((mh.k === hk.k && ma.k === ak.k) || (mh.k === ak.k && ma.k === hk.k)) return { mid: m.id, fetchFailed: false };
-      if (mh.k && ma.k) pool.push({ id: m.id, mh, ma });
+      if ((mh.k === hk.k && ma.k === ak.k) || (mh.k === ak.k && ma.k === hk.k)) return { entry: m, fetchFailed: false };
+      if (mh.k && ma.k) pool.push({ id: m.id, mh, ma, entry: m });
     }
   }
   // Unique short-name prefix pass (goalbot pattern): the found match
   // must be the ONLY one whose team keys prefix-match both sides.
   const cands = pool.filter(({ mh, ma }) =>
     (pref(mh.k, hk.k) && pref(ma.k, ak.k)) || (pref(mh.k, ak.k) && pref(ma.k, hk.k)));
-  if (cands.length === 1) return { mid: cands[0].id, fetchFailed: false };
-  return { mid: null, fetchFailed: cands.length === 0 ? fetchFailed : false };
+  if (cands.length === 1) return { entry: cands[0].entry, fetchFailed: false };
+  return { entry: null, fetchFailed: cands.length === 0 ? fetchFailed : false };
+}
+async function fmFindMatch(env, homeLatin, awayLatin, dates) {
+  const r = await fmFindMatchEntry(env, homeLatin, awayLatin, dates);
+  return { mid: r.entry ? r.entry.id : null, fetchFailed: r.fetchFailed };
+}
+// Half-time score from a matchDetails payload: goals with minute <= 45
+// (a 45+2' goal carries time 45 + overloadTime, so it still counts as
+// first half; second-half goals carry time >= 46). Returns null when
+// the payload has no event list at all.
+function fmHalfTimeScore(det) {
+  const evs = det?.content?.matchFacts?.events?.events;
+  if (!Array.isArray(evs)) return null;
+  let home = 0, away = 0;
+  for (const e of evs) {
+    if (!e || e.type !== "Goal") continue;
+    if (typeof e.time === "number" && e.time <= 45) { if (e.isHome) home++; else away++; }
+  }
+  return { home, away };
 }
 function fmScorerCounts(det) {
   const evs = (det?.content?.matchFacts?.events?.events || []).filter((x) => x && x.type === "Goal");
@@ -7579,6 +7637,233 @@ async function crosscheckBreakingScorers(env, body, picked, base) {
   log("breaking_fotmob_check", { ...base, action: "checked", matchId: found.mid, kept, corrected, dropped });
   if (r.text.length < 20) return { text: null, action: "skip" };
   return { text: r.text, action: corrected ? "corrected" : (dropped ? "dropped" : "kept") };
+}
+
+// --- LIVE-SCORE / RESULT-FINALITY gates (2026-11-25, Gordon incident) ---
+// Post 122114400597518080 (25 Nov 2026 20:05 CET) claimed "النتائج
+// الحالية: برشلونة على صباح 1-0" and "تعادل سلافيا براغ مع فياريال
+// بدون أهداف". Reality at post time: Sabah 0-4 Barcelona (63',
+// Gordon 31' + 51', Adeyemi 55', Jesus 60'; final 1-4, Mickels 63')
+// and Slavia-Villarreal live 0-0 in the 62nd minute (final 0-1,
+// Buchanan 62'). PR #74's freshness gate checks source AGE only
+// (<= 15 min) and never looks at a live score; checkSlotFacts cannot
+// see worded scores (no digits). So the verbatim post passed every
+// pure gate with a fresh source. These gates close that gap by
+// verifying score/fixture claims against FotMob live data, reusing
+// the PR #71 breaking machinery (fmDayBundle / fmDetails /
+// fmFindMatchEntry / arToLatinTeamMap). No new endpoints, no new
+// secrets, no ESPN helper (none exists in this file — grep espn: zero
+// hits; FotMob only).
+// Doctrine (same as breaking): fetch failure -> FAIL OPEN (never block
+// publishing on a dead fetch); live data reachable but the pairing is
+// absent or the score is contradicted -> Grade C fail (re-pick / skip,
+// NEVER repair). Difference from breaking: a LIVE match is NOT
+// confirm-only here — the Gordon error IS a live match (claimed HT
+// 1-0 vs live 63' 0-4), so a live scoreline is compared against the
+// live score, and a final-framed claim ("تعادل"/"فاز"/"انتهت") on an
+// unfinished match fails even when the live score happens to match —
+// a pairing-existence check alone would NOT have caught the Slavia
+// error (the pairing existed; the error was presenting an unfinished
+// match as a finished draw). Budget: <= 2 day bundles (parallel,
+// per-invocation cached) + 1 matchDetails, only when the draft
+// actually asserts a score/fixture; most slots cost zero fetches.
+
+// Goal-count nouns that are ordinals, not counts ("الهدف الثاني" is
+// the second goal, not two goals) — excluded from liveGoalsCount.
+const LIVE_ORDINAL_WORDS = new Set(["أول", "ثاني", "ثالث", "رابع", "خامس", "سادس", "سابع", "ثامن", "تاسع", "عاشر", "حادي عشر", "ثاني عشر", "ثالث عشر", "رابع عشر", "خامس عشر"]);
+// Number of goals in a short Arabic phrase ("بهدف" -> 1, "بهدفين" ->
+// 2, "بثلاثة أهداف" -> 3, "لا شيء" -> 0). Tokens are prefix-stripped
+// the same way the fact gate does it (stripArPrefix), so "بأربعة"
+// reads as "أربعة". Returns null when the phrase carries no goal count.
+function liveGoalsCount(ph) {
+  if (!ph) return null;
+  const toks = [...normDigitsStr(ph).matchAll(/[\p{L}0-9]+/gu)].map((m) => stripArPrefix(m[0]));
+  const s = " " + toks.join(" ") + " ";
+  const dm = s.match(/ (\d+) /);
+  if (dm) return +dm[1];
+  const words = Object.keys(AR_WORD_NUMS).filter((w) => !LIVE_ORDINAL_WORDS.has(w)).sort((a, b) => b.length - a.length);
+  for (const w of words) if (s.includes(" " + w + " ")) return AR_WORD_NUMS[w];
+  if (/ هدفين /.test(s) || / ثنائية /.test(s)) return 2;
+  if (/ هدف /.test(s) || / هدفا /.test(s)) return 1;
+  if (/ لا شيء | دون رد | دون مقابل | صفر | بدون /.test(s)) return 0;
+  return null;
+}
+// Worded scoreline in one clause, in FIRST-NAMED-team order:
+// "بهدف مقابل لا شيء" -> {a:1,b:0}, "بهدفين مقابل هدف" -> {a:2,b:1},
+// "تعادل بدون أهداف" -> {a:0,b:0}, "بهدف لمثله" -> {a:1,b:1},
+// "بهدفين نظيفين" -> {a:2,b:0}. Returns null when the clause states
+// no scoreline (a bare "يتقدم X على Y" with no score is a pairing
+// claim, not a score claim — the pairing check still applies).
+function wordedScoreIn(cl) {
+  const s = normDigitsStr(cl || "");
+  if (!s) return null;
+  if (/تعادل/.test(s) && /(بدون أهداف|دون أهداف|سلبي)/.test(s)) return { a: 0, b: 0 };
+  let m = s.match(/ب(هدفين|هدف)\s+لمثل(?:ه|ها|هما)/);
+  if (m) { const n = m[1] === "هدفين" ? 2 : 1; return { a: n, b: n }; }
+  m = s.match(/ب(\S+)\s+أهداف\s+لمثل(?:ه|ها|هما)/);
+  if (m) { const n = liveGoalsCount(m[1]); if (n !== null) return { a: n, b: n }; }
+  // "ب<N> مقابل <M>": the left side is at most the 3 tokens before
+  // مقابل, the right side at most the 3 tokens after it — so a team
+  // name earlier in the clause can never leak its own number in.
+  const mi = s.indexOf("مقابل");
+  if (mi >= 0) {
+    const left = s.slice(0, mi).trim().split(/\s+/).slice(-3).join(" ");
+    const right = s.slice(mi + "مقابل".length).trim().split(/[،,؛.!؟\n]/)[0].trim().split(/\s+/).slice(0, 3).join(" ");
+    const a = liveGoalsCount(left), b = liveGoalsCount(right);
+    if (a !== null && b !== null) return { a, b };
+  }
+  // "بهدفين لهدف" -> 2-1.
+  m = s.match(/ب(\S+(?:\s+\S+)?)\s+لهدف(ين)?(?:[،,؛.!؟\n\s]|$)/);
+  if (m) { const a = liveGoalsCount(m[1]); if (a !== null) return { a, b: m[2] ? 2 : 1 }; }
+  // "بهدفين نظيفين" / "بهدف دون رد" / "بهدف وحيد" -> N-0. (Note: \w
+  // is ASCII-only in JS, so the نظيف suffix is spelled out.)
+  m = s.match(/ب(\S+(?:\s+\S+)?)\s+(نظيف(?:ة|ين|ان)?|وحيد|وحيدة|دون رد|دون مقابل)(?:[،,؛.!؟\n\s]|$)/);
+  if (m) { const a = liveGoalsCount(m[1]); if (a !== null) return { a, b: 0 }; }
+  // "-ية نظيفة": "بثنائية نظيفة" -> 2-0.
+  m = s.match(/(ثنائية|ثلاثية|رباعية|خماسية|سداسية|سباعية)\s+نظيف/);
+  if (m) return { a: AR_WORD_NUMS[m[1]], b: 0 };
+  return null;
+}
+// How a clause frames its score: "half" (الشوط الأول — a fact about
+// the first half, verified against the HT score), "current" (النتائج
+// الحالية / حتى الآن / يتقدم — verified against the live score),
+// "final" (تعادل / فاز / انتهت / حسم … — requires the match finished
+// AND the scoreline to match). Half is checked first: "يحسم الشوط
+// الأول" is a half-time frame, not a final result.
+function scoreFraming(cl) {
+  if (/الشوط الأول/.test(cl)) return "half";
+  if (/النتائج الحالية|النتائج حتى الآن|حتى الآن|يتقدم|تتقدم|يتفوق|النتيجة الحالية/.test(cl)) return "current";
+  if (/تعادل|فاز|فازت|انتهت|انتهى|حسم|حسمت|خسر|خسرت|تغلب|اكتسح|سحق|انتصار|فازا|تعادلا|تعادلت|فازوا|تعادلوا/.test(cl)) return "final";
+  return null;
+}
+// Team ids in a clause in FIRST-NAMED order — same phrase scan as
+// extractMatchTeams, but recording each phrase's token position, so a
+// claimed scoreline can be mapped to the right side (the pair itself
+// comes back sorted, which loses the order the draft named them in).
+function arTeamPositions(text) {
+  const tt = arTeamTokens();
+  const toks = toksAr(text).map((t) => stripArTeamPrefix(t, tt));
+  const idx = matchIndex("ar");
+  const found = [];
+  const used = new Array(toks.length).fill(false);
+  for (let i = 0; i < toks.length; i++) {
+    if (used[i]) continue;
+    const cands = idx.get(toks[i]);
+    if (!cands) continue;
+    for (const [pt, id] of cands) {
+      if (i + pt.length > toks.length) continue;
+      if (used.slice(i, i + pt.length).some(Boolean)) continue;
+      let ok = true;
+      for (let j = 0; j < pt.length; j++) if (toks[i + j] !== pt[j]) { ok = false; break; }
+      if (!ok) continue;
+      for (let j = 0; j < pt.length; j++) used[i + j] = true;
+      if (!found.some((f) => f.id === id)) found.push({ id, pos: i });
+      break;
+    }
+  }
+  return found;
+}
+// Score/fixture claims in a draft, one per clause (split on ، too —
+// extractMatchKey splits sentences only, so a two-match sentence
+// like the Gordon post yields no pair there; the clause split is
+// what scopes each claim to its own pair). Each claim:
+// {clause, framing, pair, firstId, score|null} with the score in
+// first-named-team order. A claim with no score still counts for the
+// pairing check when framed current/final ("تعادل X مع Y" asserts a
+// fixture even without a scoreline); a half-time mention without a
+// score has nothing to verify and is skipped.
+function extractScoreClaims(headline, body) {
+  const text = (headline || "") + "\n" + (body || "");
+  const clauses = text.split(/[.!؟؛،\n]+/).map((s) => s.trim()).filter(Boolean);
+  const out = [];
+  for (const cl of clauses) {
+    const pair = extractMatchTeams(cl, "ar");
+    if (!pair) continue;
+    let framing = scoreFraming(cl);
+    let score = null;
+    const digits = scorePairsIn(cl);
+    if (digits.length) score = { a: digits[0].a, b: digits[0].b };
+    else score = wordedScoreIn(cl);
+    if (!framing && score) framing = "score";
+    if (!framing) continue;
+    if (framing === "half" && !score) continue;
+    const pos = arTeamPositions(cl);
+    const firstId = pos.length ? pos[0].id : pair[0];
+    out.push({ clause: cl, framing, pair, firstId, score });
+  }
+  return out;
+}
+// Async live gate: verify every score/fixture claim in the draft
+// against FotMob. Returns {ok:true, checked} or {ok:false, reason,
+// bad} with reason in live-score | result-finality | fixture-pairing
+// (all Grade C — see gradeSlotDiag). Never throws; a fetch failure
+// fails OPEN ({ok:true, checked:false, failopen:true} + a
+// slot_live_failopen log from the caller-side log below).
+async function checkLiveMatchFacts(env, headline, body, item, nowMs, base = {}) {
+  const claims = extractScoreClaims(headline, body);
+  if (!claims.length) return { ok: true, checked: false };
+  const dates = fmSearchDates(nowMs === undefined ? Date.now() : nowMs);
+  const latin = arToLatinTeamMap();
+  let anyFailopen = false;
+  for (const c of claims) {
+    const lats = c.pair.map((id) => latin.get(id)).filter(Boolean);
+    if (lats.length !== 2) { anyFailopen = true; continue; }
+    const firstLatin = latin.get(c.firstId);
+    const { entry, fetchFailed } = await fmFindMatchEntry(env, lats[0], lats[1], dates);
+    if (fetchFailed && !entry) { anyFailopen = true; continue; }
+    if (!entry) {
+      return { ok: false, reason: "fixture-pairing", bad: ["fixture:" + c.pair.join("|")] };
+    }
+    // Live/final score from the day-bundle entry; matchDetails only
+    // when the bundle carries no scores (unstarted match, thin feed).
+    let finished = entry.status?.finished;
+    let homeScore = typeof entry.home?.score === "number" ? entry.home.score : null;
+    let awayScore = typeof entry.away?.score === "number" ? entry.away.score : null;
+    let det = null;
+    if (homeScore === null || awayScore === null) {
+      det = await fmDetails(env, entry.id);
+      if (det) {
+        const t = det.header?.teams || [];
+        if (typeof t[0]?.score === "number") homeScore = t[0].score;
+        if (typeof t[1]?.score === "number") awayScore = t[1].score;
+        if (typeof det.header?.status?.finished === "boolean") finished = det.header.status.finished;
+      }
+    }
+    // Which side is the first-named team? (FotMob home/away order is
+    // the fixture's, not the draft's.)
+    const firstKey = firstLatin ? fmTeamKey(firstLatin).k : "";
+    const homeKey = fmTeamKey(entry.home?.name || "").k;
+    const awayKey = fmTeamKey(entry.away?.name || "").k;
+    let firstIsHome = null;
+    if (firstKey && firstKey === homeKey) firstIsHome = true;
+    else if (firstKey && firstKey === awayKey) firstIsHome = false;
+    if (c.framing === "final" && finished !== true) {
+      // Unfinished match presented as a finished result — fails even
+      // when the live score happens to match (Gordon/Slavia: live
+      // 0-0 at post time, final 0-1). No score needed for this verdict.
+      return { ok: false, reason: "result-finality", bad: ["unfinished:" + c.pair.join("|")] };
+    }
+    if (!c.score) continue; // pairing verified, no scoreline to check
+    if (c.framing === "half") {
+      if (!det) det = await fmDetails(env, entry.id);
+      const ht = fmHalfTimeScore(det);
+      if (!ht) { anyFailopen = true; continue; }
+      const firstHt = firstIsHome === null ? null : (firstIsHome ? ht.home : ht.away);
+      const secondHt = firstIsHome === null ? null : (firstIsHome ? ht.away : ht.home);
+      if (firstHt === null || firstHt !== c.score.a || secondHt !== c.score.b) {
+        return { ok: false, reason: "live-score", bad: ["ht:" + c.pair.join("|") + " claimed " + c.score.a + "-" + c.score.b + " ht " + firstHt + "-" + secondHt] };
+      }
+      continue;
+    }
+    if (homeScore === null || awayScore === null || firstIsHome === null) { anyFailopen = true; continue; }
+    const firstScore = firstIsHome ? homeScore : awayScore;
+    const secondScore = firstIsHome ? awayScore : homeScore;
+    if (firstScore !== c.score.a || secondScore !== c.score.b) {
+      return { ok: false, reason: "live-score", bad: ["score:" + c.pair.join("|") + " claimed " + c.score.a + "-" + c.score.b + " live " + firstScore + "-" + secondScore + (finished ? " FT" : " live")] };
+    }
+  }
+  if (anyFailopen) log("slot_live_failopen", { ...base, reason: "fotmob fetch/details unavailable for a claim, posted as-is" });
+  return { ok: true, checked: true, failopen: anyFailopen };
 }
 
 // Pick the HIGHEST-SCORING fresh breaking item: published within
@@ -8151,4 +8436,4 @@ export default {
 // F2 test surface (2026-11-21): named exports for the node test harness
 // (test-f2-arabic-ladder.mjs) only. The Worker entrypoint is the default
 // export above; these add no runtime behaviour.
-export { diagnoseSlotLlm, gradeSlotDiag, parseSlotLlm, validArabicText, arabicRatio, repairLegs, repairSlotLlm, slotLadder, postPickedItem, runSlot, pickFreshItem, searchKeenable, searchSerper, parseSerperDate, searchYoucom, parseYoucomSSE, mapYoucomResults, callLLM, llmLegs, loadBreakers, LLM_SLOT_PROMPT, LLM_REPAIR_PROMPT, LLM_SYSTEM_PROMPT_SPORTS, SLOT_LADDER_DEADLINE_MS, scoreSlotItem, hasConcreteFact, fnv1a, guardianArticlePhotoFromHtml, fetchGuardianArticlePhoto, upgradeGuardianPhotos, isGuardianItem, checkSlotFacts, checkRestorationVerbs, checkRestorationContext, checkStaleFraming, checkWriterMeaning, isRestorationStory, isDecisionRestoration, normArTokens, slotSourceText, checkArabicTypos, extractMatchKey, extractMatchTeams, isMatchStory, loadPostedMatches, savePostedMatches, normArKey, normLatin, stripArTeamPrefix, arTeamTokens, canonicalizeArNames, checkGenderAgreement, finalizeSlotText, isWomensStory, AR_NAME_FIXES, extractScorerClaims, applyClaimVerdicts, crosscheckBreakingScorers, breakingLatinTeams, fmFindMatch, fmScorerCounts, fmTeamKey, arNameSkeleton, latinNameSkeleton, scorerNamesMatch, foreignScriptLetters, checkScriptPurity, correctNearMissTeamNames, editDistIsOne, checkNationalTeamCountry, detectSourceCountries, checkWomensQualifier, checkGoallessContradiction, checkPointsDeduction, checkBreakingText };
+export { diagnoseSlotLlm, gradeSlotDiag, parseSlotLlm, validArabicText, arabicRatio, repairLegs, repairSlotLlm, slotLadder, postPickedItem, runSlot, pickFreshItem, searchKeenable, searchSerper, parseSerperDate, searchYoucom, parseYoucomSSE, mapYoucomResults, callLLM, llmLegs, loadBreakers, LLM_SLOT_PROMPT, LLM_REPAIR_PROMPT, LLM_SYSTEM_PROMPT_SPORTS, SLOT_LADDER_DEADLINE_MS, scoreSlotItem, hasConcreteFact, fnv1a, guardianArticlePhotoFromHtml, fetchGuardianArticlePhoto, upgradeGuardianPhotos, isGuardianItem, checkSlotFacts, checkRestorationVerbs, checkRestorationContext, checkStaleFraming, checkWriterMeaning, isRestorationStory, isDecisionRestoration, normArTokens, slotSourceText, checkArabicTypos, extractMatchKey, extractMatchTeams, isMatchStory, loadPostedMatches, savePostedMatches, normArKey, normLatin, stripArTeamPrefix, arTeamTokens, canonicalizeArNames, checkGenderAgreement, finalizeSlotText, isWomensStory, AR_NAME_FIXES, extractScorerClaims, applyClaimVerdicts, crosscheckBreakingScorers, breakingLatinTeams, fmFindMatch, fmScorerCounts, fmTeamKey, arNameSkeleton, latinNameSkeleton, scorerNamesMatch, foreignScriptLetters, checkScriptPurity, correctNearMissTeamNames, editDistIsOne, checkNationalTeamCountry, detectSourceCountries, checkWomensQualifier, checkGoallessContradiction, checkPointsDeduction, checkBreakingText, checkLiveMatchFacts, extractScoreClaims, wordedScoreIn, liveGoalsCount, fmFindMatchEntry, fmHalfTimeScore };
