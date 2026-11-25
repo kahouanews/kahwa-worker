@@ -1195,7 +1195,16 @@ const LLM_SLOT_PROMPT =
   // Restoration verbs + why-context + tense rules.
   " إذا كان الخبر عن استعادة لقب أو بطولة أو كأس، استخدم «تستعيد» أو «أُعيد اللقب إلى» — ولا تكتب أبداً «تُعيد» أو «يعيد» أو «أعاد» أو «أعادت» عن الطرف الذي استعاد اللقب، فهي تعني أنه يرجعه لا أنه يستعيده. " +
   "وإذا كان الخبر عن لقب سُحب ثم أُعيد، اذكر في الخلاصة السبب كاملاً: من سحب اللقب ومتى، ومن أعاده ومتى — فقط إن ذكرها الخبر حرفياً. " +
-  "ولا تكتب عن مباراة أو نهائي بصيغة المستقبل (ستقام، المقبلة، قبل المباراة، لضمان سير) إذا كان الخبر نفسه يذكر أن المباراة انتهت أو يذكر نتيجتها.";
+  "ولا تكتب عن مباراة أو نهائي بصيغة المستقبل (ستقام، المقبلة، قبل المباراة، لضمان سير) إذا كان الخبر نفسه يذكر أن المباراة انتهت أو يذكر نتيجتها." +
+  // 2026-11-25 (Sports posts 122114017071518080 + 122114119707518080
+  // + 122114160069518080 + 122114102445518080): national-team
+  // country, women's qualifier, goalless snapshot, complaint timing
+  // — the gates enforce these; this only helps the LLM get it right
+  // on the first try (and on re-picks).
+  " وإذا كان الخبر عن منتخب وطني، اذكر اسم بلده صراحةً في العنوان أو الخلاصة (مثل «المنتخب السنغالي»)، ولا تكتب «المنتخب الوطني» وحده إلا إذا كان الخبر عن المنتخب الجزائري. " +
+  "وإذا كان الخبر عن منافسة نسائية، اذكر «للسيدات» صراحةً في العنوان أو الخلاصة. " +
+  "ولا تخلط لقطة قديمة من مباراة (مثل التعادل السلبي بعد 75 دقيقة) مع هدف أحدث في نفس المباراة — إذا ذُكر هدف في المباراة فلا تكتب أن التعادل السلبي سيطر عليها. " +
+  "ولا تنسب واقعة إلى ما قبل المباراة النهائية إلا إذا ذكر الخبر صراحةً أنها وقعت قبلها؛ وإذا ذكر الخبر تاريخ الواقعة فاذكره كما هو.";
 
 // Haya slot prompt (owner 2026-11-21, Arabic-first headlines): Haya Tech
 // headlines are Arabic first; the English technical term stays in
@@ -2311,6 +2320,10 @@ function validLlmText(t, bannedCheck) {
   if ((bannedCheck || containsBanned)(t)) return false;
   if (/https?:\/\//i.test(t)) return false;
   if (/ما رأيكم|شارك|تفاعل|اضغط|اشترك/i.test(t)) return false;
+  // 2026-11-25 (Sports post 122114067741518080): a draft with a
+  // foreign-script letter is rejected outright — the chain tries the
+  // next leg instead of posting garbled text (see foreignScriptLetters).
+  if (foreignScriptLetters(t).length) return false;
   return true;
 }
 
@@ -2324,6 +2337,38 @@ function arabicRatio(t) {
   if (letters.length === 0) return 0;
   const arabic = letters.filter((c) => /[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF]/.test(c)).length;
   return arabic / letters.length;
+}
+// Script purity (fix 2026-11-25, Sports post 122114067741518080):
+// the Diallo post rendered Motsepe's name as "موتسపే" — two Telugu
+// letters (U+0C2A U+0C47) inside an Arabic name. The Arabic gate
+// (ratio >= 0.7) cannot catch 2 foreign letters among hundreds of
+// Arabic ones, so a post can ship garbled. Allowed letter scripts in
+// writer output: Arabic (incl. presentation forms) and Latin (incl.
+// Latin Extended, for short tokens like FIFA/UEFA and names like
+// "L'Équipe"). Any letter from another script — Telugu, Devanagari,
+// Cyrillic, CJK, Hebrew, Greek, ... — fails. Digits and punctuation
+// are not letters and are untouched. Pure function; the chain
+// (validLlmText), the slot gate (diagnoseSlotLlm) and the breaking
+// gate (checkBreakingText) all use it.
+function foreignScriptLetters(t) {
+  const out = [];
+  for (const ch of String(t || "")) {
+    // Letters AND combining marks: U+0C47 (Telugu vowel sign) is a
+    // mark, not a letter — the live "موتسపే" carries one of each.
+    // Arabic marks (tashkeel U+064B–U+0652, U+0670) sit inside the
+    // Arabic ranges and stay allowed; Latin combining marks
+    // (U+0300–U+036F, e.g. a decomposed é) stay allowed too.
+    if (!/[\p{L}\p{M}]/u.test(ch)) continue;
+    if (/[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFFA-Za-z\u00C0-\u024F\u0300-\u036F\u1E00-\u1EFF]/.test(ch)) continue;
+    if (!out.includes(ch)) out.push(ch);
+  }
+  return out;
+}
+function checkScriptPurity(headline, body) {
+  const bad = [...new Set([...foreignScriptLetters(headline), ...foreignScriptLetters(body)])];
+  return bad.length === 0
+    ? { ok: true }
+    : { ok: false, bad: bad.map((c) => "script:U+" + c.codePointAt(0).toString(16).toUpperCase().padStart(4, "0")) };
 }
 // Arabic quality gate: mostly Arabic script, and no long Latin run
 // (an untranslated English phrase such as "part jump shot, part
@@ -2380,6 +2425,12 @@ function diagnoseSlotLlm(text, opts = {}) {
   if (bodyRatio < 0.7) return fail("body-ratio");
   if (latinRunLen(body) >= 16) return fail("body-latin-run");
   if (opts.strictFiller !== false && FILLER_OPENERS.some((o) => body.startsWith(o))) return fail("body-filler");
+  // 2026-11-25 (Sports post 122114067741518080): 2 Telugu letters
+  // inside "موتسيبي" sailed through the ratio gate. Script purity is
+  // a separate fail — Grade C, re-pick, never repair (the repair
+  // preserves names literally, so it would keep the garbled name).
+  const sp = checkScriptPurity(headline, body);
+  if (!sp.ok) return fail("script-purity");
   return { ok: true, headline, body, headlineRatio, bodyRatio };
 }
 
@@ -2415,6 +2466,10 @@ function gradeSlotDiag(diag) {
   if (r === "restoration-verb") return "C"; // 2026-11-24: reversed restoration verb (تُعيد for the regaining side) — re-pick, never repair
   if (r === "restoration-context") return "C"; // 2026-11-24: restoration story without the why (who stripped it, who restored it, when) — re-pick, never repair
   if (r === "stale-framing") return "C"; // 2026-11-24: future framing of an event the source says is over — re-pick, never repair
+  if (r === "script-purity") return "C"; // 2026-11-25: garbled foreign-script letters — re-pick, never repair (the repair preserves names literally)
+  if (r === "national-team-country") return "C"; // 2026-11-25: bare "المنتخب الوطني" for a non-Algerian team — re-pick, never repair
+  if (r === "goalless-contradiction") return "C"; // 2026-11-25: stale 0-0 line contradicting a goal in the same post — re-pick, never repair
+  if (r === "womens-qualifier") return "C"; // 2026-11-25: women's story without "للسيدات" — re-pick, never repair
   return "C";
 }
 
@@ -2594,6 +2649,8 @@ function checkSlotFacts(headline, body, item) {
   const srcPairs = new Set(scorePairsIn(src).map((p) => p.a + "-" + p.b));
   const bad = [];
   for (const w of checkArabicTypos(out)) bad.push("typo:" + w); // 2026-11-23 (item 2): a typo is a fact fail — Grade C (re-pick, never repair) on Sports, skip on News/Haya
+  const pd = checkPointsDeduction(headline, body, item); // 2026-11-25 (post 122114119707518080): "خصم نقطتين" for a 3-point deduction — the dual form escapes the number-word check and numbers <= 2 are exempt
+  if (!pd.ok) bad.push(...pd.bad);
   const pairs = scorePairsIn(out);
   const dates = dateMentionsIn(out);
   const covered = [...pairs, ...dates].map((x) => [x.start, x.end]);
@@ -2630,6 +2687,50 @@ function checkSlotFacts(headline, body, item) {
   return bad.length === 0 ? { ok: true } : { ok: false, bad };
 }
 
+// Points-deduction number (fix 2026-11-25, Sports post
+// 122114119707518080): Crystal Palace Women were docked THREE
+// points; the post said "خصم نقطتين" (two). checkSlotFacts never
+// saw it: "نقطتين" is a dual noun, not a number word, and bare
+// numbers <= 2 are exempt as too generic. Extract the deduction
+// number on both sides — Arabic digit / word / dual on the output,
+// English digit / word (or Arabic, for Arabic sources) on the
+// source — and fail when both are present and differ. When the
+// source itself states the wrong number this check passes: the fault
+// is then the source, not the writer (feed curation — documented
+// residual; no surviving log of the 15:35 pick records which outlet
+// the item came from).
+function extractArDeductionNumber(text) {
+  const t = normDigitsStr(text || "");
+  const m = t.match(/(خصم|حسم|حسمت|خصمت)\s+([^\s]+)\s+(نقطة|نقاط)/);
+  if (m) {
+    if (/^\d+$/.test(m[2])) return +m[2];
+    const w = stripArPrefix(m[2]);
+    if (AR_WORD_NUMS[w] !== undefined) return AR_WORD_NUMS[w];
+    return null;
+  }
+  const d = t.match(/(خصم|حسم|حسمت|خصمت)\s+(نقطتين|نقطة)/);
+  if (d) return d[2] === "نقطتين" ? 2 : 1;
+  return null;
+}
+function extractEnDeductionNumber(text) {
+  const s = String(text || "").toLowerCase();
+  let m = s.match(/\b(one|two|three|four|five|six|seven|eight|nine|ten)[ -]points?\b/);
+  if (m) return EN_WORD_NUMS[m[1]];
+  m = s.match(/\b(\d+)\s*points?\b/);
+  if (m) return +m[1];
+  m = s.match(/deduction of\s+(one|two|three|four|five|six|seven|eight|nine|ten|\d+)\s*points?/);
+  if (m) return /^\d+$/.test(m[1]) ? +m[1] : EN_WORD_NUMS[m[1]];
+  return null;
+}
+function checkPointsDeduction(headline, body, item) {
+  const out = extractArDeductionNumber((headline || "") + " " + (body || ""));
+  if (out === null) return { ok: true };
+  const srcText = (item?.title || "") + " " + slotSourceText(item || {});
+  const src = extractEnDeductionNumber(srcText) ?? extractArDeductionNumber(srcText);
+  if (src === null) return { ok: true }; // source states no number — nothing to compare
+  return out === src ? { ok: true } : { ok: false, bad: [`points:${out}!=${src}`] };
+}
+
 // 2026-11-23 (Sports posts 122113745997518080 + 122113770801518080) —
 // two LLM-text defects the Arabic gate and the fact check cannot see,
 // because both are about WORDS, not numbers:
@@ -2662,6 +2763,149 @@ function escapeRegExp(s) {
   return String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+// Near-miss club-name correction (fix 2026-11-25, Sports post
+// 122114156865518080): the LLM wrote "بورسيا دورتموند" (missing و)
+// twice. A multi-word canonical club name is corrected only when
+// EXACTLY ONE of its words is at edit distance 1 from the text's
+// word and every other word matches exactly, in order — the exact
+// sibling word is the anchor, so a correction can never fire on an
+// unrelated real word. It is also skipped when two different
+// canonical names match the same window (ambiguous). Single-word
+// club names have no anchor and are left alone (documented limit:
+// "ليفربول" misspelled with no sibling word is not corrected).
+// Attached prefixes (ال، و/ف/ب/ل/ك) are stripped for matching and
+// preserved in the replacement. Canonical names come from the
+// worker's own MATCH_TEAMS_EN Arabic side (440 base names), the
+// same table the match-dedup and scorer checks use. Returns
+// {text, fixed} where fixed lists "wrong→right" pairs.
+function editDistIsOne(a, b) {
+  if (a === b) return false;
+  const la = a.length, lb = b.length;
+  if (Math.abs(la - lb) > 1) return false;
+  if (la === lb) {
+    let diff = 0;
+    for (let i = 0; i < la; i++) if (a[i] !== b[i] && ++diff > 1) return false;
+    return diff === 1;
+  }
+  const [s, l] = la < lb ? [a, b] : [b, a]; // s shorter by exactly 1
+  let i = 0, j = 0, skipped = false;
+  while (i < s.length && j < l.length) {
+    if (s[i] === l[j]) { i++; j++; }
+    else if (!skipped) { skipped = true; j++; }
+    else return false;
+  }
+  return true;
+}
+let _clubNameIndex = null;
+function clubNameIndex() {
+  if (_clubNameIndex) return _clubNameIndex;
+  const idx = new Map();
+  const seen = new Set();
+  for (const [, ar] of MATCH_TEAMS_EN) {
+    const base = String(ar).split("|")[0].replace(/ للسيدات$/, "").trim();
+    if (!base || seen.has(base)) continue;
+    seen.add(base);
+    const table = base.split(/\s+/).filter(Boolean);
+    if (table.length < 2 || table.length > 4) continue;
+    const norm = table.map((w) => normArKey(w));
+    table.forEach((w, pos) => {
+      const k = norm[pos];
+      if (!idx.has(k)) idx.set(k, []);
+      idx.get(k).push({ norm, table, pos });
+    });
+  }
+  _clubNameIndex = idx;
+  return idx;
+}
+function correctNearMissTeamNames(text) {
+  const src = String(text || "");
+  const idx = clubNameIndex();
+  // Each raw word carries its plausible cores, full word FIRST:
+  // the word itself, then ال-stripped, prefix-stripped (و/ف/ب/ل/ك),
+  // prefix+ال-stripped. A position matches a canonical word when ANY
+  // core is exactly equal to it, and is a near-miss when any core is
+  // at edit distance 1 — so "وبوروسيا" resolves exactly (no change),
+  // "وبورسيا" corrects to "وبوروسيا" (prefix preserved), and bare
+  // "بورسيا" corrects to "بوروسيا" (the full word is tried before
+  // any strip, so its ب is never eaten — the first version stripped
+  // blindly and turned "وبوروسيا" into "وببوروسيا").
+  const words = [];
+  for (const m of src.matchAll(/[\u0600-\u06FF]+/gu)) {
+    const raw = m[0];
+    const variants = [];
+    const seen = new Set();
+    const push = (core, off) => {
+      if (core.length < 3 || seen.has(core)) return;
+      seen.add(core);
+      variants.push({ core, start: m.index + off, norm: normArKey(core) });
+    };
+    push(raw, 0);
+    if (raw.startsWith("ال") && raw.length > 3) push(raw.slice(2), 2);
+    if (raw.length > 3 && "وفبلك".includes(raw[0])) {
+      push(raw.slice(1), 1);
+      const rest = raw.slice(1);
+      if (rest.startsWith("ال") && rest.length > 3) push(rest.slice(2), 3);
+    }
+    words.push({ variants });
+  }
+  if (words.length < 2) return { text: src, fixed: [] };
+  const fixed = [];
+  let out = src;
+  let shift = 0; // replacement length drift vs the original string
+  for (let i = 0; i < words.length;) {
+    let applied = null;
+    for (let len = 2; len <= 4 && i + len <= words.length; len++) {
+      const cands = new Map();
+      for (let j = 0; j < len; j++) {
+        for (const v of words[i + j].variants) {
+          for (const e of idx.get(v.norm) || []) {
+            if (e.norm.length !== len || e.pos !== j) continue;
+            cands.set(e.norm.join(" "), e);
+          }
+        }
+      }
+      const corrections = [];
+      for (const e of cands.values()) {
+        let miss = -1, missVar = null, missOk = true;
+        for (let j = 0; j < len; j++) {
+          const vs = words[i + j].variants, cw = e.norm[j];
+          if (vs.some((v) => v.norm === cw)) continue; // exact, any core
+          let near = null;
+          for (const v of vs) {
+            if (v.core.length < 3 || cw.length < 3) continue;
+            if (editDistIsOne(v.norm, cw)) { near = v; break; }
+          }
+          if (!near) { missOk = false; break; }
+          if (miss !== -1) { missOk = false; break; }
+          miss = j; missVar = near;
+        }
+        if (missOk && miss !== -1) corrections.push({ pos: miss, wrong: missVar.core, right: e.table[miss], span: missVar });
+      }
+      // Unambiguous only: every matching name must agree on the same
+      // position and replacement word. An ambiguous window does not
+      // apply — but a longer window starting here may still match, so
+      // only break out of the length loop on a real application.
+      if (corrections.length) {
+        const first = corrections[0];
+        if (corrections.every((c) => c.pos === first.pos && c.right === first.right)) {
+          applied = { ...first, at: i + first.pos };
+          break;
+        }
+      }
+    }
+    if (applied) {
+      const from = applied.span.start + shift;
+      out = out.slice(0, from) + applied.right + out.slice(from + applied.span.core.length);
+      shift += applied.right.length - applied.span.core.length;
+      fixed.push(applied.wrong + "→" + applied.right);
+      i = applied.at + 1;
+    } else {
+      i++;
+    }
+  }
+  return { text: out, fixed };
+}
+
 // Deterministic name canonicalization: replace every whole occurrence
 // of a known-wrong Arabic name with the canonical form. Returns
 // {text, fixed} where fixed lists the wrong forms replaced.
@@ -2675,6 +2919,12 @@ function canonicalizeArNames(text) {
       fixed.push(bad);
     }
   }
+  // 2026-11-25 (Sports post 122114156865518080): near-miss club
+  // names ("بورسيا دورتموند") are not in AR_NAME_FIXES — correct
+  // them against the worker's own name table (anchored + unambiguous
+  // only, see correctNearMissTeamNames).
+  const nm = correctNearMissTeamNames(out);
+  if (nm.fixed.length) { out = nm.text; fixed.push(...nm.fixed); }
   return { text: out, fixed };
 }
 
@@ -2994,10 +3244,219 @@ function isDecisionRestoration(headline, body) {
   return court || stripVerb;
 }
 
+// National-team country table (fix 2026-11-25, Sports post
+// 122114017071518080): [English names, Arabic name, Arabic
+// adjective]. Detection runs over the source (EN or AR); the "text
+// names it" check accepts the Arabic name or adjective.
+const NATIONAL_TEAM_COUNTRIES = [
+  { en: ["algeria", "algerian"], ar: "الجزائر", adj: "الجزائري" },
+  { en: ["morocco", "moroccan"], ar: "المغرب", adj: "المغربي" },
+  { en: ["tunisia", "tunisian"], ar: "تونس", adj: "التونسي" },
+  { en: ["egypt", "egyptian"], ar: "مصر", adj: "المصري" },
+  { en: ["senegal", "senegalese"], ar: "السنغال", adj: "السنغالي" },
+  { en: ["nigeria", "nigerian"], ar: "نيجيريا", adj: "النيجيري" },
+  { en: ["ghana", "ghanaian"], ar: "غانا", adj: "الغاني" },
+  { en: ["cameroon", "cameroonian"], ar: "الكاميرون", adj: "الكاميروني" },
+  { en: ["mali", "malian"], ar: "مالي", adj: "المالي" },
+  { en: ["ivory coast", "cote d'ivoire", "côte d'ivoire", "ivorian"], ar: "كوت ديفوار", adj: "الإيفواري" },
+  { en: ["dr congo", "democratic republic of congo"], ar: "الكونغو الديمقراطية", adj: "الكونغولي" },
+  { en: ["republic of congo", "congo-brazzaville"], ar: "الكونغو", adj: "الكونغولي" },
+  { en: ["south africa", "south african"], ar: "جنوب إفريقيا", adj: "الجنوب إفريقي" },
+  { en: ["kenya", "kenyan"], ar: "كينيا", adj: "الكيني" },
+  { en: ["ethiopia", "ethiopian"], ar: "إثيوبيا", adj: "الإثيوبي" },
+  { en: ["libya", "libyan"], ar: "ليبيا", adj: "الليبي" },
+  { en: ["guinea", "guinean"], ar: "غينيا", adj: "الغيني" },
+  { en: ["burkina faso", "burkinabe"], ar: "بوركينا فاسو", adj: "البوركينابي" },
+  { en: ["zambia", "zambian"], ar: "زامبيا", adj: "الزامبي" },
+  { en: ["angola", "angolan"], ar: "أنغولا", adj: "الأنغولي" },
+  { en: ["gabon", "gabonese"], ar: "الغابون", adj: "الغابوني" },
+  { en: ["liberia", "liberian"], ar: "ليبيريا", adj: "الليبيري" },
+  { en: ["guinea-bissau", "bissau-guinean"], ar: "غينيا بيساو", adj: "الغيني بيساو" },
+  { en: ["south sudan", "south sudanese"], ar: "جنوب السودان", adj: "الجنوب سوداني" },
+  { en: ["sudan", "sudanese"], ar: "السودان", adj: "السوداني" },
+  { en: ["niger", "nigerien"], ar: "النيجر", adj: "النيجري" },
+  { en: ["france", "french"], ar: "فرنسا", adj: "الفرنسي" },
+  { en: ["spain", "spanish"], ar: "إسبانيا", adj: "الإسباني" },
+  { en: ["england", "english"], ar: "إنجلترا", adj: "الإنجليزي" },
+  { en: ["germany", "german"], ar: "ألمانيا", adj: "الألماني" },
+  { en: ["italy", "italian"], ar: "إيطاليا", adj: "الإيطالي" },
+  { en: ["portugal", "portuguese"], ar: "البرتغال", adj: "البرتغالي" },
+  { en: ["netherlands", "dutch"], ar: "هولندا", adj: "الهولندي" },
+  { en: ["belgium", "belgian"], ar: "بلجيكا", adj: "البلجيكي" },
+  { en: ["brazil", "brazilian"], ar: "البرازيل", adj: "البرازيلي" },
+  { en: ["argentina", "argentine", "argentinian"], ar: "الأرجنتين", adj: "الأرجنتيني" },
+  { en: ["uruguay", "uruguayan"], ar: "الأوروغواي", adj: "الأوروغوياني" },
+  { en: ["croatia", "croatian"], ar: "كرواتيا", adj: "الكرواتي" },
+  { en: ["denmark", "danish"], ar: "الدنمارك", adj: "الدنماركي" },
+  { en: ["sweden", "swedish"], ar: "السويد", adj: "السويدي" },
+  { en: ["norway", "norwegian"], ar: "النرويج", adj: "النرويجي" },
+  { en: ["poland", "polish"], ar: "بولندا", adj: "البولندي" },
+  { en: ["switzerland", "swiss"], ar: "سويسرا", adj: "السويسري" },
+  { en: ["turkey", "turkish", "türkiye"], ar: "تركيا", adj: "التركي" },
+  { en: ["saudi arabia", "saudi"], ar: "السعودية", adj: "السعودي" },
+  { en: ["qatar", "qatari"], ar: "قطر", adj: "القطري" },
+  { en: ["jordan", "jordanian"], ar: "الأردن", adj: "الأردني" },
+  { en: ["iraq", "iraqi"], ar: "العراق", adj: "العراقي" },
+  { en: ["palestine", "palestinian"], ar: "فلسطين", adj: "الفلسطيني" },
+  { en: ["united states", "usa", "american"], ar: "الولايات المتحدة", adj: "الأمريكي" },
+  { en: ["mexico", "mexican"], ar: "المكسيك", adj: "المكسيكي" },
+  { en: ["japan", "japanese"], ar: "اليابان", adj: "الياباني" },
+  { en: ["south korea", "korean"], ar: "كوريا الجنوبية", adj: "الكوري" },
+  { en: ["australia", "australian"], ar: "أستراليا", adj: "الأسترالي" },
+];
+// Plain Arabic normalization for country matching (tashkeel +
+// hamza + ة/ى only — no س-family collapse, so "مصر" stays "مصر").
+function normCountryAr(s) {
+  return String(s || "").replace(/[\u064B-\u0652\u0670\u0640]/g, "").replace(/[أإآٱ]/g, "ا").replace(/ى/g, "ي").replace(/ة/g, "ه");
+}
+// Accepted normalized forms of a country in Arabic text: the name,
+// the (masculine) adjective, and the feminine adjective ("السنغالي"
+// / "السنغالية" → "السنغاليه" after normalization).
+function countryForms(c) {
+  const ar = normCountryAr(c.ar), adj = normCountryAr(c.adj);
+  return [ar, adj, adj + "ه"];
+}
+// Countries named in the source story (title + description, EN or
+// AR). Returns a Set of Arabic country names. Two disambiguations:
+// "Guinea-Bissau" must not also count as "Guinea", and "South
+// Sudan" must not also count as "Sudan".
+function detectSourceCountries(item) {
+  const raw = (item?.title || "") + " " + slotSourceText(item || {});
+  const srcEn = raw.toLowerCase();
+  const srcAr = normCountryAr(raw);
+  const found = new Set();
+  for (const c of NATIONAL_TEAM_COUNTRIES) {
+    let hit = false;
+    for (const en of c.en) {
+      const esc = escapeRegExp(en);
+      if (new RegExp(`\\b${esc}(?![-a-z])`).test(srcEn)) { hit = true; break; }
+    }
+    if (!hit) {
+      const forms = countryForms(c);
+      const re = (w) => new RegExp(`(?<![\\u0600-\\u06FF])${escapeRegExp(w)}(?![\\u0600-\\u06FF])`);
+      if (forms.some((f) => re(f).test(srcAr))) hit = true;
+    }
+    if (hit) found.add(c.ar);
+  }
+  if (found.has("غينيا بيساو")) {
+    const enLeft = srcEn.replace(/guinea-bissau/g, "");
+    const arLeft = srcAr.replace(/غينيا بيساو/g, "");
+    const guineaLeft = /\bguinea(?![-a-z])/.test(enLeft) || /(?<![\u0600-\u06FF])غينيا(?![\u0600-\u06FF])/.test(arLeft);
+    if (!guineaLeft) found.delete("غينيا");
+  }
+  if (found.has("جنوب السودان")) {
+    const enLeft = srcEn.replace(/south sudan/g, "");
+    const arLeft = srcAr.replace(/جنوب السودان/g, "");
+    const sudanLeft = /\bsudan(?![-a-z])/.test(enLeft) || /(?<![\u0600-\u06FF])السودان(?![\u0600-\u06FF])/.test(arLeft);
+    if (!sudanLeft) found.delete("السودان");
+  }
+  return found;
+}
+// National-team country gate (fix 2026-11-25, Sports post
+// 122114017071518080): the post said the Paralympic Committee
+// announced "المنتخب الوطني" (the national team) squad for the Deaf
+// AFCON — naming NO country. On an Algerian page readers read it as
+// Algeria, but Algeria is not in the tournament and no Algerian
+// announcement exists; the real announcement in that window was
+// Senegal's. A national-team story must name its country explicitly
+// in the text — never a bare "المنتخب الوطني" unless the story is
+// verifiably Algeria's (the source names Algeria and no other
+// country). A country named anywhere in the text cures the bare
+// reference (the reader can resolve it). Grade C (re-pick, never
+// repair). Known limit: a source that names the country only by
+// nickname ("the Black Stars") detects no country, so a bare
+// reference fails — the cost is one re-pick, never a bad post.
+function checkNationalTeamCountry(headline, body, item) {
+  const text = normCountryAr((headline || "") + " " + (body || ""));
+  const words = text.split(/[^\u0600-\u06FF]+/).filter(Boolean);
+  let bare = false;
+  for (let i = 0; i + 1 < words.length; i++) {
+    if (words[i] !== "المنتخب" || words[i + 1] !== "الوطني") continue;
+    const after = words.slice(i + 2, i + 5);
+    const named = NATIONAL_TEAM_COUNTRIES.some((c) => countryForms(c).some((f) => after.includes(f)));
+    if (!named) { bare = true; break; }
+  }
+  if (!bare) return { ok: true };
+  const namedAny = NATIONAL_TEAM_COUNTRIES.some((c) => countryForms(c).some((f) => words.includes(f)));
+  if (namedAny) return { ok: true };
+  const src = detectSourceCountries(item);
+  if (src.size === 1 && src.has("الجزائر")) return { ok: true };
+  return { ok: false, bad: ["national-team-country"] };
+}
+
+// Women's-competition qualifier (fix 2026-11-25, Sports post
+// 122114119707518080): Crystal Palace WOMEN were docked points in
+// the WSL, but the post never said "للسيدات" — readers took it for
+// the men's Premier League team. When the source says the story is a
+// women's competition (isWomensStory), the Arabic text must say so
+// explicitly. A gender-agreement gate cannot see a missing
+// qualifier. Grade C (re-pick, never repair).
+function checkWomensQualifier(headline, body, item) {
+  if (!isWomensStory(item, headline, body)) return { ok: true };
+  const text = (headline || "") + " " + (body || "");
+  if (/للسيدات|السيدات|النسائية|النسائي/.test(text)) return { ok: true };
+  return { ok: false, bad: ["womens-qualifier"] };
+}
+
+// Stale-roundup contradiction (fix 2026-11-25, Sports post
+// 122114160069518080): the post reported Deniz Gül's 77' goal for
+// Galatasaray AND, in the same post, that a goalless draw
+// "dominated" Galatasaray–Villa after 75 minutes — a stale 0-0
+// snapshot mixed with the newer goal. There is no separate roundup
+// builder: the post is composed by the slot/breaking LLM writer from
+// a multi-match feed item, so the fix is a consistency gate on the
+// composed text, grounded in the source: a goalless claim about a
+// match the source reports a goal for is stale. Pair-scoped (a
+// genuinely goalless match in the same roundup still passes), and a
+// first-half goalless line ("انتهى الشوط الأول بالتعادل السلبي") is
+// exempt — a halftime state is legitimately goalless even when the
+// match later had goals. Grade C (re-pick, never repair). Known
+// limit: a source that reports the goal in a clause naming no teams
+// (a minute-by-minute live blog) fails open — the cost is a missed
+// catch, not a false positive.
+const GOALLESS_RE = /(التعادل السلبي|تعادل سلبي|تعادل دون أهداف|تعادل بدون أهداف|بدون أهداف|دون أهداف)/;
+const GOAL_WORDS_EN = /\b(goal|goals|scored|scores|scoring|header|winner|beat|beats|beaten|won|victory)\b/i;
+const GOAL_WORDS_AR = /سجل|سجلت|أحرز|أحرزت/;
+function clauseGoalEvidence(clause) {
+  if (scorePairsIn(clause).some((p) => p.a + p.b > 0)) return true;
+  if (GOAL_WORDS_EN.test(clause) || GOAL_WORDS_AR.test(clause)) return true;
+  return false;
+}
+function checkGoallessContradiction(headline, body, item) {
+  const text = (headline || "") + "\n" + (body || "");
+  const clauses = text.split(/[.!؟؛،\n]+/).map((s) => s.trim()).filter(Boolean);
+  const src = (item?.title || "") + "\n" + slotSourceText(item || {});
+  const srcClauses = src.split(/[.!؟؛،\n]+/).map((s) => s.trim()).filter(Boolean);
+  for (let ci = 0; ci < clauses.length; ci++) {
+    const cl = clauses[ci];
+    if (!GOALLESS_RE.test(cl)) continue;
+    if (/الشوط الأول/.test(cl)) continue; // halftime state — exempt
+    const pair = extractMatchTeams(cl, "ar");
+    if (!pair) continue; // cannot scope the claim — fail open
+    const key = pair[0] + "|" + pair[1];
+    // (a) the same clause also reports a goal for the pair, or (b)
+    // another clause of the composed text does, or (c) the source does.
+    const goalClauses = clauses.filter((_, i) => i !== ci);
+    if (clauseGoalEvidence(cl.replace(GOALLESS_RE, ""))) return { ok: false, bad: ["goalless:" + key] };
+    for (const other of goalClauses) {
+      const op = extractMatchTeams(other, "ar");
+      if (op && op[0] + "|" + op[1] === key && clauseGoalEvidence(other)) return { ok: false, bad: ["goalless:" + key] };
+    }
+    for (const scl of srcClauses) {
+      const sp = extractMatchTeams(scl, "en") || extractMatchTeams(scl, "ar");
+      if (sp && sp[0] + "|" + sp[1] === key && clauseGoalEvidence(scl)) return { ok: false, bad: ["goalless:" + key] };
+    }
+  }
+  return { ok: true };
+}
+
 // One call for the ladder: restoration verb, then (on a DECISION-based
-// restoration story) the why-context, then staleness. Returns {ok:true}
-// or {ok:false, reason, bad} with reason in restoration-verb |
-// restoration-context | stale-framing. Pure function — the ladder logs.
+// restoration story) the why-context, then national-team country,
+// women's qualifier, goalless contradiction, then staleness.
+// Returns {ok:true} or {ok:false, reason, bad} with reason in
+// restoration-verb | restoration-context | national-team-country |
+// womens-qualifier | goalless-contradiction | stale-framing. Pure
+// function — the ladder logs.
 function checkWriterMeaning(headline, body, item) {
   const rv = checkRestorationVerbs(headline, body);
   if (!rv.ok) return { ok: false, reason: "restoration-verb", bad: rv.bad };
@@ -3005,8 +3464,39 @@ function checkWriterMeaning(headline, body, item) {
     const rc = checkRestorationContext(headline, body);
     if (!rc.ok) return { ok: false, reason: "restoration-context", bad: rc.bad };
   }
+  // 2026-11-25 (Sports posts 122114017071518080 + 122114119707518080
+  // + 122114160069518080): three more meaning gates — national-team
+  // country, women's qualifier, goalless contradiction. Grade C
+  // (re-pick, never repair), same doctrine as the restoration gates.
+  const nt = checkNationalTeamCountry(headline, body, item);
+  if (!nt.ok) return { ok: false, reason: "national-team-country", bad: nt.bad };
+  const wq = checkWomensQualifier(headline, body, item);
+  if (!wq.ok) return { ok: false, reason: "womens-qualifier", bad: wq.bad };
+  const gc = checkGoallessContradiction(headline, body, item);
+  if (!gc.ok) return { ok: false, reason: "goalless-contradiction", bad: gc.bad };
   const sf = checkStaleFraming(headline, body, item);
   if (!sf.ok) return { ok: false, reason: "stale-framing", bad: sf.bad };
+  return { ok: true };
+}
+
+// Breaking-path writer gate (fix 2026-11-25): the breaking writer
+// had NO gates at all — only name canonicalization + the scorer
+// crosscheck — so three live breaking posts shipped errors the slot
+// ladder would have caught (bare "المنتخب الوطني" with no country,
+// a stale 0-0 line contradicting the goal in the same post, future
+// framing of a finished final). A breaking post runs the same
+// meaning gates as the ladder, plus script purity and the
+// points-deduction check; a fail skips the post (a missed post
+// beats a bad post), exactly like the scorer crosscheck. No gender
+// gate here: breaking stays urgent and exempt from slot gates, as
+// before (the 24 Nov comment on the breaking branch).
+function checkBreakingText(body, item) {
+  const sp = checkScriptPurity("", body);
+  if (!sp.ok) return { ok: false, reason: "script-purity", bad: sp.bad };
+  const wm = checkWriterMeaning("", body, item);
+  if (!wm.ok) return wm;
+  const pd = checkPointsDeduction("", body, item);
+  if (!pd.ok) return { ok: false, reason: "fact-check", bad: pd.bad };
   return { ok: true };
 }
 
@@ -3026,7 +3516,9 @@ const LLM_REPAIR_PROMPT =
   // 2026-11-24 (Senegal/CAS): keep the restoration rules through a
   // repair — the repair preserves wording literally, so a reversed
   // verb would survive it unless the prompt restates the rule.
-  " وإذا كان الخبر عن استعادة لقب، حافظ على «تستعيد» أو «أُعيد اللقب إلى» — ولا تكتب «تُعيد» أو «يعيد» أو «أعاد» عن الطرف الذي استعاد اللقب. ولا تكتب عن مباراة انتهت بصيغة المستقبل.";
+  " وإذا كان الخبر عن استعادة لقب، حافظ على «تستعيد» أو «أُعيد اللقب إلى» — ولا تكتب «تُعيد» أو «يعيد» أو «أعاد» عن الطرف الذي استعاد اللقب. ولا تكتب عن مباراة انتهت بصيغة المستقبل." +
+  // 2026-11-25: keep the new rules through a repair too.
+  " وإذا كان الخبر عن منتخب وطني فاذكر اسم بلده صراحةً ولا تكتب «المنتخب الوطني» وحده إلا للمنتخب الجزائري. وإذا كان الخبر عن منافسة نسائية فاذكر «للسيدات» صراحةً. ولا تخلط التعادل السلبي القديم مع هدف أحدث في نفس المباراة.";
 const SLOT_LADDER_DEADLINE_MS = 60000; // whole-slot LLM deadline, from ladder start
 const SLOT_LADDER_MAX_PICKS = 3; // 1 pick + 2 re-picks
 const SLOT_LADDER_MAX_REPAIRS = 2; // max repair attempts per slot
@@ -5361,6 +5853,15 @@ async function postPickedItem(env, page, date, picked, seen, recordKey, base, at
         return { ok: false, reason: "scorer-unverified" };
       }
       body = checked.text;
+      // 2026-11-25 (morning audit): breaking posts now run the
+      // writer-meaning gates (checkBreakingText) — three live breaking
+      // posts shipped ladder-catchable errors. A fail skips the post,
+      // exactly like the scorer crosscheck above.
+      const bt = checkBreakingText(body, picked);
+      if (!bt.ok) {
+        log("slot_failed", { ...base, reason: "breaking text failed: " + bt.reason, bad: (bt.bad || []).join(",").slice(0, 120) });
+        return { ok: false, reason: bt.reason };
+      }
       message = buildBreakingMessage(category, body, picked.sourceName);
       // MATCH-DEDUP write-only (2026-11-23): a breaking post is exempt
       // from the CHECK (urgency), but when it IS a match result it
@@ -6424,6 +6925,13 @@ const LLM_SYSTEM_PROMPT_SPORTS =
   "(7) الأهداف: لا تنسب للاعب أكثر من هدف إلا إذا ذكر النص صراحةً عدد أهدافه — الهدف الواحد مع تمريرة حاسمة ليس هدفين، والثنائية تعني هدفين للاعب نفسه. " +
   "(8) الاستعادة: إذا كان الخبر عن لقب أو بطولة استُعيدت، اكتب «تستعيد» أو «أُعيد اللقب إلى» — ولا تكتب أبداً «تُعيد» أو «يعيد» أو «أعاد» أو «أعادت» عن الطرف الذي استعاد اللقب. واذكر من سحب اللقب ومتى ومن أعاده ومتى، فقط إن ذكرها النص حرفياً. " +
   "(9) الزمن: لا تكتب عن مباراة أو نهائي بصيغة المستقبل (ستقام، المقبلة، قبل المباراة، لضمان سير) إذا كان النص نفسه يذكر أن المباراة انتهت أو يذكر نتيجتها. " +
+  // 2026-11-25 (morning audit): (10) المنتخب الوطني والمنافسة
+  // النسائية، (11) التعادل السلبي، (12) توقيت الواقعة — the
+  // breaking path now gates these (checkBreakingText); the prompt is
+  // the first-try help.
+  "(10) المنتخب الوطني: إذا كان الخبر عن منتخب وطني فاذكر اسم بلده صراحةً (مثل «المنتخب السنغالي»)، ولا تكتب «المنتخب الوطني» وحده إلا إذا كان الخبر عن المنتخب الجزائري. وإذا كان الخبر عن منافسة نسائية فاذكر «للسيدات» صراحةً. " +
+  "(11) التعادل السلبي: لا تخلط لقطة قديمة من مباراة (مثل التعادل السلبي بعد 75 دقيقة) مع هدف أحدث في نفس المباراة — إذا ذُكر هدف في المباراة فلا تكتب أن التعادل السلبي سيطر عليها. " +
+  "(12) توقيت الواقعة: لا تنسب واقعة إلى ما قبل المباراة النهائية إلا إذا ذكر النص صراحةً أنها وقعت قبلها؛ وإذا ذكر النص تاريخ الواقعة فاذكره كما هو. " +
   "لا عنوان ولا مقدمة ولا روابط. اكتب نص المنشور كاملاً — سيُنشر كما كتبته، دون عنوان المصدر. " +
   "لا تذكر إسرائيل أو الإمارات، ولا أي عملة من هذه: ILS AED.";
 
@@ -7643,4 +8151,4 @@ export default {
 // F2 test surface (2026-11-21): named exports for the node test harness
 // (test-f2-arabic-ladder.mjs) only. The Worker entrypoint is the default
 // export above; these add no runtime behaviour.
-export { diagnoseSlotLlm, gradeSlotDiag, parseSlotLlm, validArabicText, arabicRatio, repairLegs, repairSlotLlm, slotLadder, postPickedItem, runSlot, pickFreshItem, searchKeenable, searchSerper, parseSerperDate, searchYoucom, parseYoucomSSE, mapYoucomResults, callLLM, llmLegs, loadBreakers, LLM_SLOT_PROMPT, LLM_REPAIR_PROMPT, LLM_SYSTEM_PROMPT_SPORTS, SLOT_LADDER_DEADLINE_MS, scoreSlotItem, hasConcreteFact, fnv1a, guardianArticlePhotoFromHtml, fetchGuardianArticlePhoto, upgradeGuardianPhotos, isGuardianItem, checkSlotFacts, checkRestorationVerbs, checkRestorationContext, checkStaleFraming, checkWriterMeaning, isRestorationStory, isDecisionRestoration, normArTokens, slotSourceText, checkArabicTypos, extractMatchKey, extractMatchTeams, isMatchStory, loadPostedMatches, savePostedMatches, normArKey, normLatin, stripArTeamPrefix, arTeamTokens, canonicalizeArNames, checkGenderAgreement, finalizeSlotText, isWomensStory, AR_NAME_FIXES, extractScorerClaims, applyClaimVerdicts, crosscheckBreakingScorers, breakingLatinTeams, fmFindMatch, fmScorerCounts, fmTeamKey, arNameSkeleton, latinNameSkeleton, scorerNamesMatch };
+export { diagnoseSlotLlm, gradeSlotDiag, parseSlotLlm, validArabicText, arabicRatio, repairLegs, repairSlotLlm, slotLadder, postPickedItem, runSlot, pickFreshItem, searchKeenable, searchSerper, parseSerperDate, searchYoucom, parseYoucomSSE, mapYoucomResults, callLLM, llmLegs, loadBreakers, LLM_SLOT_PROMPT, LLM_REPAIR_PROMPT, LLM_SYSTEM_PROMPT_SPORTS, SLOT_LADDER_DEADLINE_MS, scoreSlotItem, hasConcreteFact, fnv1a, guardianArticlePhotoFromHtml, fetchGuardianArticlePhoto, upgradeGuardianPhotos, isGuardianItem, checkSlotFacts, checkRestorationVerbs, checkRestorationContext, checkStaleFraming, checkWriterMeaning, isRestorationStory, isDecisionRestoration, normArTokens, slotSourceText, checkArabicTypos, extractMatchKey, extractMatchTeams, isMatchStory, loadPostedMatches, savePostedMatches, normArKey, normLatin, stripArTeamPrefix, arTeamTokens, canonicalizeArNames, checkGenderAgreement, finalizeSlotText, isWomensStory, AR_NAME_FIXES, extractScorerClaims, applyClaimVerdicts, crosscheckBreakingScorers, breakingLatinTeams, fmFindMatch, fmScorerCounts, fmTeamKey, arNameSkeleton, latinNameSkeleton, scorerNamesMatch, foreignScriptLetters, checkScriptPurity, correctNearMissTeamNames, editDistIsOne, checkNationalTeamCountry, detectSourceCountries, checkWomensQualifier, checkGoallessContradiction, checkPointsDeduction, checkBreakingText };
