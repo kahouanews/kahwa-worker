@@ -110,8 +110,8 @@ check("E2 PASS: body without «النتائج الحالية» does not fire (st
   checkCurrentScoresFreshness(GOR_H, "تقدم برشلونة على صباح بهدف مقابل لا شيء، وتعادل سلافيا براغ مع فياريال بدون أهداف.", GOR_ITEM, NOW_2005).ok === true);
 check("E2 DIGIT PATH: «النتائج الحالية» + a digit pair (4-0) from a stale source fails",
   checkCurrentScoresFreshness(GOR_H, "تشير النتائج الحالية إلى فوز برشلونة 4-0 على صباح.", GOR_ITEM, NOW_2005).ok === false);
-check("E2 PASS: missing pubDate fails open",
-  checkCurrentScoresFreshness(GOR_H, GOR_B, { ...GOR_ITEM, pubDate: undefined }, NOW_2005).ok === true);
+check("E2 FAIL-CLOSED (radical freshness fix 2026-11-26, audit A H9): missing pubDate fails",
+  checkCurrentScoresFreshness(GOR_H, GOR_B, { ...GOR_ITEM, pubDate: undefined }, NOW_2005).ok === false);
 
 // ---------- ERROR 3: Garnacho headline–body current situation ----------
 const GAR_H = "وضعية غارناتشو الحالية مع أستون فيلا";

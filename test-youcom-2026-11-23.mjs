@@ -49,8 +49,20 @@ check("mapYoucomResults merges web + news (2 web + 1 news)",
   MAPPED.length === 3);
 check("mapped item has the worker shape (title/link/guid/description/pubDate/sourceName)",
   MAPPED[0] && MAPPED[0].title === "خبر عاجل" && MAPPED[0].link === "https://example.com/a"
-  && MAPPED[0].guid === "https://example.com/a" && MAPPED[0].pubDate === "2026-11-23T14:00:00"
+  && MAPPED[0].guid === "https://example.com/a" && MAPPED[0].pubDate === ""
   && MAPPED[0].sourceName === "You.com بحث");
+// Radical freshness fix (2026-11-26, audit A H4): web[] page_age is a
+// page-modification date, not a publish date — web items use `date`
+// only (no date -> undated); news[] items keep page_age.
+check("mapped web[] item ignores page_age (undated without a date)",
+  MAPPED[0].pubDate === "" && MAPPED[1].pubDate === "");
+check("mapped news[] item keeps page_age",
+  MAPPED[2].pubDate === "2026-11-23T14:05:00");
+check("mapped web[] item uses `date` when present",
+  (() => {
+    const r = mapYoucomResults({ content: [{ type: "text", text: JSON.stringify({ results: { web: [{ url: "https://x/w", title: "t", date: "2026-11-23T12:00:00", page_age: "2026-11-23T14:00:00" }] } }) }] });
+    return r.length === 1 && r[0].pubDate === "2026-11-23T12:00:00";
+  })());
 check("mapped description prefers highlights joined",
   MAPPED[0].description === "أول جملة ثاني جملة");
 check("mapped description falls back to description field",

@@ -263,11 +263,15 @@ installStub();
   check("gate: false HT claim 2-0 (HT was 0-1) -> REJECT live-score", r.ok === false && r.reason === "live-score", JSON.stringify(r));
 }
 {
-  // FotMob dead: fail-open, post as-is (publishing never stops).
+  // FotMob dead: FAIL-CLOSED since the radical freshness fix
+  // (2026-11-26, audit B H5) — a score claim that cannot be verified
+  // because FotMob is unreachable must not post as-is (a missed post
+  // beats a wrong score). Unmapped teams / missing details still
+  // fail open (data gap, not outage).
   stubCfg = { bundle: null, bundleY: null, details: {}, fail: true };
   const env = {};
   const r = await checkLiveMatchFacts(env, GORDON_H, GORDON_B, DUMMY_ITEM, POST_TIME, {});
-  check("gate: fetch failure -> FAIL OPEN (verbatim post passes)", r.ok === true && r.failopen === true, JSON.stringify(r));
+  check("gate: fetch failure -> FAIL CLOSED (live-unverifiable)", r.ok === false && r.reason === "live-unverifiable", JSON.stringify(r));
 }
 {
   // No claim: zero fetches (transfers, quotes, الكاف مارس).

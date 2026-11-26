@@ -221,11 +221,12 @@ installStub();
     r.ok === false && r.reason === "goal-count", JSON.stringify(r));
 }
 {
-  // FotMob dead: fail-open, post as-is (publishing never stops).
+  // FotMob dead: FAIL-CLOSED since the radical freshness fix
+  // (2026-11-26, audit B H5) — see test-live-score-gates-2026-11-25.mjs.
   stubCfg = { bundle: null, bundleY: null, details: {}, fail: true };
   const env = {};
   const r = await checkLiveMatchFacts(env, ISAK_H, ISAK_B, DUMMY_ITEM, POST_TIME, {});
-  check("gate: fetch failure -> FAIL OPEN (verbatim post passes)", r.ok === true && r.failopen === true, JSON.stringify(r));
+  check("gate: fetch failure -> FAIL CLOSED (live-unverifiable)", r.ok === false && r.reason === "live-unverifiable", JSON.stringify(r));
 }
 restoreFetch();
 
