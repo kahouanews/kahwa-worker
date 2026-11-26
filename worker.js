@@ -948,7 +948,12 @@ function parseRssItems(xml, feedUrl, maxItems = MAX_ITEMS_PER_FEED) {
     }
     const guid = tagContent(b, "guid") || link || title;
     const desc = tagContent(b, "description") || tagContent(b, "summary") || tagContent(b, "content:encoded") || tagContent(b, "content") || "";
-    const pubDate = tagContent(b, "pubDate") || tagContent(b, "published") || tagContent(b, "updated") || "";
+    // 2026-11-26 (radical freshness fix, audit A H1): NO `updated`
+    // fallback — in Atom <updated> is last-modified, not publish time,
+    // so a live-blog item published 12 h ago but updated 5 min ago
+    // would masquerade as fresh. Items with neither pubDate nor
+    // published are undated and skipped at pick (existing behaviour).
+    const pubDate = tagContent(b, "pubDate") || tagContent(b, "published") || "";
     const item = { title, link, guid, description: desc, pubDate };
     // Image, when the item carries a usable one — see
     // extractItemImage (widest rendition + effective dimensions).
@@ -1192,6 +1197,7 @@ const LLM_SLOT_PROMPT =
   "الخلاصة يجب أن تذكر حقيقة ملموسة من الخبر: اسم لاعب أو فريق، ونتيجة أو رقم أو تاريخ — " +
   "فقط إن ذكرها الخبر حرفياً. لا تذكر أي رقم أو تاريخ أو اسم غير موجود حرفياً في الخبر؛ " +
   "إذا لم يذكر الخبر النتيجة أو التاريخ فلا تخترعهما، واكتب الخلاصة بدونهما. " +
+  "لا تكتب أبداً عبارة 'بنتيجة غير معروفة' أو ما يشبهها؛ إن لم تعرف النتيجة فلا تصغ المنشور كخبر نتيجة. " +
   "لا تبدأ بـ «ستستعرض» أو «تشير تقارير» ولا تكتب جملاً عامة بلا أسماء ولا أرقام." +
   // F2 §3D (2026-11-21): prompt hardening — pure simple Arabic only,
   // every name/club transliterated; short simple sentences instead of
@@ -2497,6 +2503,7 @@ function gradeSlotDiag(diag) {
   if (!diag) return "C";
   if (diag.ok) return "A";
   const r = diag.reason;
+  if (r === "live-unverifiable") return "C"; // 2026-11-26: FotMob unreachable for a score claim — re-pick, never repair (fail-closed, audit B H5)
   if (r === "unparseable" || r === "body-short") return "C";
   if (r === "headline-ratio" || r === "headline-latin-run") return "C";
   if (r === "body-filler") return "B";
@@ -3581,8 +3588,10 @@ function checkGoallessContradiction(headline, body, item) {
 // as current. Fires ONLY on "النتائج الحالية"/"النتائج حتى الآن" + at
 // least one score (a digit pair, or a worded score phrase — the live
 // post's scores were worded, not digitised) + pubDate > 15 min old.
-// Missing/unparseable pubDate → pass (fail-open). Grade C (re-pick,
-// never repair). nowMs is an optional post-time override (tests);
+// Missing/unparseable pubDate → FAIL (fail-closed, radical fix
+// 2026-11-26 audit A H9: a "current results" claim from an undated
+// source is unverifiable). Grade C (re-pick, never repair). nowMs is
+// an optional post-time override (tests);
 // production callers omit it and the gate uses Date.now().
 const WORDED_SCORE_RE = /(بهدف مقابل|بهدفين مقابل|بثلاثة أهداف مقابل|بدون أهداف|دون أهداف|تعادل سلبي|التعادل السلبي|بهدف نظيف|بهدفين نظيفين)/;
 function checkCurrentScoresFreshness(headline, body, item, nowMs) {
@@ -3590,7 +3599,7 @@ function checkCurrentScoresFreshness(headline, body, item, nowMs) {
   if (!/النتائج الحالية|النتائج حتى الآن/.test(text)) return { ok: true };
   if (scorePairsIn(text).length === 0 && !WORDED_SCORE_RE.test(text)) return { ok: true };
   const pub = Date.parse(item?.pubDate || "");
-  if (Number.isNaN(pub)) return { ok: true };
+  if (Number.isNaN(pub)) return { ok: false, bad: ["stale:current-scores-undated"] };
   const now = nowMs || Date.now();
   if (now - pub > 15 * 60 * 1000) return { ok: false, bad: ["stale:current-scores"] };
   return { ok: true };
@@ -5622,7 +5631,13 @@ async function searchKeenable(env, page) {
     if (!res.ok) { log("search_keen_fail", { page, status: res.status }); return []; }
     const body = await res.json();
     const results = Array.isArray(body.results) ? body.results : [];
-    log("search_keen_used", { page, query, count: results.length });
+    // 2026-11-26 (radical freshness fix, audit A H2): the raw
+    // published_at values were never logged, so a systematic
+    // fabrication (e.g. fetch/index time stamped as publish time)
+    // would be invisible. Log the first 3, truncated, so a bad
+    // date is observable in the tail. Log-only change.
+    log("search_keen_used", { page, query, count: results.length,
+      published_at: results.slice(0, 3).map((r) => String(r?.published_at || "").slice(0, 40)) });
     return results
       .filter((r) => r && r.url && r.title)
       .map((r) => ({ title: String(r.title), link: String(r.url), guid: String(r.url),
@@ -5656,6 +5671,13 @@ async function searchKeenable(env, page) {
 // day-precision date parses to midnight UTC and therefore almost
 // always fails the 240-min gate — honest: a bare date cannot prove
 // freshness inside 4 hours.
+// 2026-11-26 (radical freshness fix, audit A H3): relative labels are
+// TRUNCATED — "4 hours ago" means a true age of 4h00–4h59, so parsing
+// to exactly N units let ~5-h-old items pass the 240-min gate.
+// WORST-CASE rule: "N units ago" parses to now − (N+1) units + 1 s
+// ("4 hours ago" → age 4h59m59s → FAILS the gate; "3 hours ago" →
+// 3h59m59s → passes). Same rule for "an/a hour/day ago" and the
+// Arabic "قبل … واحدة/واحد" forms.
 // ------------------------------------------------------------------
 const SERPER_NEWS_URL = "https://google.serper.dev/news";
 function parseSerperDate(raw) {
@@ -5665,21 +5687,23 @@ function parseSerperDate(raw) {
   if (m) {
     const n = parseInt(m[1], 10);
     const unit = m[2].toLowerCase();
-    const ms = unit.startsWith("minute") ? n * 60000 : unit.startsWith("hour") ? n * 3600000 : n * 86400000;
-    return new Date(Date.now() - ms).toISOString();
+    const unitMs = unit.startsWith("minute") ? 60000 : unit.startsWith("hour") ? 3600000 : 86400000;
+    // Worst-case age: the label truncates, so the item may be almost
+    // one full unit older than N (see header comment).
+    return new Date(Date.now() - ((n + 1) * unitMs - 1000)).toISOString();
   }
-  if (/^an?\s+hour\s+ago$/i.test(s)) return new Date(Date.now() - 3600000).toISOString();
-  if (/^an?\s+day\s+ago$/i.test(s)) return new Date(Date.now() - 86400000).toISOString();
+  if (/^an?\s+hour\s+ago$/i.test(s)) return new Date(Date.now() - (2 * 3600000 - 1000)).toISOString();
+  if (/^an?\s+day\s+ago$/i.test(s)) return new Date(Date.now() - (2 * 86400000 - 1000)).toISOString();
   m = s.match(/^قبل\s+(\d+)\s*(دقيقة|دقائق|ساعة|ساعات|يوم|أيام)$/);
   if (m) {
     const n = parseInt(m[1], 10);
     const unit = m[2];
-    const ms = (unit === "دقيقة" || unit === "دقائق") ? n * 60000 : (unit === "ساعة" || unit === "ساعات") ? n * 3600000 : n * 86400000;
-    return new Date(Date.now() - ms).toISOString();
+    const unitMs = (unit === "دقيقة" || unit === "دقائق") ? 60000 : (unit === "ساعة" || unit === "ساعات") ? 3600000 : 86400000;
+    return new Date(Date.now() - ((n + 1) * unitMs - 1000)).toISOString();
   }
-  if (/^قبل\s+ساعة\s+واحدة$/.test(s)) return new Date(Date.now() - 3600000).toISOString();
-  if (/^قبل\s+دقيقة\s+واحدة$/.test(s)) return new Date(Date.now() - 60000).toISOString();
-  if (/^قبل\s+يوم(\s+واحد)?$/.test(s)) return new Date(Date.now() - 86400000).toISOString();
+  if (/^قبل\s+ساعة\s+واحدة$/.test(s)) return new Date(Date.now() - (2 * 3600000 - 1000)).toISOString();
+  if (/^قبل\s+دقيقة\s+واحدة$/.test(s)) return new Date(Date.now() - (2 * 60000 - 1000)).toISOString();
+  if (/^قبل\s+يوم(\s+واحد)?$/.test(s)) return new Date(Date.now() - (2 * 86400000 - 1000)).toISOString();
   m = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
   if (m) {
     const d = new Date(Date.UTC(parseInt(m[3], 10), parseInt(m[2], 10) - 1, parseInt(m[1], 10)));
@@ -5782,13 +5806,20 @@ function mapYoucomResults(result) {
   }
   if (!payload || typeof payload !== "object") return [];
   const res = payload.results || {};
-  const all = [...(Array.isArray(res.web) ? res.web : []), ...(Array.isArray(res.news) ? res.news : [])];
+  const web = Array.isArray(res.web) ? res.web : [];
+  const news = Array.isArray(res.news) ? res.news : [];
+  // 2026-11-26 (radical freshness fix, audit A H4): page_age on a
+  // web[] result is a page-MODIFICATION date, not a publish date —
+  // an evergreen page about yesterday's event would pass as fresh.
+  // web[] items use `date` ONLY (no date → undated → skipped at
+  // pick); news[] items keep `page_age || date`. Order unchanged.
+  const all = [...web.map((r) => ({ ...r, _youcomKind: "web" })), ...news.map((r) => ({ ...r, _youcomKind: "news" }))];
   return all
     .filter((r) => r && r.url && r.title)
     .slice(0, 5)
     .map((r) => ({ title: String(r.title), link: String(r.url), guid: String(r.url),
       description: String(((r.contents && Array.isArray(r.contents.highlights) ? r.contents.highlights.join(" ") : "") || r.description || "")),
-      pubDate: String(r.page_age || r.date || ""),
+      pubDate: String(r._youcomKind === "web" ? (r.date || "") : (r.page_age || r.date || "")),
       sourceName: "You.com بحث" }));
 }
 async function searchYoucom(env, page) {
@@ -5817,6 +5848,30 @@ async function searchYoucom(env, page) {
     log("search_youcom_fail", { page, reason: String((e && e.message) || e).slice(0, 120) });
     return [];
   }
+}
+
+// Freshness-first pick ordering (radical fix 2026-11-26, audit A H8):
+// the pick was highest-scorer, not freshest — a 239-min item beat a
+// 5-min item. Among items within 5 score points of the max, move the
+// freshest to the front; the rest keep score order. Unparseable /
+// missing age = Infinity, sorts last. Pure function.
+function reorderFreshestTop(ordered, nowMs) {
+  if (!Array.isArray(ordered) || ordered.length <= 1) return ordered;
+  const maxScore = Math.max(...ordered.map((it) => it.slotScore || 0));
+  const ageOf = (it) => {
+    const ms = Date.parse(it?.pubDate || "");
+    return Number.isNaN(ms) ? Infinity : (nowMs - ms);
+  };
+  let bestIdx = 0;
+  for (let i = 1; i < ordered.length; i++) {
+    if ((ordered[i].slotScore || 0) < maxScore - 5) break;
+    if (ageOf(ordered[i]) < ageOf(ordered[bestIdx])) bestIdx = i;
+  }
+  if (bestIdx === 0) return ordered;
+  const out = [...ordered];
+  const [freshest] = out.splice(bestIdx, 1);
+  out.unshift(freshest);
+  return out;
 }
 
 async function pickFreshItem(env, page, date, extraSeen = new Set(), extraMatches = new Set()) {
@@ -5888,9 +5943,9 @@ async function pickFreshItem(env, page, date, extraSeen = new Set(), extraMatche
   // Selection pass (shared by the feed-1 list and the fallback list):
   // highest scorer first, then the age / score / facts / photo gates.
   const selectFrom = (list) => {
-    const ordered = [...list]
+    const ordered = reorderFreshestTop([...list]
       .map((it) => ({ ...it, slotScore: scoreSlotItem(it).score }))
-      .sort((a, b) => (b.slotScore - a.slotScore) || ((b.corroborated ? 1 : 0) - (a.corroborated ? 1 : 0)));
+      .sort((a, b) => (b.slotScore - a.slotScore) || ((b.corroborated ? 1 : 0) - (a.corroborated ? 1 : 0))), nowMs);
     for (const it of ordered) {
       const hash = fnv1a((it.guid || it.link || it.title).trim());
       if (seen.has(hash) || extraSeen.has(hash)) continue;    // already posted today
@@ -6007,6 +6062,23 @@ async function hcPingHaya(env, ok, detail) {
 // here — the caller writes it once at the end of the call (KV write
 // budget: 1,000/day — per-post writes would break it at 300/day).
 // The hash is still added to `seen` in memory.
+// Publish-time freshness re-check (radical fix 2026-11-26, audit
+// A H7 / C H1): age was checked at pick time only, so a legal 239-min
+// pick went live at ~246 min (LLM + 5-min scheduler dueAt). Re-check
+// at publish time: slot limit 240 min, breaking limit 30 min.
+// Missing/unparseable pubDate fails (unverifiable). Pure function —
+// the caller logs slot_publish_stale and returns WITHOUT writing a
+// KV claim, so the T+90 sweep retries with a fresh pick.
+function checkPublishFreshness(picked, isBreaking, nowMs) {
+  const pub = Date.parse(picked?.pubDate || "");
+  if (Number.isNaN(pub)) return { ok: false, reason: "publish-stale", bad: ["publish-stale:undated"] };
+  const now = nowMs === undefined ? Date.now() : nowMs;
+  const ageMin = (now - pub) / 60000;
+  const limitMin = isBreaking ? 30 : 240;
+  if (ageMin < 0 || ageMin > limitMin) return { ok: false, reason: "publish-stale", bad: ["publish-stale:" + Math.round(ageMin) + "min>limit" + limitMin], ageMin };
+  return { ok: true, ageMin };
+}
+
 async function postPickedItem(env, page, date, picked, seen, recordKey, base, attempt, opts = {}) {
   const now = Date.now();
   // KV REDUCTION (2026-11-26, R1): burst records are write-only —
@@ -6125,6 +6197,25 @@ async function postPickedItem(env, page, date, picked, seen, recordKey, base, at
         return { ok: false, reason: "result-no-score" };
       }
       message = buildBreakingMessage(category, body, picked.sourceName);
+      // 2026-11-26 (radical freshness fix, audit B H4): breaking ran
+      // scorer-counts + checkBreakingText only — an invented number /
+      // date / score, or a wrong live score, shipped unchecked. Run
+      // the full fact check and the FotMob live-score gate here, same
+      // log mapping as the News/Haya path. Placed AFTER the message
+      // build (order preserved: checkBreakingText first, then these);
+      // the two-post fix inserts checkResultHasScore immediately
+      // BEFORE the message line — a different anchor, so the rebase
+      // is mechanical. A fail returns before the message is used.
+      const bfc = checkSlotFacts("", body, picked);
+      if (!bfc.ok) {
+        log("slot_fact_fail", { ...base, bad: (bfc.bad || []).join(",").slice(0, 120) });
+        return { ok: false, reason: "fact check" };
+      }
+      const blive = await checkLiveMatchFacts(env, "", body, picked, Date.now(), base);
+      if (!blive.ok) {
+        log(blive.reason === "fixture-pairing" ? "slot_fixture_fail" : "slot_live_score_fail", { ...base, bad: (blive.bad || []).join(",").slice(0, 120) });
+        return { ok: false, reason: blive.reason };
+      }
       // MATCH-DEDUP write-only (2026-11-23): a breaking post is exempt
       // from the CHECK (urgency), but when it IS a match result it
       // records its pair so a later slot cannot re-post the same
@@ -6158,6 +6249,18 @@ async function postPickedItem(env, page, date, picked, seen, recordKey, base, at
       if (!fc.ok) {
         log("slot_fact_fail", { ...base, bad: fc.bad.join(",").slice(0, 120) });
         return { ok: false, reason: "fact check" };
+      }
+      // 2026-11-26 (radical freshness fix, audit B H3): the News/Haya
+      // single-call path never ran the writer-meaning bundle — a
+      // reversed restoration verb, future-framed finished final, bare
+      // "المنتخب الوطني", missing women's qualifier, stale goalless
+      // line, stale "current" scores, or history-only body under a
+      // present headline all passed here while the Sports ladder
+      // rejected them. Same call + log mapping as the ladder (~L3823).
+      const wm = checkWriterMeaning(parsed.headline, parsed.body, picked);
+      if (!wm.ok) {
+        log(wm.reason === "stale-framing" || wm.reason === "stale-current-scores" ? "slot_stale_fail" : wm.reason === "headline-body-current" ? "slot_current_fail" : "slot_restoration_fail", { ...base, bad: (wm.bad || []).join(",").slice(0, 120) });
+        return { ok: false, reason: wm.reason };
       }
       // MATCH-DEDUP post-time (2026-11-23): the same backstop as the
       // Sports ladder, for the single-call path (News/Haya). A hit
@@ -6249,6 +6352,17 @@ async function postPickedItem(env, page, date, picked, seen, recordKey, base, at
       await hermosoDryRunProbe(env, page).catch(() => {});
     }
     return { ok: true, reason: "dry-run", message, llm: !!llmText };
+  }
+
+  // Publish-time freshness re-check (radical fix 2026-11-26, audit
+  // A H7 / C H1): runs AFTER the dry-run early return above, for
+  // both slot and breaking paths (opts.breakingRewrite selects the
+  // limit). On fail: no KV claim is written, so the T+90 sweep
+  // retries the slot with a fresh pick instead of publishing stale.
+  const pf = checkPublishFreshness(picked, !!opts.breakingRewrite, Date.now());
+  if (!pf.ok) {
+    log("slot_publish_stale", { ...base, ageMin: pf.ageMin === undefined ? null : Math.round(pf.ageMin * 10) / 10, limitMin: opts.breakingRewrite ? 30 : 240 });
+    return { ok: false, reason: "publish-stale" };
   }
 
   // Live: claim BEFORE posting (so a concurrent leg sees it),
@@ -7235,6 +7349,11 @@ function breakingAgeMin(item, nowMs) {
   if (!raw) return Infinity;
   const ms = Date.parse(raw);
   if (!Number.isFinite(ms)) return Infinity;
+  // 2026-11-26 (radical freshness fix, audit A H6): a future-dated
+  // item (feed clock skew / bad date) had a NEGATIVE age, passed the
+  // `age > 30` filter, and sorted FIRST — winning the breaking pick
+  // over every real item. Future dates are unverifiable: Infinity.
+  if (ms > nowMs) return Infinity;
   return (nowMs - ms) / 60000;
 }
 
@@ -8139,6 +8258,9 @@ function isRoundupDraft(headline, body) {
 // | goal-count (all Grade C — see gradeSlotDiag). Never throws; a
 // fetch failure fails OPEN ({ok:true, checked:false, failopen:true}
 // + a slot_live_failopen log from the caller-side log below).
+// 2026-11-26 (radical freshness fix, audit B H5): EXCEPT a FotMob
+// bundle-fetch failure, which now fails CLOSED as
+// {ok:false, reason:"live-unverifiable"} — see verifyDown below.
 async function checkLiveMatchFacts(env, headline, body, item, nowMs, base = {}) {
   const claims = extractScoreClaims(headline, body);
   if (!claims.length) return { ok: true, checked: false };
@@ -8159,12 +8281,17 @@ async function checkLiveMatchFacts(env, headline, body, item, nowMs, base = {}) 
   const todayStr = fmDateStr(new Date(nowMs === undefined ? Date.now() : nowMs));
   const latin = arToLatinTeamMap();
   let anyFailopen = false;
+  // 2026-11-26 (radical freshness fix, audit B H5): verifyDown is set
+  // ONLY when the FotMob bundle fetch itself fails (service down).
+  // Unmapped teams / missing details stay fail-open (data gap, not
+  // outage) — see the slot_live_failopen log below.
+  let verifyDown = false;
   for (const c of claims) {
     const lats = c.pair.map((id) => latin.get(id)).filter(Boolean);
     if (lats.length !== 2) { anyFailopen = true; continue; }
     const firstLatin = latin.get(c.firstId);
     const { entry, fetchFailed, entryDate } = await fmFindMatchEntry(env, lats[0], lats[1], dates);
-    if (fetchFailed && !entry) { anyFailopen = true; continue; }
+    if (fetchFailed && !entry) { verifyDown = true; anyFailopen = true; continue; }
     if (!entry) {
       return { ok: false, reason: "fixture-pairing", bad: ["fixture:" + c.pair.join("|")] };
     }
@@ -8253,6 +8380,10 @@ async function checkLiveMatchFacts(env, headline, body, item, nowMs, base = {}) 
       return { ok: false, reason: "live-score", bad: ["score:" + c.pair.join("|") + " claimed " + c.score.a + "-" + c.score.b + " live " + firstScore + "-" + secondScore + (finished ? " FT" : " live")] };
     }
   }
+  // Fail CLOSED on outage: a score claim that cannot be verified
+  // because FotMob is unreachable must not post as-is (a missed post
+  // beats a wrong score). Data-gap fail-open below is unchanged.
+  if (verifyDown) return { ok: false, reason: "live-unverifiable", bad: ["fotmob-unreachable"] };
   if (anyFailopen) log("slot_live_failopen", { ...base, reason: "fotmob fetch/details unavailable for a claim, posted as-is" });
   return { ok: true, checked: true, failopen: anyFailopen };
 }
@@ -8824,6 +8955,12 @@ export default {
     return Response.json({ ok: false, error: "not found" }, { status: 404 });
   },
 };
+
+// Radical freshness fix (2026-11-26): new exports in a SEPARATE
+// statement placed BEFORE the existing export list (still the
+// end-of-file export section) — the existing list is untouched, and
+// the two-post fix's change to that list's line stays a clean merge.
+export { reorderFreshestTop, checkPublishFreshness, breakingAgeMin, parseRssItems };
 
 // F2 test surface (2026-11-21): named exports for the node test harness
 // (test-f2-arabic-ladder.mjs) only. The Worker entrypoint is the default
