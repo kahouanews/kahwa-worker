@@ -7172,12 +7172,27 @@ async function sweepRecover(env, date, jobs) {
 // worker's news rule (HANDOVER §3); it is the sports rule.
 // Dedupe: the day's shared seen set (kahwa:seen:<date>) — a story
 // posted by a slot is never re-posted by breaking and vice versa.
-// PLUS per-event dedupe (fix 2026-11-20, per-event-dedupe): the seen set
-// is per-ITEM (hash = fnv1a(guid||link||title)), so the same event in two
-// outlets' wordings has two hashes and posts twice. The event set
-// (brk:events:sports:<date>, see recordBreakingEvent) stores the cleaned
-// title of every breaking post made today; a candidate whose title
-// overlaps a stored title by >= 0.7 is the same event and is skipped.
+// PLUS per-event dedupe, three layers (fix 2026-11-20 + D13 2026-11-26):
+// (1) TITLE: the seen set is per-ITEM (hash = fnv1a(guid||link||title)),
+// so the same event in two outlets' wordings has two hashes and posts
+// twice. The event set (brk:events:sports:<date>, see
+// recordBreakingEvent) stores the cleaned title of every breaking post
+// made today; a candidate whose title overlaps a stored title by
+// >= 0.7 is the same event and is skipped. D13 reads YESTERDAY's set
+// too — a story posted at 23:5x re-posted after midnight (still
+// within its 30-min freshness) until the date key rolled over.
+// (2) MATCH: the breaking pick never read the 72 h match registry
+// (kahwa:matches:sports) the slot pick reads — a result re-posted in
+// a second wording, Arabic after English or vice versa, slipped
+// through because title overlap across scripts is 0. D13 checks
+// extractMatchKey(title + description, ar||en) against the registry
+// at pick time, mirroring the slot pick; non-match stories yield
+// null and pass through untouched.
+// (3) CLAIM: after the lane check, runBreaking claims the event in
+// the events list (no new key) for 5 min, so a second tick inside
+// the ~15 s LLM/post window cannot pick the same event. A failed
+// post records nothing and the claim expires, so the story stays
+// retryable inside its 30-min freshness window.
 // Record keys: brk:sports:<date>:<hash> (same value shape as slot
 // keys). Single-source is enough for breaking — speed beats
 // corroboration; the feed list admits reputable outlets only.
@@ -7271,24 +7286,81 @@ const BREAKING_RECORD_KEY = (date, hash) => `brk:sports:${date}:${hash}`;
 // ------------------------------------------------------------------
 const BREAKING_EVENT_SIM_THRESHOLD = 0.7;
 const BREAKING_EVENTS_MAX = 50;
+// Claim TTL (D13): covers the LLM + post window (~15 s) with margin;
+// expires well inside the 30-min freshness window so a failed post's
+// story is retryable on a later tick.
+const BREAKING_EVENT_CLAIM_TTL_MS = 5 * 60 * 1000;
 const breakingEventsKey = (date) => `brk:events:sports:${date}`;
-async function readBreakingEvents(env, date) {
+// Previous Algiers date (date is YYYY-MM-DD Algiers; noon UTC avoids
+// any DST edge — Algiers has no DST, this is belt-and-braces).
+function prevAlgiersDate(date) {
+  const ms = Date.parse(date + "T12:00:00Z");
+  if (!Number.isFinite(ms)) return date;
+  return new Date(ms - 86400000).toISOString().slice(0, 10);
+}
+// Expired claims are invisible: a claim is a 5-min hold, not a post.
+function isLiveBreakingEvent(ev, nowMs) {
+  if (!ev || !ev.title) return false;
+  if (ev.claimed && typeof ev.until === "number" && nowMs > ev.until) return false;
+  return true;
+}
+async function readBreakingEvents(env, date, nowMs = Date.now()) {
   const raw = await env.KAHWA_STATE.get(breakingEventsKey(date)).catch(() => null);
   if (!raw) return [];
-  try { const arr = JSON.parse(raw); return Array.isArray(arr) ? arr : []; } catch { return []; }
+  try {
+    const arr = JSON.parse(raw);
+    return (Array.isArray(arr) ? arr : []).filter((ev) => isLiveBreakingEvent(ev, nowMs));
+  } catch { return []; }
 }
-function eventMatchesTitle(title, events) {
+// Today + yesterday (D13): closes the midnight rollover — an event
+// posted late at night is still the same event on the next date key.
+async function readBreakingEventsWindow(env, date, nowMs = Date.now()) {
+  const [today, yesterday] = await Promise.all([
+    readBreakingEvents(env, date, nowMs),
+    readBreakingEvents(env, prevAlgiersDate(date), nowMs),
+  ]);
+  return [...today, ...yesterday];
+}
+function eventMatchesTitle(title, events, nowMs = Date.now()) {
   const t = String(title || "").trim();
   if (!t || !events.length) return false;
-  return events.some((ev) => ev && ev.title && tokenOverlap(t, ev.title) >= BREAKING_EVENT_SIM_THRESHOLD);
+  return events.some((ev) => isLiveBreakingEvent(ev, nowMs) && tokenOverlap(t, ev.title) >= BREAKING_EVENT_SIM_THRESHOLD);
+}
+// Claim the event before the LLM/post window (D13). Returns true when
+// the event is claimed or was already claimed/recorded, false only
+// when the KV write itself failed (caller logs; the post still records
+// the event afterwards, so a duplicate needs two ticks in one window
+// AND a failed claim write). Claims live in the events list: no new
+// key, no new binding, no wrangler.toml change.
+async function claimBreakingEvent(env, date, title, hash, nowMs = Date.now()) {
+  const clean = String(title || "").trim();
+  if (!clean) return true;
+  const events = await readBreakingEvents(env, date, nowMs);
+  if (eventMatchesTitle(clean, events, nowMs)) return true; // already claimed/recorded
+  events.push({ title: clean, hash: hash || null, claimed: true, until: nowMs + BREAKING_EVENT_CLAIM_TTL_MS, at: new Date(nowMs).toISOString() });
+  try {
+    await env.KAHWA_STATE.put(breakingEventsKey(date), JSON.stringify(events.slice(-BREAKING_EVENTS_MAX)), { expirationTtl: KV_TTL_SEEN_S });
+    return true;
+  } catch { return false; }
 }
 async function recordBreakingEvent(env, date, title, hash) {
   const clean = String(title || "").trim();
-  if (!clean) return;
-  const events = await readBreakingEvents(env, date);
-  if (eventMatchesTitle(clean, events)) return; // already recorded
-  events.push({ title: clean, hash: hash || null, at: new Date().toISOString() });
-  await env.KAHWA_STATE.put(breakingEventsKey(date), JSON.stringify(events.slice(-BREAKING_EVENTS_MAX)), { expirationTtl: KV_TTL_SEEN_S }).catch(() => {});
+  if (!clean) return true;
+  const nowMs = Date.now();
+  const events = await readBreakingEvents(env, date, nowMs);
+  const now = new Date(nowMs).toISOString();
+  const record = { title: clean, hash: hash || null, at: now };
+  // A same-hash claim (written by claimBreakingEvent for this post)
+  // is REPLACED by the real record; a real record already present
+  // means a rewording was already recorded — no duplicate entry.
+  const claimIdx = events.findIndex((ev) => ev && ev.claimed && (ev.hash === (hash || null) || tokenOverlap(clean, ev.title || "") >= BREAKING_EVENT_SIM_THRESHOLD));
+  if (claimIdx >= 0) { events[claimIdx] = record; }
+  else if (eventMatchesTitle(clean, events, nowMs)) return true; // already recorded
+  else events.push(record);
+  try {
+    await env.KAHWA_STATE.put(breakingEventsKey(date), JSON.stringify(events.slice(-BREAKING_EVENTS_MAX)), { expirationTtl: KV_TTL_SEEN_S });
+    return true;
+  } catch { return false; }
 }
 // UTC hour -> 6-hour block (0: 00-06, 1: 06-12, 2: 12-18, 3: 18-24).
 function breakingBlockOf(hourUtc) { return Math.floor(hourUtc / BREAKING_BLOCK_HOURS); }
@@ -8393,8 +8465,10 @@ async function checkLiveMatchFacts(env, headline, body, item, nowMs, base = {}) 
 // BREAKING_MIN_SCORE, and not the same EVENT as a breaking post already
 // made today (per-event dedupe — two outlets' wordings of one event
 // post once). Ties -> freshest. Returns {picked, seen, unimportant,
-// eventDupes} (unimportant = fresh clean items below the threshold,
-// eventDupes = fresh important items skipped as same-event).
+// eventDupes, matchDupes} (unimportant = fresh clean items below the
+// threshold, eventDupes = fresh important items skipped as same-event
+// by title, matchDupes = fresh important items skipped because their
+// team pair is already in the 72 h match registry).
 async function pickBreakingItem(env, date, nowMs) {
   const tick = Math.floor(nowMs / 300000);
   const feeds = [BREAKING_FEEDS_GN, BREAKING_FEEDS_GN_UEFA,
@@ -8412,8 +8486,12 @@ async function pickBreakingItem(env, date, nowMs) {
   candidates.sort((a, b) => breakingAgeMin(a, nowMs) - breakingAgeMin(b, nowMs));
   const seenRaw = await env.KAHWA_STATE.get(seenKey(date)).catch(() => null);
   const seen = new Set(seenRaw ? JSON.parse(seenRaw) : []);
-  const events = await readBreakingEvents(env, date);
-  let best = null, bestScore = -1, unimportant = 0, eventDupes = 0;
+  // D13: today + yesterday's events (midnight rollover) + the 72 h
+  // match registry the slot pick reads (breaking never read it).
+  const events = await readBreakingEventsWindow(env, date, nowMs);
+  const postedMatches = await loadPostedMatches(env, "sports");
+  const postedMatchKeys = new Set(postedMatches.map((e) => e.m));
+  let best = null, bestScore = -1, unimportant = 0, eventDupes = 0, matchDupes = 0;
   for (const it of candidates) {
     const age = breakingAgeMin(it, nowMs);
     if (age > BREAKING_MAX_AGE_MIN) continue;
@@ -8422,19 +8500,28 @@ async function pickBreakingItem(env, date, nowMs) {
     if (containsBannedSports(it.title + " " + it.description)) continue;
     const { score, reasons } = scoreBreakingItem(it);
     if (score < BREAKING_MIN_SCORE) { unimportant++; continue; }
-    // Per-event dedupe: compare the CLEANED title (GN " - outlet"
-    // suffix stripped, same as the stored titles) against today's
-    // posted events. A second wording of a posted event is skipped
-    // even though its item hash is new.
-    if (eventMatchesTitle(cleanBreakingTitle(it.title, it.sourceName), events)) { eventDupes++; continue; }
+    // Per-event dedupe, title layer: compare the CLEANED title (GN
+    // " - outlet" suffix stripped, same as the stored titles) against
+    // today's + yesterday's posted events. A second wording of a
+    // posted event is skipped even though its item hash is new.
+    if (eventMatchesTitle(cleanBreakingTitle(it.title, it.sourceName), events, nowMs)) { eventDupes++; continue; }
+    // Per-event dedupe, match layer (D13): a result story whose team
+    // pair is already in the 72 h registry is the same match even
+    // when the wording shares no tokens with the posted title (AR vs
+    // EN titles overlap 0). Non-match stories yield null and pass
+    // through untouched — same semantics as the slot pick.
+    const cleanTitle = cleanBreakingTitle(it.title, it.sourceName);
+    const mk = extractMatchKey(cleanTitle + " " + (it.description || ""), "ar")
+      || extractMatchKey(cleanTitle + " " + (it.description || ""), "en");
+    if (mk && postedMatchKeys.has(mk)) { matchDupes++; continue; }
     if (score > bestScore || (score === bestScore && (!best || age < best.ageMin))) {
       best = it; bestScore = score;
       best.hash = hash; best.score = score; best.scoreReasons = reasons; best.ageMin = age;
     }
   }
-  if (!best) return { picked: null, reason: "no fresh important breaking item", seen, unimportant, eventDupes };
+  if (!best) return { picked: null, reason: "no fresh important breaking item", seen, unimportant, eventDupes, matchDupes };
   const title = cleanBreakingTitle(best.title, best.sourceName);
-  return { picked: { ...best, title }, seen, unimportant, eventDupes };
+  return { picked: { ...best, title }, seen, unimportant, eventDupes, matchDupes };
 }
 
 // Breaking budget: which lane, if any, may post this item?
@@ -8487,9 +8574,9 @@ async function runBreaking(env, opts = {}) {
   // polls. The LLM is only called when a lane exists (a post will
   // actually happen); a capped ordinary item costs one poll, no LLM.
   const block = breakingBlockOf(now.getUTCHours());
-  const { picked, seen, unimportant, eventDupes } = await pickBreakingItem(env, date, nowMs);
+  const { picked, seen, unimportant, eventDupes, matchDupes } = await pickBreakingItem(env, date, nowMs);
   if (!picked) {
-    log("breaking_none", { ...base, unimportant: unimportant || 0, event_dupes: eventDupes || 0 });
+    log("breaking_none", { ...base, unimportant: unimportant || 0, event_dupes: eventDupes || 0, match_dupes: matchDupes || 0 });
     return { ok: false, reason: "no fresh breaking item" };
   }
   const budget = await breakingBudget(env, date, block);
@@ -8499,6 +8586,11 @@ async function runBreaking(env, opts = {}) {
     log("breaking_skip", { ...base, reason: "daily cap reached", block, ordinary_total: budget.ordinaryTotal, major: budget.major });
     return { ok: false, reason: "daily cap reached" };
   }
+  // D13: claim the event BEFORE the LLM/post window so a second tick
+  // inside it cannot pick the same event. A failed claim put only
+  // logs — the post still records the event afterwards.
+  const claimed = await claimBreakingEvent(env, date, picked.title, picked.hash, nowMs);
+  if (!claimed) log("breaking_claim_fail", { ...base, title: (picked.title || "").slice(0, 80) });
   const recordKey = BREAKING_RECORD_KEY(date, picked.hash);
   const res = await postPickedItem(env, "sports", date, picked, seen, recordKey,
     { ...base, story_hash: picked.hash }, 1,
@@ -8518,7 +8610,10 @@ async function runBreaking(env, opts = {}) {
     // Per-event dedupe: record the posted event (cleaned title) so a
     // second outlet's wording of the same event is skipped on later
     // ticks. Real posts only — dry-run / preview record nothing.
-    await recordBreakingEvent(env, date, picked.title, picked.hash);
+    // A failed record put is logged (the claim above already expired
+    // or will; Hermes sees the gap instead of it failing silently).
+    const recorded = await recordBreakingEvent(env, date, picked.title, picked.hash);
+    if (!recorded) log("breaking_event_record_fail", { ...base, title: (picked.title || "").slice(0, 80) });
   }
   return res;
 }
@@ -8965,4 +9060,4 @@ export { reorderFreshestTop, checkPublishFreshness, breakingAgeMin, parseRssItem
 // F2 test surface (2026-11-21): named exports for the node test harness
 // (test-f2-arabic-ladder.mjs) only. The Worker entrypoint is the default
 // export above; these add no runtime behaviour.
-export { diagnoseSlotLlm, gradeSlotDiag, parseSlotLlm, validArabicText, arabicRatio, repairLegs, repairSlotLlm, slotLadder, postPickedItem, runSlot, pickFreshItem, searchKeenable, searchSerper, parseSerperDate, searchYoucom, parseYoucomSSE, mapYoucomResults, callLLM, llmLegs, loadBreakers, LLM_SLOT_PROMPT, LLM_REPAIR_PROMPT, LLM_SYSTEM_PROMPT_SPORTS, SLOT_LADDER_DEADLINE_MS, scoreSlotItem, hasConcreteFact, fnv1a, guardianArticlePhotoFromHtml, fetchGuardianArticlePhoto, upgradeGuardianPhotos, isGuardianItem, checkSlotFacts, checkRestorationVerbs, checkRestorationContext, checkStaleFraming, checkWriterMeaning, isRestorationStory, isDecisionRestoration, normArTokens, slotSourceText, checkArabicTypos, extractMatchKey, extractMatchTeams, isMatchStory, loadPostedMatches, savePostedMatches, normArKey, normLatin, stripArTeamPrefix, arTeamTokens, canonicalizeArNames, checkGenderAgreement, finalizeSlotText, isWomensStory, AR_NAME_FIXES, extractScorerClaims, applyClaimVerdicts, crosscheckBreakingScorers, breakingLatinTeams, fmFindMatch, fmScorerCounts, fmTeamKey, arNameSkeleton, latinNameSkeleton, scorerNamesMatch, foreignScriptLetters, checkScriptPurity, correctNearMissTeamNames, editDistIsOne, checkNationalTeamCountry, detectSourceCountries, checkWomensQualifier, checkGoallessContradiction, checkPointsDeduction, checkBreakingText, checkLiveMatchFacts, extractScoreClaims, wordedScoreIn, liveGoalsCount, goalCountClaimIn, fmFindMatchEntry, fmHalfTimeScore, checkBareMonths, checkCurrentScoresFreshness, checkCurrentSituationCoverage, checkTechnicalTermGrounding, checkResultHasScore, checkAppointmentRecency, scoreFraming, writerUserMessage, arToLatinTeamMap, isRoundupDraft };
+export { diagnoseSlotLlm, gradeSlotDiag, parseSlotLlm, validArabicText, arabicRatio, repairLegs, repairSlotLlm, slotLadder, postPickedItem, runSlot, pickFreshItem, searchKeenable, searchSerper, parseSerperDate, searchYoucom, parseYoucomSSE, mapYoucomResults, callLLM, llmLegs, loadBreakers, LLM_SLOT_PROMPT, LLM_REPAIR_PROMPT, LLM_SYSTEM_PROMPT_SPORTS, SLOT_LADDER_DEADLINE_MS, scoreSlotItem, hasConcreteFact, fnv1a, guardianArticlePhotoFromHtml, fetchGuardianArticlePhoto, upgradeGuardianPhotos, isGuardianItem, checkSlotFacts, checkRestorationVerbs, checkRestorationContext, checkStaleFraming, checkWriterMeaning, isRestorationStory, isDecisionRestoration, normArTokens, slotSourceText, checkArabicTypos, extractMatchKey, extractMatchTeams, isMatchStory, loadPostedMatches, savePostedMatches, normArKey, normLatin, stripArTeamPrefix, arTeamTokens, canonicalizeArNames, checkGenderAgreement, finalizeSlotText, isWomensStory, AR_NAME_FIXES, extractScorerClaims, applyClaimVerdicts, crosscheckBreakingScorers, tokenOverlap, eventMatchesTitle, readBreakingEvents, readBreakingEventsWindow, recordBreakingEvent, claimBreakingEvent, prevAlgiersDate, breakingLatinTeams, fmFindMatch, fmScorerCounts, fmTeamKey, arNameSkeleton, latinNameSkeleton, scorerNamesMatch, foreignScriptLetters, checkScriptPurity, correctNearMissTeamNames, editDistIsOne, checkNationalTeamCountry, detectSourceCountries, checkWomensQualifier, checkGoallessContradiction, checkPointsDeduction, checkBreakingText, checkLiveMatchFacts, extractScoreClaims, wordedScoreIn, liveGoalsCount, goalCountClaimIn, fmFindMatchEntry, fmHalfTimeScore, checkBareMonths, checkCurrentScoresFreshness, checkCurrentSituationCoverage, checkTechnicalTermGrounding, checkResultHasScore, checkAppointmentRecency, scoreFraming, writerUserMessage, arToLatinTeamMap, isRoundupDraft };
