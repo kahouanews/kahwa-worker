@@ -228,8 +228,14 @@ installStub();
   check("gate: current wording, FT score 4-1 correct -> PASS", r.ok === true, JSON.stringify(r));
 }
 {
-  // Final-framed claim with NO score: pairing verified, but the match
-  // must be finished for the draw claim to stand.
+  // Final-framed claim with NO score: the match must be finished for
+  // the draw claim to stand (live -> result-finality). On a FINISHED
+  // match the old expectation was PASS ("pairing verified, no
+  // scoreline to check") — CHANGED 2026-11-26 by the Lille fix
+  // (post 122114555499518080, "بنتيجة غير معروفة"): a result post
+  // MUST carry a verified score, so a scoreless finished claim now
+  // fails result-no-score. A 0-0 WITH a score ("بدون أهداف" /
+  // "0-0") still passes via the finished-0-0 path.
   stubCfg = { bundle: bundleLive, bundleY: null, details: {}, fail: false };
   const env = {};
   const r = await checkLiveMatchFacts(env, "تعادل", "تعادل سلافيا براغ مع فياريال في دوري الأبطال.", DUMMY_ITEM, POST_TIME, {});
@@ -239,7 +245,7 @@ installStub();
   stubCfg = { bundle: bundleFT00, bundleY: null, details: {}, fail: false };
   const env = {};
   const r = await checkLiveMatchFacts(env, "تعادل", "تعادل سلافيا براغ مع فياريال في دوري الأبطال.", DUMMY_ITEM, POST_TIME, {});
-  check("gate: scoreless final claim, match finished 0-0 -> PASS", r.ok === true, JSON.stringify(r));
+  check("gate: scoreless final claim, match finished 0-0 -> REJECT result-no-score (Lille fix)", r.ok === false && r.reason === "result-no-score", JSON.stringify(r));
 }
 {
   // Half-time score verified against goal events (HT was 0-1).

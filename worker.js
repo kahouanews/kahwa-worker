@@ -2518,6 +2518,9 @@ function gradeSlotDiag(diag) {
   if (r === "goal-count") return "C"; // 2026-11-26: claimed goal total contradicted by FotMob live/final (bare "بهدفين سجلهما") — re-pick, never repair
   if (r === "result-finality") return "C"; // 2026-11-25: unfinished match presented as a finished result — re-pick, never repair
   if (r === "fixture-pairing") return "C"; // 2026-11-25: named pairing is no real fixture that day — re-pick, never repair
+  if (r === "result-no-score") return "C"; // 2026-11-26: result framed with no score ("بنتيجة غير معروفة") — re-pick, never repair
+  if (r === "result-stale-event") return "C"; // 2026-11-26: finished match from an earlier day as fresh news — re-pick, never repair
+  if (r === "appointment-unverified") return "C"; // 2026-11-26: "new" staff/appointment with no announcement in the source — re-pick, never repair
   if (r === "womens-qualifier") return "C"; // 2026-11-25: women's story without "للسيدات" — re-pick, never repair
   if (r === "stale-current-scores") return "C"; // 2026-11-25: "current results" from a >15-min-old source — re-pick, never repair
   if (r === "headline-body-current") return "C"; // 2026-11-25: headline promises the present, body is history only — re-pick, never repair
@@ -3633,15 +3636,41 @@ function checkTechnicalTermGrounding(headline, body, item) {
   return { ok: false, bad: ["term:نصف-طائرة"] };
 }
 
+// Appointment-recency (fix 2026-11-26, breaking post
+// 122114555685518080): Al-Ahly's official-site STAFF PAGE (a standing
+// page, Mosimane era 2020-2022) was surfaced fresh by Google News;
+// the breaking scorer gave it +30 "official" for the word "رسمي" in
+// the title, and the writer presented the 5-year-old staff as NEW
+// ("الجهاز الفني الجديد... استعدادًا للموسم الجديد"). Rule: a draft
+// claiming NEWNESS of a staff/appointment must be grounded in an
+// ANNOUNCEMENT in the source (أعلن/تعيين/عين...) — a standing page
+// carries none. A genuine announcement passes (its source says
+// "يعلن/تعيين"); an unannounced leak is skipped (a missed post beats
+// a false appointment). Grade C (re-pick, never repair). Pure
+// function — runs in the ladder AND in breaking via checkBreakingText.
+const APPOINTMENT_NEWNESS_RE = /(الجهاز الفني الجديد|المدير الفني الجديد|الطاقم الفني الجديد|مدرب(?:ًا|ا)? جديد|تعيين جديد|تشكيل الجهاز الفني الجديد)/;
+const APPOINTMENT_ROLE_NEW_RE = /(الجهاز الفني|المدير الفني|الطاقم الفني|مدرب|تعيين)/;
+// NOTE: matched against normTemporalAr output, so أعلن/عُيّن are
+// written اعلن/عين; bare عين is word-bounded (العين must not match).
+const APPOINTMENT_ANNOUNCE_RE = /(اعلن|اعلنت|يعلن|تعلن|تعيين|كشف عن|قرر تعيين|(^|[^\u0600-\u06FF])عين([^\u0600-\u06FF]|$))/;
+function checkAppointmentRecency(headline, body, item) {
+  const out = normTemporalAr((headline || "") + " " + (body || ""));
+  const claimsNew = APPOINTMENT_NEWNESS_RE.test(out) ||
+    (APPOINTMENT_ROLE_NEW_RE.test(out) && /(الجديد|الجديدة|جديد)/.test(out));
+  if (!claimsNew) return { ok: true };
+  const src = normTemporalAr((item?.title || "") + "\n" + slotSourceText(item || {}));
+  if (APPOINTMENT_ANNOUNCE_RE.test(src)) return { ok: true };
+  return { ok: false, bad: ["appointment:unverified"] };
+}
 // One call for the ladder: restoration verb, then (on a DECISION-based
 // restoration story) the why-context, then national-team country,
-// women's qualifier, goalless contradiction, then staleness, then
-// current-scores freshness, then headline–body current-situation
-// coverage. Returns {ok:true} or {ok:false, reason, bad} with reason in
-// restoration-verb | restoration-context | national-team-country |
-// womens-qualifier | goalless-contradiction | stale-framing |
-// stale-current-scores | headline-body-current. Pure function — the
-// ladder logs.
+// women's qualifier, goalless contradiction, appointment recency,
+// then staleness, then current-scores freshness, then headline–body
+// current-situation coverage. Returns {ok:true} or {ok:false, reason,
+// bad} with reason in restoration-verb | restoration-context |
+// national-team-country | womens-qualifier | goalless-contradiction |
+// appointment-unverified | stale-framing | stale-current-scores |
+// headline-body-current. Pure function — the ladder logs.
 function checkWriterMeaning(headline, body, item, nowMs) {
   const rv = checkRestorationVerbs(headline, body);
   if (!rv.ok) return { ok: false, reason: "restoration-verb", bad: rv.bad };
@@ -3659,6 +3688,8 @@ function checkWriterMeaning(headline, body, item, nowMs) {
   if (!wq.ok) return { ok: false, reason: "womens-qualifier", bad: wq.bad };
   const gc = checkGoallessContradiction(headline, body, item);
   if (!gc.ok) return { ok: false, reason: "goalless-contradiction", bad: gc.bad };
+  const ap = checkAppointmentRecency(headline, body, item);
+  if (!ap.ok) return { ok: false, reason: "appointment-unverified", bad: ap.bad };
   const sf = checkStaleFraming(headline, body, item);
   if (!sf.ok) return { ok: false, reason: "stale-framing", bad: sf.bad };
   const cs = checkCurrentScoresFreshness(headline, body, item, nowMs);
@@ -6084,6 +6115,15 @@ async function postPickedItem(env, page, date, picked, seen, recordKey, base, at
         log("slot_failed", { ...base, reason: "breaking text failed: " + bt.reason, bad: (bt.bad || []).join(",").slice(0, 120) });
         return { ok: false, reason: bt.reason };
       }
+      // 2026-11-26 (Lille post): the breaking path never ran the
+      // FotMob live-score gate, so a scoreless result would post.
+      // Pure check, no fetch (breaking stays urgent): a result post
+      // must carry a score. A fail skips the post.
+      const rs = checkResultHasScore("", body);
+      if (!rs.ok) {
+        log("slot_failed", { ...base, reason: "breaking result without a score", bad: (rs.bad || []).join(",").slice(0, 120) });
+        return { ok: false, reason: "result-no-score" };
+      }
       message = buildBreakingMessage(category, body, picked.sourceName);
       // MATCH-DEDUP write-only (2026-11-23): a breaking post is exempt
       // from the CHECK (urgency), but when it IS a match result it
@@ -7434,7 +7474,7 @@ function fmSearchDates(nowMs = Date.now()) {
 }
 
 // --- FotMob team key (port of the goalbot's teamKey, simplified) ---
-const FM_NM_DROP = new Set(["fc", "cf", "afc", "sfc", "sc", "ac", "as", "ssc", "cd", "ud", "club", "de", "del", "calcio", "football", "futbol", "foot", "the", "and", "fk", "sk", "bk", "ec", "se", "cr", "1907", "estac"]);
+const FM_NM_DROP = new Set(["fc", "cf", "afc", "sfc", "sc", "ac", "as", "ssc", "cd", "ud", "club", "de", "del", "calcio", "football", "futbol", "foot", "the", "and", "fk", "sk", "bk", "ec", "se", "cr", "1907", "estac", "losc", "olympique"]); // 2026-11-26: "losc lille" / "olympique lyon" never prefix-match FotMob's "Lille" / "Lyon" — same class as fc/club
 const FM_NM_W = new Set(["women", "woman", "w", "wfc", "femenino", "feminin", "feminine", "femminile", "frauen", "ladies", "fem"]);
 const fmNmBase = (s) => String(s || "").replace(/ø/g, "o").replace(/Ø/g, "O").replace(/æ/g, "ae").replace(/Æ/g, "Ae").replace(/ß/g, "ss").replace(/[łŁ]/g, "l").replace(/[đĐ]/g, "d").replace(/ı/g, "i").replace(/œ/g, "oe").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
 function fmTeamKey(s) {
@@ -7450,30 +7490,30 @@ async function fmFindMatchEntry(env, homeLatin, awayLatin, dates) {
   // so a caller can read the live/final score without a second fetch.
   // 2026-11-25: split out of fmFindMatch for the live-score gates.
   const hk = fmTeamKey(homeLatin), ak = fmTeamKey(awayLatin);
-  if (!hk.k || !ak.k) return { entry: null, fetchFailed: false };
+  if (!hk.k || !ak.k) return { entry: null, fetchFailed: false, entryDate: null };
   let fetchFailed = false;
   const bundles = await Promise.all(dates.map(async (d) => {
     const j = await fmDayBundle(env, d);
     if (!j) fetchFailed = true;
-    return j;
+    return { d, j };
   }));
   const pref = (a, b) => a && b && (a === b || a.startsWith(b + " ") || b.startsWith(a + " "));
   const pool = [];
-  for (const j of bundles) {
+  for (const { d, j } of bundles) {
     if (!j) continue;
     for (const lg of (j.leagues || [])) for (const m of (lg.matches || [])) {
       const mh = fmTeamKey(m.home?.name || ""), ma = fmTeamKey(m.away?.name || "");
       if (mh.women !== hk.women || ma.women !== ak.women) continue;
-      if ((mh.k === hk.k && ma.k === ak.k) || (mh.k === ak.k && ma.k === hk.k)) return { entry: m, fetchFailed: false };
-      if (mh.k && ma.k) pool.push({ id: m.id, mh, ma, entry: m });
+      if ((mh.k === hk.k && ma.k === ak.k) || (mh.k === ak.k && ma.k === hk.k)) return { entry: m, fetchFailed: false, entryDate: d };
+      if (mh.k && ma.k) pool.push({ id: m.id, mh, ma, entry: m, date: d });
     }
   }
   // Unique short-name prefix pass (goalbot pattern): the found match
   // must be the ONLY one whose team keys prefix-match both sides.
   const cands = pool.filter(({ mh, ma }) =>
     (pref(mh.k, hk.k) && pref(ma.k, ak.k)) || (pref(mh.k, ak.k) && pref(ma.k, hk.k)));
-  if (cands.length === 1) return { entry: cands[0].entry, fetchFailed: false };
-  return { entry: null, fetchFailed: cands.length === 0 ? fetchFailed : false };
+  if (cands.length === 1) return { entry: cands[0].entry, fetchFailed: false, entryDate: cands[0].date };
+  return { entry: null, fetchFailed: cands.length === 0 ? fetchFailed : false, entryDate: null };
 }
 async function fmFindMatch(env, homeLatin, awayLatin, dates) {
   const r = await fmFindMatchEntry(env, homeLatin, awayLatin, dates);
@@ -7763,6 +7803,17 @@ function applyClaimVerdicts(ext, verdicts) {
 
 // --- Team pair for the FotMob lookup (Arabic id -> longest Latin) ---
 let _arToLatinTeam = null;
+// 2026-11-26 (Lille post): two map defects, fixed surgically.
+// (a) "losc lille" keyed to "losc lille", which never matches
+// FotMob's "Lille" — "losc" is now in FM_NM_DROP (below), so the
+// key is "lille" and the match is exact. (b) longest-wins picked
+// "bayern munchen" (German spelling) over "bayern munich" (FotMob's
+// spelling) — forced by LATIN_FORCE below. Longest-wins itself is
+// CORRECT and must stay: a fewest-words rule demotes the EXACT
+// "tottenham hotspur women" to prefix-only "tottenham women", which
+// goes ambiguous when the same match sits in two day bundles (broke
+// the Vinberg + team-brace e2e tests).
+const LATIN_FORCE = new Map([["بايرن ميونخ", "bayern munich"]]);
 function arToLatinTeamMap() {
   if (!_arToLatinTeam) {
     _arToLatinTeam = new Map();
@@ -7770,6 +7821,7 @@ function arToLatinTeamMap() {
       const cur = _arToLatinTeam.get(ar);
       if (!cur || latin.length > cur.length) _arToLatinTeam.set(ar, latin);
     }
+    for (const [ar, latin] of LATIN_FORCE) _arToLatinTeam.set(ar, latin);
   }
   return _arToLatinTeam;
 }
@@ -7939,7 +7991,7 @@ function wordedScoreIn(cl) {
 function scoreFraming(cl) {
   if (/الشوط الأول/.test(cl)) return "half";
   if (/النتائج الحالية|النتائج حتى الآن|حتى الآن|يتقدم|تتقدم|يتفوق|النتيجة الحالية/.test(cl)) return "current";
-  if (/تعادل|فاز|فازت|انتهت|انتهى|حسم|حسمت|خسر|خسرت|تغلب|اكتسح|سحق|انتصار|فازا|تعادلا|تعادلت|فازوا|تعادلوا/.test(cl)) return "final";
+  if (/تعادل|فاز|فازت|انتهت|انتهى|حسم|حسمت|خسر|خسرت|تغلب|اكتسح|سحق|انتصار|فازا|تعادلا|تعادلت|فازوا|تعادلوا|هزم|يهزم|هزمت|هزموا|يهزمون|انتصر|ينتصر|يفوز/.test(cl)) return "final";
   return null;
 }
 // Team ids in a clause in FIRST-NAMED order — same phrase scan as
@@ -8044,23 +8096,74 @@ function extractScoreClaims(headline, body) {
   }
   return out;
 }
+// Pairs whose result claims carry NO score anywhere in the draft —
+// the scoreless-result shape ("بنتيجة غير معروفة"). Per-PAIR, not
+// per-claim: a headline ("ليفربول يفوز على أرسنال") routinely omits
+// the score the body carries, so a pair fails only when NONE of its
+// claims (headline + body) has a score or a goal count. A preview
+// ("يواجه/يستضيف") has no final/current framing, so it never
+// triggers. Pure — shared by the FotMob-backed gate below (draft
+// level, before any fetch) and the breaking path's pure check.
+function scorelessResultPairs(headline, body) {
+  const claims = extractScoreClaims(headline, body);
+  const scored = new Set(), all = new Set();
+  for (const c of claims) {
+    if (c.framing !== "final" && c.framing !== "current") continue;
+    const k = [...c.pair].sort().join("|");
+    all.add(k);
+    if (c.score || (c.teamGoals !== null && c.teamGoals !== undefined)) scored.add(k);
+  }
+  return [...all].filter((k) => !scored.has(k));
+}
+// Pure no-score check for paths without a FotMob lookup (breaking):
+// a result post must carry a score, even when the match cannot be
+// looked up. Returns {ok:true} or {ok:false, bad}.
+function checkResultHasScore(headline, body) {
+  const bad = scorelessResultPairs(headline, body);
+  return bad.length ? { ok: false, bad: ["result-no-score:" + bad[0]] } : { ok: true };
+}
+// Roundup framing: the draft says it is reporting PAST results
+// ("نتائج الأمس"), so a yesterday-bundle match is legitimate there.
+// NOTE: matched against normTemporalAr output (أ->ا, ى->ي, tashkeel
+// stripped), so the patterns use ا/ي forms, never أ/ى.
+const ROUNDUP_MARKER_RE = /(نتائج (الامس|الليلة|امس)|حصيلة|مباريات الامس)/;
+function isRoundupDraft(headline, body) {
+  const t = normTemporalAr((headline || "") + " " + (body || ""));
+  if (ROUNDUP_MARKER_RE.test(t)) return true;
+  return /(^|[^\u0600-\u06FF])امس([^\u0600-\u06FF]|$)/.test(t);
+}
 // Async live gate: verify every score/fixture claim in the draft
 // against FotMob. Returns {ok:true, checked} or {ok:false, reason,
 // bad} with reason in live-score | result-finality | fixture-pairing
+// | goal-count | result-no-score | result-stale-event
 // | goal-count (all Grade C — see gradeSlotDiag). Never throws; a
 // fetch failure fails OPEN ({ok:true, checked:false, failopen:true}
 // + a slot_live_failopen log from the caller-side log below).
 async function checkLiveMatchFacts(env, headline, body, item, nowMs, base = {}) {
   const claims = extractScoreClaims(headline, body);
   if (!claims.length) return { ok: true, checked: false };
+  // 2026-11-26 (Lille post 122114555499518080): a result framed with
+  // NO score at all ("بنتيجة غير معروفة") — a result post MUST carry
+  // a verified score. Applied per claim INSIDE the loop (after the
+  // result-finality + stale-event blocks), so the reason stays
+  // precise: live -> result-finality, stale -> result-stale-event,
+  // finished + fresh -> result-no-score. Roundup drafts are exempt
+  // (a scoreless draw line is a legitimate roundup line), same as
+  // the stale rule. Grade C (re-pick, never repair).
+  const roundup = isRoundupDraft(headline, body);
+  // scorelessResultPairs returns sorted-joined key strings
+  // ("بايرن ميونخ|ليل"); pairKey must produce the same shape.
+  const pairKey = (pr) => [...pr].sort().join("|");
+  const scoreless = new Set(scorelessResultPairs(headline, body));
   const dates = fmSearchDates(nowMs === undefined ? Date.now() : nowMs);
+  const todayStr = fmDateStr(new Date(nowMs === undefined ? Date.now() : nowMs));
   const latin = arToLatinTeamMap();
   let anyFailopen = false;
   for (const c of claims) {
     const lats = c.pair.map((id) => latin.get(id)).filter(Boolean);
     if (lats.length !== 2) { anyFailopen = true; continue; }
     const firstLatin = latin.get(c.firstId);
-    const { entry, fetchFailed } = await fmFindMatchEntry(env, lats[0], lats[1], dates);
+    const { entry, fetchFailed, entryDate } = await fmFindMatchEntry(env, lats[0], lats[1], dates);
     if (fetchFailed && !entry) { anyFailopen = true; continue; }
     if (!entry) {
       return { ok: false, reason: "fixture-pairing", bad: ["fixture:" + c.pair.join("|")] };
@@ -8093,6 +8196,24 @@ async function checkLiveMatchFacts(env, headline, body, item, nowMs, base = {}) 
       // when the live score happens to match (Gordon/Slavia: live
       // 0-0 at post time, final 0-1). No score needed for this verdict.
       return { ok: false, reason: "result-finality", bad: ["unfinished:" + c.pair.join("|")] };
+    }
+    if (finished === true && entryDate && entryDate < todayStr && !isRoundupDraft(headline, body)) {
+      // 2026-11-26 (Lille post): the match finished 25 Nov ~22:00Z
+      // and the post went out 26 Nov 09:36Z as fresh news — the slot
+      // age gate only keys on the ARTICLE's pubDate, never the event.
+      // A finished match from an earlier FotMob bundle is stale as a
+      // standalone result post; a roundup ("نتائج الأمس") is exempt.
+      // Grade C (re-pick, never repair).
+      return { ok: false, reason: "result-stale-event", bad: ["stale-event:" + c.pair.join("|") + " " + entryDate] };
+    }
+    if (!roundup && scoreless.has(pairKey(c.pair))) {
+      // 2026-11-26 (Lille post): a result post must carry a verified
+      // score. Fires here, after finality + stale, so a live match
+      // still reports result-finality and a stale match still
+      // reports result-stale-event. Roundups exempt.
+      const bad = ["no-score:" + pairKey(c.pair)];
+      log("slot_live_score_fail", { reason: "result-no-score", bad });
+      return { ok: false, reason: "result-no-score", bad };
     }
     if (!c.score) {
       // Bare goal-count claim (2026-11-26, Isak post): the named
@@ -8707,4 +8828,4 @@ export default {
 // F2 test surface (2026-11-21): named exports for the node test harness
 // (test-f2-arabic-ladder.mjs) only. The Worker entrypoint is the default
 // export above; these add no runtime behaviour.
-export { diagnoseSlotLlm, gradeSlotDiag, parseSlotLlm, validArabicText, arabicRatio, repairLegs, repairSlotLlm, slotLadder, postPickedItem, runSlot, pickFreshItem, searchKeenable, searchSerper, parseSerperDate, searchYoucom, parseYoucomSSE, mapYoucomResults, callLLM, llmLegs, loadBreakers, LLM_SLOT_PROMPT, LLM_REPAIR_PROMPT, LLM_SYSTEM_PROMPT_SPORTS, SLOT_LADDER_DEADLINE_MS, scoreSlotItem, hasConcreteFact, fnv1a, guardianArticlePhotoFromHtml, fetchGuardianArticlePhoto, upgradeGuardianPhotos, isGuardianItem, checkSlotFacts, checkRestorationVerbs, checkRestorationContext, checkStaleFraming, checkWriterMeaning, isRestorationStory, isDecisionRestoration, normArTokens, slotSourceText, checkArabicTypos, extractMatchKey, extractMatchTeams, isMatchStory, loadPostedMatches, savePostedMatches, normArKey, normLatin, stripArTeamPrefix, arTeamTokens, canonicalizeArNames, checkGenderAgreement, finalizeSlotText, isWomensStory, AR_NAME_FIXES, extractScorerClaims, applyClaimVerdicts, crosscheckBreakingScorers, breakingLatinTeams, fmFindMatch, fmScorerCounts, fmTeamKey, arNameSkeleton, latinNameSkeleton, scorerNamesMatch, foreignScriptLetters, checkScriptPurity, correctNearMissTeamNames, editDistIsOne, checkNationalTeamCountry, detectSourceCountries, checkWomensQualifier, checkGoallessContradiction, checkPointsDeduction, checkBreakingText, checkLiveMatchFacts, extractScoreClaims, wordedScoreIn, liveGoalsCount, goalCountClaimIn, fmFindMatchEntry, fmHalfTimeScore, checkBareMonths, checkCurrentScoresFreshness, checkCurrentSituationCoverage, checkTechnicalTermGrounding, writerUserMessage };
+export { diagnoseSlotLlm, gradeSlotDiag, parseSlotLlm, validArabicText, arabicRatio, repairLegs, repairSlotLlm, slotLadder, postPickedItem, runSlot, pickFreshItem, searchKeenable, searchSerper, parseSerperDate, searchYoucom, parseYoucomSSE, mapYoucomResults, callLLM, llmLegs, loadBreakers, LLM_SLOT_PROMPT, LLM_REPAIR_PROMPT, LLM_SYSTEM_PROMPT_SPORTS, SLOT_LADDER_DEADLINE_MS, scoreSlotItem, hasConcreteFact, fnv1a, guardianArticlePhotoFromHtml, fetchGuardianArticlePhoto, upgradeGuardianPhotos, isGuardianItem, checkSlotFacts, checkRestorationVerbs, checkRestorationContext, checkStaleFraming, checkWriterMeaning, isRestorationStory, isDecisionRestoration, normArTokens, slotSourceText, checkArabicTypos, extractMatchKey, extractMatchTeams, isMatchStory, loadPostedMatches, savePostedMatches, normArKey, normLatin, stripArTeamPrefix, arTeamTokens, canonicalizeArNames, checkGenderAgreement, finalizeSlotText, isWomensStory, AR_NAME_FIXES, extractScorerClaims, applyClaimVerdicts, crosscheckBreakingScorers, breakingLatinTeams, fmFindMatch, fmScorerCounts, fmTeamKey, arNameSkeleton, latinNameSkeleton, scorerNamesMatch, foreignScriptLetters, checkScriptPurity, correctNearMissTeamNames, editDistIsOne, checkNationalTeamCountry, detectSourceCountries, checkWomensQualifier, checkGoallessContradiction, checkPointsDeduction, checkBreakingText, checkLiveMatchFacts, extractScoreClaims, wordedScoreIn, liveGoalsCount, goalCountClaimIn, fmFindMatchEntry, fmHalfTimeScore, checkBareMonths, checkCurrentScoresFreshness, checkCurrentSituationCoverage, checkTechnicalTermGrounding, checkResultHasScore, checkAppointmentRecency, scoreFraming, writerUserMessage, arToLatinTeamMap, isRoundupDraft };
