@@ -5978,6 +5978,13 @@ async function hcPingHaya(env, ok, detail) {
 // The hash is still added to `seen` in memory.
 async function postPickedItem(env, page, date, picked, seen, recordKey, base, attempt, opts = {}) {
   const now = Date.now();
+  // KV REDUCTION (2026-11-26, R1): burst records are write-only —
+  // no `get(burstKey(...))` exists anywhere in this file, so nothing
+  // dedups on them; burst dedup is the daily counter (countKey) +
+  // the seen list, both kept. Skip every record put below when the
+  // key is a burst: key. Slot (slot:) and breaking (brk:) keys keep
+  // all their writes, including the claim (concurrency block).
+  const isBurstRecord = recordKey.startsWith("burst:");
   const category = pageToCategory(page);
   const meta = CATEGORY_META[category];
   const live = isLive(env);
@@ -6017,7 +6024,7 @@ async function postPickedItem(env, page, date, picked, seen, recordKey, base, at
       // F2 §2e(ii): a terminal gate failure leaves a VISIBLE KV record
       // (the 14:30 slot left none) so runSlot's "failed twice" cap
       // engages and the T+90 sweep retries from a real state.
-      await env.KAHWA_STATE.put(recordKey, JSON.stringify({ page, status: "failed", reason: "arabic gate", attempts: attempt, grade: lad.grade, bestRatio: lad.bestRatio, leg: lad.leg, story_hash: lad.story.hash, story_title: lad.story.title, updated_utc: now }), { expirationTtl: KV_TTL_SLOT_S }).catch(() => {});
+      if (!isBurstRecord) await env.KAHWA_STATE.put(recordKey, JSON.stringify({ page, status: "failed", reason: "arabic gate", attempts: attempt, grade: lad.grade, bestRatio: lad.bestRatio, leg: lad.leg, story_hash: lad.story.hash, story_title: lad.story.title, updated_utc: now }), { expirationTtl: KV_TTL_SLOT_S }).catch(() => {});
       log("slot_failed", { ...base, reason: "arabic gate: no usable Arabic headline+body, skipped", grade: lad.grade, bestRatio: lad.bestRatio, leg: lad.leg });
       return { ok: false, reason: "arabic gate" };
     }
@@ -6142,7 +6149,7 @@ async function postPickedItem(env, page, date, picked, seen, recordKey, base, at
   }
   if ((opts.bannedCheck || containsBanned)(message)) {
     // Defence in depth: even a filtered item + LLM text is re-checked.
-    await env.KAHWA_STATE.put(recordKey, JSON.stringify({ page, status: "failed", leg: "worker", attempts: attempt, updated_utc: now }), { expirationTtl: KV_TTL_SLOT_S }).catch(() => {});
+    if (!isBurstRecord) await env.KAHWA_STATE.put(recordKey, JSON.stringify({ page, status: "failed", leg: "worker", attempts: attempt, updated_utc: now }), { expirationTtl: KV_TTL_SLOT_S }).catch(() => {});
     log("slot_failed", { ...base, reason: "built message tripped content filter" });
     return { ok: false, reason: "content filter" };
   }
@@ -6179,7 +6186,7 @@ async function postPickedItem(env, page, date, picked, seen, recordKey, base, at
     // Deliberately do NOT write a claim or a seen-hash in dry-run:
     // nothing was posted, so the real run must still be able to
     // pick this story.
-    await env.KAHWA_STATE.put(recordKey, JSON.stringify({ page, status: "dry-run-done", leg: "worker", attempts: attempt, story_hash: picked.hash, updated_utc: now }), { expirationTtl: KV_TTL_SLOT_S }).catch(() => {});
+    if (!isBurstRecord) await env.KAHWA_STATE.put(recordKey, JSON.stringify({ page, status: "dry-run-done", leg: "worker", attempts: attempt, story_hash: picked.hash, updated_utc: now }), { expirationTtl: KV_TTL_SLOT_S }).catch(() => {});
     log("dry_run_post", { ...base, pageIdVar: meta.pageIdVar, corroborated: picked.corroborated, llm: !!llmText, message });
     // Dry-run photo probe (Voholabs leg proof): a dry-run slot that picks
     // an item WITH an image exercises the real callVoholabs once
@@ -6208,11 +6215,15 @@ async function postPickedItem(env, page, date, picked, seen, recordKey, base, at
   // then post, then mark done + record the story as seen.
   // If the claim write fails, FAIL CLOSED: post nothing.
   const claim = { page, status: "claimed", leg: "worker", story_hash: picked.hash, story_title: picked.title, attempts: attempt, updated_utc: now };
-  try {
-    await env.KAHWA_STATE.put(recordKey, JSON.stringify(claim), { expirationTtl: KV_TTL_SLOT_S });
-  } catch {
-    log("slot_abort", { ...base, reason: "KV claim write failed, failing closed" });
-    return { ok: false, reason: "KV claim failed" };
+  // R1: burst keys skip the claim (nothing reads it); slot:/brk: keys
+  // keep claim-before-post with fail-closed on write failure.
+  if (!isBurstRecord) {
+    try {
+      await env.KAHWA_STATE.put(recordKey, JSON.stringify(claim), { expirationTtl: KV_TTL_SLOT_S });
+    } catch {
+      log("slot_abort", { ...base, reason: "KV claim write failed, failing closed" });
+      return { ok: false, reason: "KV claim failed" };
+    }
   }
   // Publish via the ordered scheduler chain (rank 0 = Graph API
   // direct — identical to the old direct call when it works; on
@@ -6247,7 +6258,7 @@ async function postPickedItem(env, page, date, picked, seen, recordKey, base, at
       await env.KAHWA_STATE.put("kahwa:fb_block", JSON.stringify({ reason: "error 368", until: now + KV_TTL_FB_BLOCK_S * 1000 }), { expirationTtl: KV_TTL_FB_BLOCK_S }).catch(() => {});
       log("fb_block_set", { ...base, code: fb.code });
     }
-    await env.KAHWA_STATE.put(recordKey, JSON.stringify({ page, status: "failed", leg: "worker", attempts: attempt, story_hash: picked.hash, story_title: picked.title, updated_utc: now }), { expirationTtl: KV_TTL_SLOT_S }).catch(() => {});
+    if (!isBurstRecord) await env.KAHWA_STATE.put(recordKey, JSON.stringify({ page, status: "failed", leg: "worker", attempts: attempt, story_hash: picked.hash, story_title: picked.title, updated_utc: now }), { expirationTtl: KV_TTL_SLOT_S }).catch(() => {});
     log("slot_failed", { ...base, attempts: attempt, code: fb.code || fb.reason, detail: fb.detail });
     return { ok: false, reason: "facebook error " + (fb.code || fb.reason) };
   }
@@ -6268,7 +6279,7 @@ async function postPickedItem(env, page, date, picked, seen, recordKey, base, at
   if (fb.leg === "graph-api") {
     const exists = fb.postId ? await verifyFbPostId(env, category, fb.postId) : false;
     if (!exists) {
-      await env.KAHWA_STATE.put(recordKey, JSON.stringify({ page, status: "failed", reason: "unverified", leg: "worker", sched_leg: fb.leg, post_id: fb.postId, story_hash: picked.hash, story_title: picked.title, headline, attempts: attempt, updated_utc: now }), { expirationTtl: KV_TTL_SLOT_S }).catch(() => {});
+      if (!isBurstRecord) await env.KAHWA_STATE.put(recordKey, JSON.stringify({ page, status: "failed", reason: "unverified", leg: "worker", sched_leg: fb.leg, post_id: fb.postId, story_hash: picked.hash, story_title: picked.title, headline, attempts: attempt, updated_utc: now }), { expirationTtl: KV_TTL_SLOT_S }).catch(() => {});
       log("slot_failed", { ...base, reason: "graph post id not found on Facebook, not marking done", postId: fb.postId });
       return { ok: false, reason: "unverified" };
     }
@@ -6298,7 +6309,7 @@ async function postPickedItem(env, page, date, picked, seen, recordKey, base, at
   if (!opts.batchSeen) {
     await env.KAHWA_STATE.put(seenKey(date), JSON.stringify([...seen]), { expirationTtl: KV_TTL_SEEN_S }).catch(() => {});
   }
-  await env.KAHWA_STATE.put(recordKey, JSON.stringify({ page, status: "done", leg: "worker", sched_leg: fb.leg, post_id: fb.postId, verified, headline, story_hash: picked.hash, story_title: picked.title, attempts: attempt, corroborated: picked.corroborated, updated_utc: now }), { expirationTtl: KV_TTL_SLOT_S }).catch(() => {});
+  if (!isBurstRecord) await env.KAHWA_STATE.put(recordKey, JSON.stringify({ page, status: "done", leg: "worker", sched_leg: fb.leg, post_id: fb.postId, verified, headline, story_hash: picked.hash, story_title: picked.title, attempts: attempt, corroborated: picked.corroborated, updated_utc: now }), { expirationTtl: KV_TTL_SLOT_S }).catch(() => {});
   log("slot_posted", { ...base, postId: fb.postId, schedLeg: fb.leg, llm: !!llmText, corroborated: picked.corroborated });
   return { ok: true, reason: "posted", postId: fb.postId, llm: !!llmText };
 }
@@ -6402,17 +6413,14 @@ async function runBurst(env, page, date, planned) {
   // runSlot (GLUE.md §1.2).
   //
   // KV WRITE BUDGET (see the CAPACITY note above): free KV allows
-  // 1,000 writes/day. Per-post writes would break it at 300 posts/
-  // day, so this function batches state: the seen-list and the daily
-  // counter are written ONCE at the end, merged with concurrent
-  // updates (union / max). Only the claim + done record are written
-  // per post (2 writes/post — the dedup evidence must not be
-  // batched). At 300 posts/day via ~150 calls: ~600 claim+record
-  // writes + ~300 batched writes ≈ 900/day — inside the cap, with
-  // the slot path's ~72 writes/day on top. If a burst invocation
-  // dies before the end-writes, its seen hashes are lost and a story
-  // may repeat once — accepted: a duplicate is better than a lost
-  // day, and the burst keys still dedup by sequence number.
+  // 1,000 writes/day. Per-post record writes are SKIPPED (KV
+  // reduction 2026-11-26, R1 — burst: keys are never read, so the
+  // claim/done/failed records were write-only evidence); the dedup
+  // that actually works is the batched seen-list + daily counter,
+  // written ONCE at the end, merged with concurrent updates
+  // (union / max). If a burst invocation dies before the end-writes,
+  // its seen hashes are lost and a story may repeat once — accepted:
+  // a duplicate is better than a lost day.
   const base = { page, date, attempt: "burst" };
   const live = isLive(env);
   const kill = await checkKillSwitches(env);
@@ -6623,7 +6631,13 @@ async function runSlot(env, page, slot, attempt, dateOverride) {
   // pickFreshItem above; the burst leg uses the same function).
   const { picked, seen, feedsChecked } = await pickFreshItem(env, page, date);
   if (!picked) {
-    await env.KAHWA_STATE.put(slotKey(page, date, slot), JSON.stringify({ page, status: "empty", leg: "worker", attempts, updated_utc: now }), { expirationTtl: KV_TTL_SLOT_S }).catch(() => {});
+    // KV REDUCTION (2026-11-26, R2): no `empty` record write.
+    // status "empty" is in no skip list (runSlot dedups only on
+    // done / fresh claimed / failed>=2 / dry-run-done-while-off),
+    // /health treats missing the same as empty, the sweep recovers
+    // missing slots the same as empty ones, and the `attempts`
+    // increment was unused (the failed-twice cap needs "failed").
+    // The log stays — the empty slot is still visible in logs.
     log("slot_empty", { ...base, attempts, feedsChecked });
     return { ok: false, reason: "no fresh clean item" };
   }
@@ -8539,8 +8553,9 @@ export default {
     // FREQUENCY (cron-job.org firing this endpoint often), not from
     // bigger calls (CPU: ~2–4 ms per post of a 10 ms cap).
     // Answers fast; the posts run after the response via waitUntil.
-    // Outcomes land in KV (burst: keys + kahwa:count:) and are
-    // visible via /health. Backoff: runBurst stops at the first
+    // Outcomes land in KV (kahwa:seen: + kahwa:count: — burst:
+    // record keys are no longer written, KV reduction 2026-11-26)
+    // and are visible via /health. Backoff: runBurst stops at the first
     // failure, the first empty pick, or the cap — it never hammers
     // a failing leg.
     if (request.method === "POST" && url.pathname === "/burst") {

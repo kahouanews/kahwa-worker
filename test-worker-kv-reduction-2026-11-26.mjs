@@ -1,0 +1,215 @@
+// test-worker-kv-reduction-2026-11-26.mjs — KV-write reduction PR
+// (R1: drop unread burst: record writes; R2: drop the `empty` record
+// write). Proves the put counts per path by intercepting
+// env.KAHWA_STATE.put and recording every key (+ value snapshot).
+//
+// Harness (same pattern as test-writer-fix-2026-11-26.mjs): the
+// worker's own exports (runSlot, postPickedItem) + its default-export
+// fetch router (POST /burst, GET /breaking-check — runBurst /
+// runBreaking are NOT exported, so the routes drive them), a fake
+// in-memory KV, and a stubbed global fetch serving canned RSS feeds,
+// a canned Gemini reply, and a canned Graph API. FotMob is
+// unreachable from this VM, so every FotMob call throws (fail-open,
+// same pattern as the writer test).
+// Run: node test-worker-kv-reduction-2026-11-26.mjs
+import worker, { runSlot, postPickedItem } from "./worker.js";
+
+let pass = 0, fail = 0;
+const check = (name, cond, extra = "") => { console.log((cond ? "PASS" : "FAIL") + " — " + name + (cond ? "" : " " + extra)); cond ? pass++ : fail++; };
+
+// ---------- fake KV (records every put) ----------
+function makeKV() {
+  const store = new Map();
+  const puts = []; // [{key, value}]
+  return {
+    store, puts,
+    async get(key, type) {
+      const v = store.has(key) ? store.get(key) : null;
+      if (v === null) return null;
+      return type === "json" ? JSON.parse(v) : v;
+    },
+    async put(key, value) { store.set(key, String(value)); puts.push({ key, value: String(value) }); },
+  };
+}
+const putKeys = (kv) => kv.puts.map((p) => p.key);
+const putStatuses = (kv, key) => kv.puts.filter((p) => p.key === key).map((p) => { try { return JSON.parse(p.value).status; } catch { return p.value; } });
+
+// ---------- env ----------
+function makeEnv() {
+  return {
+    KAHWA_STATE: makeKV(),
+    PUBLISHING_ENABLED: "true", DRY_RUN: "false", TEXT_ONLY: "true",
+    HAYA_POST_ENABLED: "true", NEWS_POST_ENABLED: "true",
+    BREAKING_ENABLED: "true",
+    GEMINI_API_KEY: "test-key",
+    FB_PAGE_ID_TECH: "1001", FB_PAGE_TOKEN_TECH: "tok-tech",
+    FB_PAGE_ID_SPORTS: "1002", FB_PAGE_TOKEN_SPORTS: "tok-sports",
+    WORKER_ADMIN_KEY: "adminkey", KAHWA_GLUE_TRIGGER_KEY: "gluekey",
+  };
+}
+
+// ---------- canned feeds ----------
+// pubDate: 10 min ago (slot max age 240 min, breaking max age 30 min).
+const pubDate = () => new Date(Date.now() - 10 * 60000).toUTCString();
+const rss = (items) => `<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>t</title>${
+  items.map((it) => `<item><title>${it.t}</title><link>https://example.test/${it.id}</link><guid>guid-${it.id}</guid><description>${it.d}</description><pubDate>${pubDate()}</pubDate></item>`).join("")
+}</channel></rss>`;
+const HAYA_ITEMS = [
+  { id: "haya1", t: "شركة سامسونغ تعلن عن هاتف جديد ببطارية 5000 مللي أمبير",
+    d: "أعلنت شركة سامسونغ عن هاتف ذكي جديد يتميز ببطارية 5000 مللي أمبير وشاشة كبيرة وكاميرا متطورة، وسيتوفر الهاتف في الأسواق خلال الفترة المقبلة." },
+  { id: "haya2", t: "شركة شاومي تعلن عن ساعة ذكية جديدة ببطارية 5000 مللي أمبير",
+    d: "أعلنت شركة شاومي عن ساعة ذكية جديدة تتميز ببطارية 5000 مللي أمبير وشاشة لمس كبيرة وخصائص صحية متطورة، وستتوفر الساعة في الأسواق خلال الفترة المقبلة." },
+];
+const BREAKING_ITEMS = [
+  { id: "brk1", t: "رسمي: الفيفا يعلن قائمة المنتخب لكأس العالم",
+    d: "أعلن الاتحاد الدولي لكرة القدم رسميا قائمة المنتخب المشارك في كأس العالم، وتضم القائمة أسماء اللاعبين الذين سيخوضون البطولة المقبلة." },
+];
+// Slot draft: headline, blank line, body. Pure Arabic, no numbers /
+// dates (checkSlotFacts: every number/date in the draft must be in
+// the source), body >= 40 chars.
+const SLOT_LLM_TEXT = "سامسونغ تعلن عن هاتف جديد ببطارية قوية\n\nأعلنت شركة سامسونغ عن هاتف جديد يتميز ببطارية تدوم طويلا وتصميم حديث وكاميرا متطورة، وقالت الشركة إن الهاتف سيتوفر في الأسواق خلال الفترة المقبلة بمواصفات تناسب المستخدمين.";
+// Breaking rewrite: must read as a rewrite of the source (Jaccard
+// < 0.45, no 8-word run), no scorer claims (else FotMob crosscheck),
+// no technical terms ungrounded in the item — and no "المشاركة"
+// (it contains the substring "شارك", which the LLM draft filter
+// rejects as engagement bait).
+const BREAKING_LLM_TEXT = "أعلن الاتحاد الدولي رسميا عن القائمة النهائية للمنتخبات التي ستلعب في البطولة العالمية المقبلة، وتضم القائمة نخبة من اللاعبين بعد أشهر طويلة من التحضيرات، ويستعد الفريق لخوض المنافسة المقبلة بكل قوة.";
+
+// ---------- fetch stub ----------
+const realFetch = globalThis.fetch;
+let stubCfg = { feeds: "haya", llm: "slot", graph: "ok" };
+function installStub() {
+  globalThis.fetch = async (url, opts = {}) => {
+    const u = String(url);
+    if (u.includes("generativelanguage.googleapis.com")) {
+      const text = stubCfg.llm === "breaking" ? BREAKING_LLM_TEXT : SLOT_LLM_TEXT;
+      return new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text }] } }] }), { status: 200, headers: { "Content-Type": "application/json" } });
+    }
+    if (u.includes("graph.facebook.com")) {
+      if (u.includes("/feed") && (opts.method || "GET") === "POST") {
+        if (stubCfg.graph === "fail") return new Response(JSON.stringify({ error: { code: 500, message: "boom" } }), { status: 500, headers: { "Content-Type": "application/json" } });
+        return new Response(JSON.stringify({ id: "111_222" }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      return new Response(JSON.stringify({ id: "111_222" }), { status: 200, headers: { "Content-Type": "application/json" } });
+    }
+    if (u.includes("fotmob")) throw new Error("stub: fotmob unreachable");
+    if (u.includes("aitnews.com") || u.includes("news.google.com")) {
+      const items = stubCfg.feeds === "breaking" ? BREAKING_ITEMS : stubCfg.feeds === "empty" ? [] : HAYA_ITEMS;
+      return new Response(rss(items), { status: 200, headers: { "Content-Type": "application/rss+xml" } });
+    }
+    return new Response("{}", { status: 404, headers: { "Content-Type": "application/json" } });
+  };
+}
+function restoreFetch() { globalThis.fetch = realFetch; }
+
+// ---------- (a) burst: ONLY seen + counter puts, zero burst: puts ----------
+installStub();
+{
+  stubCfg = { feeds: "haya", llm: "slot", graph: "ok" };
+  const env = makeEnv();
+  const pending = [];
+  const ctx = { waitUntil(p) { pending.push(p); } };
+  const req = new Request("https://worker/burst", { method: "POST",
+    headers: { Authorization: "Bearer gluekey", "Content-Type": "application/json" },
+    body: JSON.stringify({ page: "haya", date: "2026-11-26", count: 2 }) });
+  const res = await worker.fetch(req, env, ctx);
+  const body = await res.json();
+  await Promise.all(pending);
+  const keys = putKeys(env.KAHWA_STATE);
+  check("a burst: POST /burst starts (planned 2)", res.status === 200 && body.status === "burst-started" && body.planned === 2, JSON.stringify(body));
+  check("a burst: writes ONLY seen + counter (2 puts)",
+    keys.length === 2 && keys[0] === "kahwa:seen:2026-11-26" && keys[1] === "kahwa:count:haya:2026-11-26",
+    JSON.stringify(keys));
+  check("a burst: zero puts to any burst: key", keys.filter((k) => k.startsWith("burst:")).length === 0, JSON.stringify(keys));
+  check("a burst: counter counts both posts", env.KAHWA_STATE.store.get("kahwa:count:haya:2026-11-26") === "2",
+    String(env.KAHWA_STATE.store.get("kahwa:count:haya:2026-11-26")));
+  check("a burst: seen list holds both hashes", (() => { try { return JSON.parse(env.KAHWA_STATE.store.get("kahwa:seen:2026-11-26") || "[]").length === 2; } catch { return false; } })(),
+    String(env.KAHWA_STATE.store.get("kahwa:seen:2026-11-26")));
+}
+
+// ---------- (a2) burst failure paths write no burst: record either ----------
+// postPickedItem directly with a burst key: a dry-run burst post must
+// write zero puts (dry-run-done record skipped for burst: keys).
+{
+  stubCfg = { feeds: "haya", llm: "slot", graph: "ok" };
+  const env = makeEnv();
+  env.PUBLISHING_ENABLED = "false"; // dry-run branch
+  const picked = { hash: "h1", title: "t", description: "أعلنت شركة سامسونغ عن هاتف جديد ببطارية 5000 مللي أمبير.", sourceName: "AIT" };
+  const r = await postPickedItem(env, "haya", "2026-11-26", picked, new Set(), "burst:haya:2026-11-26:1",
+    { page: "haya", date: "2026-11-26", slot: "burst" }, 1, { batchSeen: true, extraMatches: new Set() });
+  check("a2 burst dry-run: returns dry-run", r.ok === true && r.reason === "dry-run", JSON.stringify(r));
+  check("a2 burst dry-run: zero puts (dry-run-done record skipped)", putKeys(env.KAHWA_STATE).length === 0,
+    JSON.stringify(putKeys(env.KAHWA_STATE)));
+}
+
+// ---------- (b) empty slot: ZERO puts ----------
+{
+  stubCfg = { feeds: "empty", llm: "slot", graph: "ok" };
+  const env = makeEnv();
+  const r = await runSlot(env, "haya", 9, "cron", "2026-11-26");
+  check("b empty slot: returns no fresh clean item", r.ok === false && r.reason === "no fresh clean item", JSON.stringify(r));
+  check("b empty slot: zero puts (no `empty` record)", putKeys(env.KAHWA_STATE).length === 0,
+    JSON.stringify(putKeys(env.KAHWA_STATE)));
+}
+
+// ---------- (c) successful slot: exactly claim + seen + done (3 puts) ----------
+{
+  stubCfg = { feeds: "haya", llm: "slot", graph: "ok" };
+  const env = makeEnv();
+  const r = await runSlot(env, "haya", 9, "cron", "2026-11-26");
+  check("c slot success: posted", r.ok === true && r.reason === "posted", JSON.stringify(r));
+  const keys = putKeys(env.KAHWA_STATE);
+  check("c slot success: exactly 3 puts (claim + seen + done)",
+    keys.length === 3 && keys[0] === "slot:haya:2026-11-26:9" && keys[1] === "kahwa:seen:2026-11-26" && keys[2] === "slot:haya:2026-11-26:9",
+    JSON.stringify(keys));
+  check("c slot success: slot record goes claimed -> done",
+    JSON.stringify(putStatuses(env.KAHWA_STATE, "slot:haya:2026-11-26:9")) === JSON.stringify(["claimed", "done"]),
+    JSON.stringify(putStatuses(env.KAHWA_STATE, "slot:haya:2026-11-26:9")));
+  check("c slot success: re-run dedups to 0 further puts", await (async () => {
+    const before = env.KAHWA_STATE.puts.length;
+    const r2 = await runSlot(env, "haya", 9, "cron", "2026-11-26");
+    return r2.ok === true && r2.reason === "already done" && env.KAHWA_STATE.puts.length === before;
+  })(), JSON.stringify(putKeys(env.KAHWA_STATE)));
+}
+
+// ---------- (d) breaking post: all 5 puts ----------
+{
+  stubCfg = { feeds: "breaking", llm: "breaking", graph: "ok" };
+  const env = makeEnv();
+  const req = new Request("https://worker/breaking-check?t=adminkey", { method: "GET" });
+  const res = await worker.fetch(req, env, {});
+  const body = await res.json();
+  check("d breaking: posted", res.status === 200 && body.ok === true && body.posted === true, JSON.stringify(body));
+  const keys = putKeys(env.KAHWA_STATE);
+  const recKey = keys.find((k) => k.startsWith("brk:sports:"));
+  const laneKey = keys.find((k) => /^brk:(count:sports:2026-11-26:b\d|flex:sports:2026-11-26|major:sports:2026-11-26)$/.test(k));
+  check("d breaking: exactly 5 puts", keys.length === 5, JSON.stringify(keys));
+  check("d breaking: record key written claim -> done (3 of the 5)",
+    !!recKey && JSON.stringify(putStatuses(env.KAHWA_STATE, recKey)) === JSON.stringify(["claimed", "done"]),
+    JSON.stringify(keys));
+  check("d breaking: seen list written once", keys.filter((k) => k === "kahwa:seen:2026-11-26").length === 1, JSON.stringify(keys));
+  check("d breaking: lane counter written", !!laneKey, JSON.stringify(keys));
+  check("d breaking: events list written", keys.includes("brk:events:sports:2026-11-26"), JSON.stringify(keys));
+}
+
+// ---------- (e) failed slot: claim + failed (record puts) ----------
+{
+  stubCfg = { feeds: "haya", llm: "slot", graph: "fail" };
+  const env = makeEnv();
+  const r = await runSlot(env, "haya", 9, "cron", "2026-11-26");
+  check("e failed slot: returns facebook error", r.ok === false && String(r.reason || "").startsWith("facebook error"), JSON.stringify(r));
+  const keys = putKeys(env.KAHWA_STATE);
+  const slotKeys = keys.filter((k) => k === "slot:haya:2026-11-26:9");
+  check("e failed slot: slot record goes claimed -> failed (2 record puts)",
+    slotKeys.length === 2 && JSON.stringify(putStatuses(env.KAHWA_STATE, "slot:haya:2026-11-26:9")) === JSON.stringify(["claimed", "failed"]),
+    JSON.stringify(keys));
+  // The kahwa:sched-breakers save is pre-existing behaviour (one
+  // failed leg marks its breaker dirty) — unrelated to R1/R2 and
+  // untouched by this PR; it is the only other put here.
+  check("e failed slot: only other put is the pre-existing sched-breaker save",
+    keys.length === 3 && keys.includes("kahwa:sched-breakers"), JSON.stringify(keys));
+}
+restoreFetch();
+
+console.log(`\n${pass} passed, ${fail} failed`);
+process.exit(fail ? 1 : 0);
