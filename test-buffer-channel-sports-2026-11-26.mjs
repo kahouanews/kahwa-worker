@@ -47,7 +47,7 @@ const tomlSrc = readFileSync(tomlPath, "utf8");
 // 1. All three vars declared in wrangler.toml with the live channel ids.
 const found = {};
 for (const [page, id] of Object.entries(CHANNEL_IDS)) {
-  const m = tomlSrc.match(new RegExp(`^BUFFER_CHANNEL_ID_${page.toUpperCase()}\s*=\s*"([^"]+)"`, "m"));
+  const m = tomlSrc.match(new RegExp(`^BUFFER_CHANNEL_ID_${page.toUpperCase()}\\s*=\\s*"([^"]+)"`, "m"));
   found[page] = m?.[1] || "";
   check(`wrangler.toml declares BUFFER_CHANNEL_ID_${page.toUpperCase()}`, !!m, m ? `value ${m[1]}` : "missing");
   check(`declared ${page} value is the live channel id`, m?.[1] === id, m ? `got ${m[1]}` : "missing");
