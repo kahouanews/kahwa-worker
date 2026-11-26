@@ -117,8 +117,14 @@ installStub();
   await Promise.all(pending);
   const keys = putKeys(env.KAHWA_STATE);
   check("a burst: POST /burst starts (planned 2)", res.status === 200 && body.status === "burst-started" && body.planned === 2, JSON.stringify(body));
-  check("a burst: writes ONLY seen + counter (2 puts)",
-    keys.length === 2 && keys[0] === "kahwa:seen:2026-11-26" && keys[1] === "kahwa:count:haya:2026-11-26",
+  // SHARED STORY-EVENT DEDUPE (fix 2026-11-26): each posted
+  // non-match story also records one put to story:events:<page>:<date>
+  // (2 posts -> 2 story puts, before the batched seen write). Total
+  // 4 puts. Budget: burst is at most 2 posts/call, so +2 puts/call
+  // worst case — inside the 1,000/day KV write budget.
+  check("a burst: writes seen + counter + 2 story records (4 puts)",
+    keys.length === 4 && keys[0] === "story:events:haya:2026-11-26" && keys[1] === "story:events:haya:2026-11-26"
+    && keys[2] === "kahwa:seen:2026-11-26" && keys[3] === "kahwa:count:haya:2026-11-26",
     JSON.stringify(keys));
   check("a burst: zero puts to any burst: key", keys.filter((k) => k.startsWith("burst:")).length === 0, JSON.stringify(keys));
   check("a burst: counter counts both posts", env.KAHWA_STATE.store.get("kahwa:count:haya:2026-11-26") === "2",
@@ -159,8 +165,11 @@ installStub();
   const r = await runSlot(env, "haya", 9, "cron", "2026-11-26");
   check("c slot success: posted", r.ok === true && r.reason === "posted", JSON.stringify(r));
   const keys = putKeys(env.KAHWA_STATE);
-  check("c slot success: exactly 3 puts (claim + seen + done)",
-    keys.length === 3 && keys[0] === "slot:haya:2026-11-26:9" && keys[1] === "kahwa:seen:2026-11-26" && keys[2] === "slot:haya:2026-11-26:9",
+  // SHARED STORY-EVENT DEDUPE (fix 2026-11-26): +1 put for the
+  // story-event record (after seen.add, before the seen KV write).
+  // Total 4 puts. Budget: 12 slots/day/page -> +12 puts/day/page.
+  check("c slot success: exactly 4 puts (claim + story-record + seen + done)",
+    keys.length === 4 && keys[0] === "slot:haya:2026-11-26:9" && keys[1] === "story:events:haya:2026-11-26" && keys[2] === "kahwa:seen:2026-11-26" && keys[3] === "slot:haya:2026-11-26:9",
     JSON.stringify(keys));
   check("c slot success: slot record goes claimed -> done",
     JSON.stringify(putStatuses(env.KAHWA_STATE, "slot:haya:2026-11-26:9")) === JSON.stringify(["claimed", "done"]),
@@ -183,8 +192,17 @@ installStub();
   const keys = putKeys(env.KAHWA_STATE);
   const recKey = keys.find((k) => k.startsWith("brk:sports:"));
   const laneKey = keys.find((k) => /^brk:(count:sports:2026-11-26:b\d|flex:sports:2026-11-26|major:sports:2026-11-26)$/.test(k));
-  check("d breaking: exactly 5 puts", keys.length === 5, JSON.stringify(keys));
-  check("d breaking: record key written claim -> done (3 of the 5)",
+  // SHARED STORY-EVENT DEDUPE (fix 2026-11-26): a breaking post now
+  // writes 8 puts, not 5 (the 5-count was already stale on main —
+  // the claim + record each wrote brk:events, i.e. 6). The 8 are:
+  // claim legacy + claim shared + record-key claim + story record
+  // (postPickedItem) + seen + record-key done + lane counter +
+  // record legacy. recordBreakingEvent's shared mirror is a no-op
+  // here (postPickedItem already recorded it — deduped, no 9th put).
+  // Budget: breaking posts stay <= 13/day -> +26 puts/day worst case.
+  check("d breaking: exactly 8 puts", keys.length === 8, JSON.stringify(keys));
+  check("d breaking: shared story key written (claim + record)", keys.filter((k) => k === "story:events:sports:2026-11-26").length === 2, JSON.stringify(keys));
+  check("d breaking: record key written claim -> done",
     !!recKey && JSON.stringify(putStatuses(env.KAHWA_STATE, recKey)) === JSON.stringify(["claimed", "done"]),
     JSON.stringify(keys));
   check("d breaking: seen list written once", keys.filter((k) => k === "kahwa:seen:2026-11-26").length === 1, JSON.stringify(keys));

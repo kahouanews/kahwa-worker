@@ -5916,6 +5916,20 @@ async function pickFreshItem(env, page, date, extraSeen = new Set(), extraMatche
   const postedMatches = await loadPostedMatches(env, page);
   const postedMatchKeys = new Set(postedMatches.map((e) => e.m));
   for (const k of extraMatches) postedMatchKeys.add(k);
+  // SHARED STORY-EVENT DEDUPE (fix 2026-11-26, FIFA 26 Nov): the
+  // per-page event set (today + yesterday) the breaking path writes
+  // — a story breaking posted this morning must never be re-picked
+  // by a slot tonight in another outlet's wording. FAIL CLOSED: a
+  // KV get rejection throws out of the strict reader, and the slot
+  // holds (no pick) instead of posting blindly — the T+90 sweep
+  // retries with a fresh pick. A missing key is a fresh day, not
+  // an error (the strict reader returns [] for it).
+  let storyEvents;
+  try {
+    storyEvents = await readStoryEventsForPick(env, page, date, nowMs);
+  } catch {
+    return { picked: null, reason: "story-events-unavailable", seen, feedsChecked: feeds.length };
+  }
   // Guardian option (e) (Momo's approval 2026-11-22 19:31 CET):
   // upgrade Guardian items whose feed photo is under the 800 px gate
   // from their own article page (og:image, original >= 800 wide —
@@ -5972,6 +5986,22 @@ async function pickFreshItem(env, page, date, extraSeen = new Set(), extraMatche
       if (mk) {
         it.matchKey = mk;
         if (postedMatchKeys.has(mk)) { log("slot_skip_match_dup", { page, date, key: mk, title: (it.title || "").slice(0, 80) }); continue; }
+      }
+      // SHARED STORY-EVENT DEDUPE (fix 2026-11-26, FIFA 26 Nov): a
+      // story already posted on THIS page — by a slot, a breaking
+      // post, or a burst — is skipped even when the outlet/wording
+      // differs. Same identity (entity + event class) OR title
+      // similarity >= 0.7. MATCH STORIES ARE EXEMPT: a candidate
+      // yielding a team-pair key is governed ONLY by the 72 h match
+      // registry above (an FT post must never be blocked by a
+      // similar-titled preview — a short "Liverpool 2-1 Chelsea"
+      // title is fully contained in any earlier title naming both
+      // teams). The winning item's identity is stashed for the
+      // publish-time record.
+      if (!mk && !extractMatchKey(it.title + " " + (it.description || ""), "ar")) {
+        const sid = extractStoryIdentity(it.title, it.description);
+        if (sid) it.storyIdentity = sid;
+        if (storyEventMatches(sid, it.title, storyEvents, nowMs)) { log("slot_skip_story_dup", { page, date, identity: sid || null, title: (it.title || "").slice(0, 80) }); continue; }
       }
       // Photo filter (fix 2026-11-20, slot-quality, revision before PR):
       // the size gate must ALSO run here, not only in postPickedItem —
@@ -6365,6 +6395,33 @@ async function postPickedItem(env, page, date, picked, seen, recordKey, base, at
     return { ok: false, reason: "publish-stale" };
   }
 
+  // SHARED STORY-EVENT DEDUPE, post-time backstop (fix 2026-11-26,
+  // FIFA 26 Nov): the pick-time check can be stale — a breaking post
+  // may have landed between pick and publish, and the ladder re-pick
+  // never re-checks — so re-read the shared set now, fresh. FAIL
+  // CLOSED on a store error (hold, do not post blindly). The
+  // caller's own breaking claim (same hash) is ignored — it is this
+  // post's 5-min hold, not another post. MATCH POSTS ARE EXEMPT
+  // (matchKey from the posted text, or a team-pair key in the
+  // source): the 72 h match registry governs them, untouched.
+  const isMatchPost = !!matchKey
+    || !!extractMatchKey(picked.title + " " + (picked.description || ""), "en")
+    || !!extractMatchKey(picked.title + " " + (picked.description || ""), "ar");
+  if (!isMatchPost) {
+    let postStoryEvents;
+    try {
+      postStoryEvents = await readStoryEventsForPick(env, page, date, Date.now());
+    } catch {
+      log("slot_abort", { ...base, reason: "story-events read failed, failing closed" });
+      return { ok: false, reason: "story-events-unavailable" };
+    }
+    const postSid = picked.storyIdentity || extractStoryIdentity(picked.title, picked.description);
+    if (storyEventMatches(postSid, picked.title, postStoryEvents, Date.now(), picked.hash)) {
+      log("slot_story_dup", { ...base, identity: postSid || null, title: (picked.title || "").slice(0, 80) });
+      return { ok: false, reason: "story-dup" };
+    }
+  }
+
   // Live: claim BEFORE posting (so a concurrent leg sees it),
   // then post, then mark done + record the story as seen.
   // If the claim write fails, FAIL CLOSED: post nothing.
@@ -6440,6 +6497,21 @@ async function postPickedItem(env, page, date, picked, seen, recordKey, base, at
     verified = "fb-id";
   }
   seen.add(picked.hash);
+  // SHARED STORY-EVENT RECORD (fix 2026-11-26): the posted story
+  // joins the per-page event set so no later slot / breaking / burst
+  // post on THIS page re-posts it in another outlet's wording.
+  // Real posts only (dry-run / failed publish return above); match
+  // posts are exempt (the 72 h registry governs them) and the
+  // breaking path's recordBreakingEvent mirrors the same record
+  // afterwards — recordStoryEvent dedupes on identity/hash, so the
+  // second write is a no-op. A failed record put is logged only:
+  // the post already happened, and failing the slot then would make
+  // the sweep re-post it, which is worse.
+  if (!isMatchPost) {
+    const recSid = picked.storyIdentity || extractStoryIdentity(picked.title, picked.description);
+    const recOk = await recordStoryEvent(env, page, date, { title: picked.title, hash: picked.hash, identity: recSid, firstPostedMs: now });
+    if (!recOk) log("story_event_record_fail", { ...base, identity: recSid || null, title: (picked.title || "").slice(0, 80) });
+  }
   // MATCH-DEDUP record (2026-11-23): the posted story's team pair
   // joins the 72 h registry so no later slot re-posts the same
   // match. Slot path writes KV now; burst path appends to the
@@ -7309,17 +7381,35 @@ async function readBreakingEvents(env, date, nowMs = Date.now()) {
   if (!raw) return [];
   try {
     const arr = JSON.parse(raw);
-    return (Array.isArray(arr) ? arr : []).filter((ev) => isLiveBreakingEvent(ev, nowMs));
+    // SHARED STORY-EVENT DEDUPE (fix 2026-11-26): legacy records
+    // carry no identity (they predate it) — compute it from the
+    // stored title on read, so a legacy breaking event still matches
+    // a cross-outlet rewording by identity, not just by title.
+    return (Array.isArray(arr) ? arr : [])
+      .filter((ev) => isLiveBreakingEvent(ev, nowMs))
+      .map((ev) => (ev && !ev.identity && ev.title ? { ...ev, identity: extractStoryIdentity(ev.title, "") } : ev));
   } catch { return []; }
 }
 // Today + yesterday (D13): closes the midnight rollover — an event
 // posted late at night is still the same event on the next date key.
+// SHARED STORY-EVENT DEDUPE (fix 2026-11-26): the window unions the
+// legacy breaking key with the per-page shared set, so a breaking
+// candidate is also blocked by a story a SLOT (or burst) posted —
+// and vice versa. The shared read is lenient (a failed get is an
+// empty set here); the pick-time fail-closed read lives in
+// pickFreshItem / postPickedItem, which use the strict variant.
 async function readBreakingEventsWindow(env, date, nowMs = Date.now()) {
-  const [today, yesterday] = await Promise.all([
-    readBreakingEvents(env, date, nowMs),
-    readBreakingEvents(env, prevAlgiersDate(date), nowMs),
+  const [legacy, shared] = await Promise.all([
+    (async () => {
+      const [today, yesterday] = await Promise.all([
+        readBreakingEvents(env, date, nowMs),
+        readBreakingEvents(env, prevAlgiersDate(date), nowMs),
+      ]);
+      return [...today, ...yesterday];
+    })(),
+    readStoryEventsWindow(env, "sports", date, nowMs),
   ]);
-  return [...today, ...yesterday];
+  return [...legacy, ...shared];
 }
 function eventMatchesTitle(title, events, nowMs = Date.now()) {
   const t = String(title || "").trim();
@@ -7332,18 +7422,32 @@ function eventMatchesTitle(title, events, nowMs = Date.now()) {
 // the event afterwards, so a duplicate needs two ticks in one window
 // AND a failed claim write). Claims live in the events list: no new
 // key, no new binding, no wrangler.toml change.
-async function claimBreakingEvent(env, date, title, hash, nowMs = Date.now()) {
+// SHARED STORY-EVENT DEDUPE (fix 2026-11-26): the same claim is
+// mirrored into the per-page shared set, so a slot running inside
+// the 5-min window sees the breaking post coming and never picks the
+// same story. identityText is the title + description (the identity
+// needs the description when the title alone names no entity); it
+// defaults to the title alone.
+async function claimBreakingEvent(env, date, title, hash, nowMs = Date.now(), identityText) {
   const clean = String(title || "").trim();
   if (!clean) return true;
   const events = await readBreakingEvents(env, date, nowMs);
-  if (eventMatchesTitle(clean, events, nowMs)) return true; // already claimed/recorded
+  const identity = extractStoryIdentity(identityText || clean, "");
+  if (eventMatchesTitle(clean, events, nowMs)) {
+    // Already claimed/recorded in the legacy set: still mirror it
+    // into the shared set (best-effort) so the slot path sees it.
+    await claimStoryEvent(env, "sports", date, clean, hash, identity, nowMs);
+    return true;
+  }
   events.push({ title: clean, hash: hash || null, claimed: true, until: nowMs + BREAKING_EVENT_CLAIM_TTL_MS, at: new Date(nowMs).toISOString() });
+  let ok = true;
   try {
     await env.KAHWA_STATE.put(breakingEventsKey(date), JSON.stringify(events.slice(-BREAKING_EVENTS_MAX)), { expirationTtl: KV_TTL_SEEN_S });
-    return true;
-  } catch { return false; }
+  } catch { ok = false; }
+  const sharedOk = await claimStoryEvent(env, "sports", date, clean, hash, identity, nowMs);
+  return ok && sharedOk;
 }
-async function recordBreakingEvent(env, date, title, hash) {
+async function recordBreakingEvent(env, date, title, hash, identityText) {
   const clean = String(title || "").trim();
   if (!clean) return true;
   const nowMs = Date.now();
@@ -7355,10 +7459,453 @@ async function recordBreakingEvent(env, date, title, hash) {
   // means a rewording was already recorded — no duplicate entry.
   const claimIdx = events.findIndex((ev) => ev && ev.claimed && (ev.hash === (hash || null) || tokenOverlap(clean, ev.title || "") >= BREAKING_EVENT_SIM_THRESHOLD));
   if (claimIdx >= 0) { events[claimIdx] = record; }
-  else if (eventMatchesTitle(clean, events, nowMs)) return true; // already recorded
+  else if (eventMatchesTitle(clean, events, nowMs)) {
+    // Already recorded under another wording: still mirror it into
+    // the shared set (best-effort) so the slot path sees it.
+    await recordStoryEvent(env, "sports", date, { title: clean, hash: hash || null, identity: extractStoryIdentity(identityText || clean, ""), firstPostedMs: nowMs });
+    return true;
+  }
   else events.push(record);
+  let ok = true;
   try {
     await env.KAHWA_STATE.put(breakingEventsKey(date), JSON.stringify(events.slice(-BREAKING_EVENTS_MAX)), { expirationTtl: KV_TTL_SEEN_S });
+  } catch { ok = false; }
+  // SHARED STORY-EVENT DEDUPE (fix 2026-11-26): mirror the record
+  // into the per-page shared set so a later slot never re-posts the
+  // same story in another outlet's wording. recordStoryEvent dedupes
+  // on identity/hash, so when postPickedItem already recorded this
+  // post the mirror is a no-op (no extra put).
+  const sharedOk = await recordStoryEvent(env, "sports", date, { title: clean, hash: hash || null, identity: extractStoryIdentity(identityText || clean, ""), firstPostedMs: nowMs });
+  return ok && sharedOk;
+}
+
+// ------------------------------------------------------------------
+// SHARED STORY-EVENT DEDUPE (fix 2026-11-26 — FIFA cyberattack
+// posted twice on 26 Nov: breaking 11:45Z + slot 7 19:35Z, different
+// outlets, different hashes, different wordings).
+//
+// ROOT CAUSE (see ~/workspace/kahwa-project/sports-news-leak-
+// 2026-11-26/work/root-cause.md): slot dedupe is a per-article hash
+// (fnv1a(guid‖link‖title)) — a second outlet's article is a new hash
+// — and the breaking path's per-event dedupe (title similarity ≥ 0.7
+// over brk:events) is breaking-only; the slot path never reads it.
+// Both freshness gates measure ARTICLE age, never EVENT age, and the
+// story kept generating fresh articles all day, so each pick was
+// individually "fresh". There was no story-identity dedupe for slots.
+//
+// DESIGN — one shared event set per page, read by BOTH paths:
+//   key: story:events:<page>:<YYYY-MM-DD> (KV, JSON array, TTL 7 d)
+//   record: { title, hash, identity, at, firstPostedMs, claimed?, until? }
+//   * identity = entity + "|" + event-class(es) (+ "|" + subject for
+//     person-centric classes), e.g. "fifa|cyberattack" —
+//     extractStoryIdentity() below. Two outlets' wordings of one
+//     story share the identity even when their titles share almost no
+//     tokens (Reuters vs AP on the FIFA story overlap ~0.15, far below
+//     the 0.7 title threshold — title similarity alone does NOT fix
+//     this incident, which is why the identity layer exists).
+//   * title similarity ≥ 0.7 over today's + yesterday's sets is kept
+//     as the backstop (the breaking path's existing mechanism).
+//   * EVENT AGE: a recorded event blocks re-posts for 72 h from its
+//     firstPostedMs (same window as the 72 h match registry). The
+//     read window is today + yesterday, so effective coverage is
+//     ~24–48 h; the 72 h cutoff is belt-and-braces for entries already
+//     in the window. firstPostedMs NEVER moves on a re-record: the
+//     event-age anchor is the first post, not the latest article.
+//   * NEW DEVELOPMENT (conservative, fail closed): a candidate is a
+//     new development ONLY when its identity differs from the recorded
+//     event's identity in the EVENT CLASS (same entity, new class —
+//     e.g. FIFA cyberattack -> FIFA arrests: "fifa|arrest+cyberattack"
+//     != "fifa|cyberattack") AND its title does not overlap the
+//     recorded title by >= 0.7. Same identity = same story = blocked
+//     for 72 h, no exception — a fresh article, a new detail ("limited
+//     set"), or a condemnation quote is a detail of the same story,
+//     not a new development. When identity cannot be extracted for
+//     either side, only the title layer decides; a grey-zone title
+//     (< 0.7) is allowed, because over-blocking kills legitimate news
+//     — the store-error rule below is the fail-closed half.
+//   * SCOPE: per page (a story on Sports never blocks Haya — parity:
+//     each page posts its own copy). Match posts (goals/HT/FT) are
+//     EXEMPT: the 72 h team-pair registry governs them, untouched.
+//     The slot pick skips the story check for match-keyed candidates,
+//     postPickedItem skips both the check and the record when the
+//     posted text is a match result, and pure result/goal/HT/FT posts
+//     yield no identity (no event class) so the identity layer can
+//     never block them. The breaking pick keeps its existing title
+//     layer for every candidate, exactly as today.
+//   * FAIL CLOSED on dedupe-store errors: the strict readers throw
+//     when a KV get rejects, and both callers hold (pickFreshItem
+//     returns no pick; postPickedItem returns story-events-
+//     unavailable) — a dead dedupe store must never silently become
+//     "no duplicates". A missing key (null) is normal (fresh day),
+//     not an error. A failed RECORD write after a successful post is
+//     logged only — the post already happened; failing the slot then
+//     would make the sweep re-post it, which is worse.
+//   * KV cost: +1 read (today+yesterday, 2 gets batched) per pick
+//     run, +1 read per post (post-time re-check), +1 put per posted
+//     non-match story, +1 put per breaking claim/record mirror.
+//     Breaking posts stay ≤ 13/day, slots ≤ 12/day/page — ~50 extra
+//     KV ops/day worst case, inside the 1,000/day write budget.
+//   * The legacy breaking key brk:events:sports:<date> is KEPT: the
+//     breaking claim/record write BOTH keys, and the breaking window
+//     read unions both, so events recorded before this deploy stay
+//     visible to breaking while the shared set populates.
+// ------------------------------------------------------------------
+const STORY_EVENTS_MAX = 50;
+const STORY_EVENT_MAX_AGE_MS = 72 * 3600 * 1000;
+const storyEventsKey = (page, date) => `story:events:${page}:${date}`;
+
+// Event classes: the WHAT of a story. English patterns are regexes
+// (word-boundaried where a bare word would misfire — "breach" alone
+// matches "breach of contract", so only "data/security breach");
+// Arabic patterns are phrases matched on the normArKey view (no word
+// boundaries — attached prefixes glue onto words). A story may match
+// several classes (arrest + cyberattack); the identity carries the
+// whole sorted set, so adding a genuinely new class IS the new
+// development signal. Classes were chosen for same-day re-post risk,
+// not coverage: result/goal/score stories deliberately have NO class.
+const STORY_EVENT_CLASSES = [
+  { id: "cyberattack", en: [/cyber[\s-]?attack/i, /\bhack(?:s|ed|ing|ers?)?\b/i, /data breach/i, /security breach/i, /ransomware/i, /cyber[\s-]?crime/i, /unauthori[sz]ed access/i, /data (?:stolen|theft)/i, /stolen data/i], ar: ["هجوم إلكتروني", "هجوم سيبراني", "اختراق سيبراني", "اختراق إلكتروني", "تسريب بيانات", "سرقة بيانات", "قرصنة", "قراصنة"] },
+  { id: "injury", en: [/\binjur(?:y|ies|ed)\b/i, /\bsidelined\b/i, /\bruled out\b/i, /\bout for\b/i, /\bset to miss\b/i, /\bwill miss\b/i], ar: ["إصابة", "إصابات", "أصيب", "يغيب", "غياب", "سيغيب"] },
+  { id: "transfer", en: [/\bsigns? (?:for|with)\b/i, /\bsigning\b/i, /\bjoins?\b/i, /\btransfer(?:s|red)?\b/i, /completes? (?:a )?move/i, /completes? (?:\w+ ){1,3}move/i, /seals? (?:a |his |her |their )?move/i, /agrees? (?:a |his |her )?move/i, /move to\b/i, /deal (?:agreed|done|completed)/i, /announce (?:the )?signing/i], ar: ["انتقال", "ينتقل", "انتقل إلى", "انضم", "انضمام", "وقع مع", "تعاقد", "صفقة"] },
+  { id: "contract", en: [/new contract/i, /signs? new deal/i, /extends? (?:his |her |their )?contract/i, /contract extension/i, /\brenews?\b/i, /renewal/i, /pen to paper/i, /commits? (?:his |her )?future/i], ar: ["عقد جديد", "جدد عقده", "تجديد العقد", "تمديد عقده", "يمدد عقده"] },
+  { id: "sacking", en: [/\bsacked\b/i, /\bdismissed\b/i, /\bfired\b/i, /\baxed\b/i, /parts? ways\b/i, /relieved of (?:his |her )?duties/i], ar: ["إقالة", "أقال", "اقيل", "يقيل"] },
+  { id: "resignation", en: [/\bresigns?\b/i, /resignation/i, /steps? down/i, /\bquits?\b/i], ar: ["استقال", "استقالة", "يستقيل"] },
+  { id: "arrest", en: [/\barrested\b/i, /\barrest\b/i, /\bcharged\b/i, /\bdetained\b/i, /\bcustody\b/i], ar: ["اعتقال", "اعتقل", "اتهام", "اتهم", "القبض"] },
+  { id: "retirement", en: [/\bretires?\b/i, /retirement/i, /hangs? up (?:his |her )?boots/i, /calls? time on/i], ar: ["اعتزال", "اعتزل", "يعتزل"] },
+  { id: "award", en: [/player of the (?:week|month|season)/i, /wins? (?:an |the )?award/i, /named player/i, /golden boot/i, /ballon d.?or/i], ar: ["أفضل لاعب", "لاعب الأسبوع", "لاعب الشهر", "جائزة", "الكرة الذهبية"] },
+  { id: "ban", en: [/\bbanned\b/i, /\bban\b/i, /\bsuspended\b/i, /suspension/i, /points deduction/i, /\bdeducted\b/i, /\bfined\b/i], ar: ["إيقاف", "عقوبة", "عقوبات", "غرامة", "خصم نقاط"] },
+  { id: "death", en: [/\bdies\b/i, /\bdeath\b/i, /passes? away/i, /passed away/i, /dead at\b/i], ar: ["وفاة", "توفي", "توفيت"] },
+];
+// Person-centric classes: the story is about a NAMED person, so the
+// identity carries the person's name — two signings by one club on
+// one day (deadline day) are two stories, not one. The subject is
+// taken from the English title only (Arabic has no capitalisation);
+// an Arabic-titled second signing by the same club is over-blocked
+// once, which is the documented fail-closed cost of no subject.
+const STORY_PERSON_CLASSES = new Set(["transfer", "contract", "injury", "retirement", "sacking", "resignation"]);
+
+// Organisations / competitions that generate non-match news, with
+// English + Arabic aliases. Bare "afc" is deliberately NOT an
+// English alias (AFC Bournemouth / AFC Wimbledon are clubs, and the
+// team scan below must win for them). The entity is the FIRST org
+// named in the title — an incidental later mention ("files related
+// to World Cup selloff") must not win over the story's subject.
+const STORY_ORGS_EN = [
+  { id: "worldcup", aliases: ["world cup"] },
+  { id: "championsleague", aliases: ["champions league"] },
+  { id: "europaleague", aliases: ["europa league"] },
+  { id: "premierleague", aliases: ["premier league"] },
+  { id: "seriea", aliases: ["serie a"] },
+  { id: "bundesliga", aliases: ["bundesliga"] },
+  { id: "ligue1", aliases: ["ligue 1"] },
+  { id: "laliga", aliases: ["la liga", "laliga"] },
+  { id: "fifa", aliases: ["fifa"] },
+  { id: "uefa", aliases: ["uefa"] },
+  { id: "caf", aliases: ["caf"] },
+  { id: "cas", aliases: ["court of arbitration for sport", "court of arbitration"] },
+  { id: "wada", aliases: ["wada"] },
+  { id: "ioc", aliases: ["ioc"] },
+  { id: "fifpro", aliases: ["fifpro"] },
+  { id: "fa", aliases: ["the fa", "football association"] },
+];
+const STORY_ORGS_AR = [
+  { id: "worldcup", aliases: ["كأس العالم"] },
+  { id: "championsleague", aliases: ["دوري أبطال أوروبا"] },
+  { id: "europaleague", aliases: ["الدوري الأوروبي"] },
+  { id: "premierleague", aliases: ["الدوري الإنجليزي"] },
+  { id: "seriea", aliases: ["الدوري الإيطالي"] },
+  { id: "bundesliga", aliases: ["الدوري الألماني"] },
+  { id: "ligue1", aliases: ["الدوري الفرنسي"] },
+  { id: "laliga", aliases: ["الدوري الإسباني"] },
+  { id: "fifa", aliases: ["الاتحاد الدولي لكرة القدم", "الاتحاد الدولي", "فيفا"] },
+  { id: "uefa", aliases: ["الاتحاد الأوروبي لكرة القدم", "الاتحاد الأوروبي", "يويفا"] },
+  { id: "caf", aliases: ["الاتحاد الأفريقي", "الكاف"] },
+  { id: "afc", aliases: ["الاتحاد الآسيوي"] },
+  { id: "cas", aliases: ["محكمة التحكيم الرياضية"] },
+  { id: "ioc", aliases: ["اللجنة الأولمبية"] },
+];
+
+// Subject stopwords: capitalised words that are not person names
+// (months, weekdays, countries, cities, generic football nouns).
+const STORY_SUBJECT_STOP = new Set(["the", "a", "an", "in", "on", "at", "for", "of", "and", "to", "from", "with", "club", "team", "star", "player", "deal", "move", "signing", "official", "confirmed", "breaking", "news", "report", "reports", "sources", "source", "window", "summer", "winter", "season", "league", "cup", "final", "match", "game", "football", "soccer", "years", "year", "old", "former", "new", "world", "champions", "premier", "europa", "transfer", "contract", "injury", "january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday", "france", "england", "spain", "italy", "germany", "brazil", "argentina", "portugal", "netherlands", "belgium", "scotland", "wales", "london", "madrid", "paris", "munich", "milan", "turin", "barcelona", "manchester", "liverpool"]);
+
+// All event classes whose patterns match the text (sorted).
+function storyClasses(text) {
+  const t = String(text || "");
+  if (!t.trim()) return [];
+  const arView = normArKey(t);
+  const found = [];
+  for (const cls of STORY_EVENT_CLASSES) {
+    let hit = false;
+    for (const re of cls.en) if (re.test(t)) { hit = true; break; }
+    if (!hit) for (const pat of cls.ar) if (arView.includes(normArKey(pat))) { hit = true; break; }
+    if (hit) found.push(cls.id);
+  }
+  return found.sort();
+}
+
+// Earliest org alias in a normalised view (Latin views are space
+// padded so "caf" never matches inside another word; Arabic views
+// are matched bare because attached prefixes glue onto words).
+function firstOrgId(view, padded, orgs) {
+  let best = null;
+  for (const org of orgs) {
+    for (const alias of org.aliases) {
+      const needle = padded ? " " + alias + " " : alias;
+      const idx = view.indexOf(needle);
+      if (idx >= 0 && (best === null || idx < best.idx)) best = { id: org.id, idx };
+    }
+  }
+  return best ? best.id : null;
+}
+
+// Every team id named in the text (either script), via the same
+// longest-phrase scan as extractMatchTeams — but any count, not
+// exactly two. 0 or 3+ teams = no single entity (roundup).
+function extractStoryTeams(text) {
+  const found = new Map();
+  for (const lang of ["en", "ar"]) {
+    let toks = lang === "ar" ? toksAr(text) : toksLatin(text);
+    if (lang === "ar") { const tt = arTeamTokens(); toks = toks.map((t) => stripArTeamPrefix(t, tt)); }
+    if (toks.length < 2) continue;
+    const idx = matchIndex(lang);
+    const used = new Array(toks.length).fill(false);
+    for (let i = 0; i < toks.length; i++) {
+      if (used[i]) continue;
+      const cands = idx.get(toks[i]);
+      if (!cands) continue;
+      for (const [pt, id] of cands) {
+        if (i + pt.length > toks.length) continue;
+        if (used.slice(i, i + pt.length).some(Boolean)) continue;
+        let ok = true;
+        for (let j = 0; j < pt.length; j++) if (toks[i + j] !== pt[j]) { ok = false; break; }
+        if (!ok) continue;
+        for (let j = 0; j < pt.length; j++) used[i + j] = true;
+        if (!found.has(id)) found.set(id, true);
+        break;
+      }
+    }
+  }
+  return [...found.keys()].sort();
+}
+
+// Fallback entity: a multi-word capitalised phrase or an acronym in
+// the English title ("Kylian Mbappe", "FIFA"). Single capitalised
+// words are never entities — a sentence-initial word is capitalised
+// by position, not by being a name.
+function capitalizedEntity(title) {
+  const t = String(title || "");
+  const phrases = t.match(/\b[A-Z][a-z]{2,}(?: [A-Z][a-z]{2,})+\b/g) || [];
+  const acronyms = t.match(/\b[A-Z]{3,}\b/g) || [];
+  const STOP = new Set(["the", "breaking", "live", "world", "champions", "premier", "league", "cup", "europa", "nations", "football"]);
+  for (const p of phrases) {
+    const low = p.toLowerCase();
+    if (STOP.has(low.split(" ")[0])) continue;
+    return low;
+  }
+  for (const a of acronyms) {
+    const low = a.toLowerCase();
+    if (STOP.has(low)) continue;
+    return low;
+  }
+  return null;
+}
+
+// The WHO of a story: first org named in the title, else first org
+// in the whole text, else the team(s) named, else a capitalised
+// proper-noun phrase. Title-first so an incidental mention in the
+// title ("files related to World Cup selloff") never wins.
+function storyEntity(text, title) {
+  const t = String(text || "");
+  const titleStr = String(title || "");
+  const hasAr = /[\u0600-\u06FF]/.test(titleStr) || /[\u0600-\u06FF]/.test(t);
+  if (hasAr) {
+    const id = firstOrgId(normArKey(titleStr), false, STORY_ORGS_AR);
+    if (id) return id;
+  }
+  const idEn = firstOrgId(" " + normLatin(titleStr) + " ", true, STORY_ORGS_EN);
+  if (idEn) return idEn;
+  if (hasAr) {
+    const id = firstOrgId(normArKey(t), false, STORY_ORGS_AR);
+    if (id) return id;
+  }
+  const idEn2 = firstOrgId(" " + normLatin(t) + " ", true, STORY_ORGS_EN);
+  if (idEn2) return idEn2;
+  const teams = extractStoryTeams(t);
+  if (teams.length === 1) return teams[0];
+  if (teams.length === 2) return teams[0] + "|" + teams[1];
+  return capitalizedEntity(titleStr);
+}
+
+// Subject for person-centric classes: the LAST capitalised token in
+// the English title that is neither part of the entity nor a generic
+// word. Last, not first: "Real Madrid sign France star Mbappe"
+// names Mbappe last, and "Mbappe completes Real Madrid move" names
+// him first — both yield "mbappe". Team-name tokens are excluded
+// via the Latin team table (the entity id itself is the ARABIC team
+// name, so "real"/"madrid" would otherwise survive as "subjects").
+let _latinTeamTokens = null;
+function latinTeamTokens() {
+  if (!_latinTeamTokens) {
+    _latinTeamTokens = new Set();
+    for (const [phrase] of MATCH_TEAMS_EN) for (const t of phrase.split(" ")) _latinTeamTokens.add(t);
+  }
+  return _latinTeamTokens;
+}
+function storySubject(title, entity) {
+  const entityToks = new Set(String(entity || "").toLowerCase().split(/[^a-z0-9\u0600-\u06FF]+/).filter(Boolean));
+  const teamToks = latinTeamTokens();
+  const toks = String(title || "").match(/\b[A-Z][a-z]{2,}\b/g) || [];
+  const cands = toks.map((w) => w.toLowerCase()).filter((w) => !entityToks.has(w) && !teamToks.has(w) && !STORY_SUBJECT_STOP.has(w));
+  return cands.length ? cands[cands.length - 1] : null;
+}
+
+// Story identity: "entity|class+class" (+ "|subject" for
+// person-centric classes). Null when the story has no event class
+// (match results, goals, previews — the match registry governs
+// those) or no identifiable entity.
+function extractStoryIdentity(title, description) {
+  const text = [title, description].filter(Boolean).join(" ");
+  if (!text.trim()) return null;
+  const classes = storyClasses(text);
+  if (!classes.length) return null;
+  const entity = storyEntity(text, title);
+  if (!entity) return null;
+  let id = entity + "|" + classes.join("+");
+  if (classes.some((c) => STORY_PERSON_CLASSES.has(c))) {
+    const subj = storySubject(title, entity);
+    if (subj) id += "|" + subj;
+  }
+  return id;
+}
+
+// Event age: ms since the event was FIRST POSTED (not since the
+// latest article about it). An undated legacy record counts as fresh
+// (fail closed — it is inside the today+yesterday window anyway).
+function storyEventAgeMs(ev, nowMs) {
+  if (ev && typeof ev.firstPostedMs === "number") return nowMs - ev.firstPostedMs;
+  if (ev && ev.at) { const t = Date.parse(ev.at); if (Number.isFinite(t)) return nowMs - t; }
+  return 0;
+}
+function isLiveStoryEvent(ev, nowMs) {
+  if (!ev || !ev.title) return false;
+  if (ev.claimed && typeof ev.until === "number" && nowMs > ev.until) return false;
+  if (storyEventAgeMs(ev, nowMs) > STORY_EVENT_MAX_AGE_MS) return false;
+  return true;
+}
+
+// The shared matcher: same identity (entity + event class set, +
+// subject) OR title similarity >= 0.7 (the breaking path's existing
+// threshold, kept as the backstop). ownHash exempts the caller's own
+// claim/record (post-time check: this post's 5-min hold must not
+// block this post); pick-time callers pass null so a live claim for
+// the same item blocks a second pick of it.
+function storyEventMatches(identity, title, events, nowMs = Date.now(), ownHash = null) {
+  const t = String(title || "").trim();
+  if (!t && !identity) return false;
+  return (events || []).some((ev) => {
+    if (!isLiveStoryEvent(ev, nowMs)) return false;
+    if (ownHash && ev.hash && ev.hash === ownHash) return false;
+    if (identity && ev.identity && identity === ev.identity) return true;
+    if (t && ev.title && tokenOverlap(t, ev.title) >= BREAKING_EVENT_SIM_THRESHOLD) return true;
+    return false;
+  });
+}
+
+// Lenient read (a missing key is an empty set; a corrupt value is an
+// empty set). Used by record/claim and by the breaking window union.
+async function readStoryEvents(env, page, date, nowMs = Date.now()) {
+  let raw = null;
+  try { raw = await env.KAHWA_STATE.get(storyEventsKey(page, date)); } catch { return []; }
+  if (!raw) return [];
+  try {
+    const arr = JSON.parse(raw);
+    return (Array.isArray(arr) ? arr : []).filter((ev) => isLiveStoryEvent(ev, nowMs));
+  } catch { return []; }
+}
+// Strict read: a KV get rejection THROWS so the caller can fail
+// closed (hold, do not post blindly). A missing key still returns [].
+async function readStoryEventsStrict(env, page, date, nowMs = Date.now()) {
+  const raw = await env.KAHWA_STATE.get(storyEventsKey(page, date));
+  if (!raw) return [];
+  try {
+    const arr = JSON.parse(raw);
+    return (Array.isArray(arr) ? arr : []).filter((ev) => isLiveStoryEvent(ev, nowMs));
+  } catch { return []; }
+}
+// Pick/post-time read: the strict shared window, plus — for sports
+// only — the legacy breaking window (lenient: a failed legacy get
+// is an empty set; the shared set is authoritative and its failure
+// still fails closed). The legacy union closes the migration gap
+// for breaking events recorded before this deploy, and stays as
+// belt-and-braces afterwards (breaking keeps writing both keys).
+async function readStoryEventsForPick(env, page, date, nowMs = Date.now()) {
+  const shared = await readStoryEventsWindowStrict(env, page, date, nowMs);
+  if (page !== "sports") return shared;
+  const legacy = await readBreakingEventsWindow(env, date, nowMs);
+  return [...shared, ...legacy];
+}
+// Today + yesterday (midnight rollover, same as the breaking D13
+// window): a story posted at 23:5x is still the same story after
+// midnight. Lenient and strict variants; the strict one is the
+// fail-closed read for pick/post time.
+async function readStoryEventsWindow(env, page, date, nowMs = Date.now()) {
+  const [today, yesterday] = await Promise.all([
+    readStoryEvents(env, page, date, nowMs),
+    readStoryEvents(env, page, prevAlgiersDate(date), nowMs),
+  ]);
+  return [...today, ...yesterday];
+}
+async function readStoryEventsWindowStrict(env, page, date, nowMs = Date.now()) {
+  const [today, yesterday] = await Promise.all([
+    readStoryEventsStrict(env, page, date, nowMs),
+    readStoryEventsStrict(env, page, prevAlgiersDate(date), nowMs),
+  ]);
+  return [...today, ...yesterday];
+}
+
+// Record a posted story in the shared set. A same-hash claim is
+// REPLACED by the real record (the claim's firstSeen is kept); a
+// live record with the same identity already present means the
+// story was already recorded — return true WITHOUT writing, so the
+// firstPostedMs anchor never moves. Returns false only when the KV
+// put itself failed (caller logs; the post already happened, so a
+// failed record never fails the post — that would make the sweep
+// re-post it, which is worse).
+async function recordStoryEvent(env, page, date, rec) {
+  const title = String(rec?.title || "").trim();
+  if (!title) return true;
+  const nowMs = rec?.nowMs || Date.now();
+  const firstPostedMs = typeof rec?.firstPostedMs === "number" ? rec.firstPostedMs : nowMs;
+  const events = await readStoryEvents(env, page, date, nowMs);
+  const record = { title, hash: rec?.hash || null, identity: rec?.identity || null, at: new Date(firstPostedMs).toISOString(), firstPostedMs };
+  const claimIdx = events.findIndex((ev) => ev && ev.claimed && ev.hash === record.hash);
+  if (claimIdx >= 0) {
+    const firstSeenMs = typeof events[claimIdx].firstSeenMs === "number" ? events[claimIdx].firstSeenMs : Date.parse(events[claimIdx].at || "") || firstPostedMs;
+    events[claimIdx] = { ...record, firstSeenMs };
+  } else if (events.some((ev) => ev && !ev.claimed && ((record.identity && ev.identity === record.identity) || (record.hash && ev.hash === record.hash)))) {
+    return true; // already recorded live — do not refresh the anchor
+  } else {
+    events.push(record);
+  }
+  try {
+    await env.KAHWA_STATE.put(storyEventsKey(page, date), JSON.stringify(events.slice(-STORY_EVENTS_MAX)), { expirationTtl: KV_TTL_SEEN_S });
+    return true;
+  } catch { return false; }
+}
+
+// Claim the event for 5 min before the LLM/post window (same shape
+// as claimBreakingEvent, per page). Returns true when the event is
+// claimed or was already claimed/recorded, false only when the KV
+// write itself failed.
+async function claimStoryEvent(env, page, date, title, hash, identity, nowMs = Date.now()) {
+  const clean = String(title || "").trim();
+  if (!clean) return true;
+  const events = await readStoryEvents(env, page, date, nowMs);
+  if (storyEventMatches(identity, clean, events, nowMs)) return true; // already claimed/recorded
+  events.push({ title: clean, hash: hash || null, identity: identity || null, claimed: true, until: nowMs + BREAKING_EVENT_CLAIM_TTL_MS, at: new Date(nowMs).toISOString() });
+  try {
+    await env.KAHWA_STATE.put(storyEventsKey(page, date), JSON.stringify(events.slice(-STORY_EVENTS_MAX)), { expirationTtl: KV_TTL_SEEN_S });
     return true;
   } catch { return false; }
 }
@@ -8504,13 +9051,22 @@ async function pickBreakingItem(env, date, nowMs) {
     // " - outlet" suffix stripped, same as the stored titles) against
     // today's + yesterday's posted events. A second wording of a
     // posted event is skipped even though its item hash is new.
-    if (eventMatchesTitle(cleanBreakingTitle(it.title, it.sourceName), events, nowMs)) { eventDupes++; continue; }
+    // SHARED STORY-EVENT DEDUPE (fix 2026-11-26): the check is now
+    // the shared matcher — same identity (entity + event class, e.g.
+    // "fifa|cyberattack") OR title overlap >= 0.7 — over the union
+    // window (legacy breaking events + the shared per-page set), so
+    // a story a SLOT posted is also blocked here (breaking-after-
+    // slot). Pure match posts yield no identity, so the identity
+    // layer can never block a goal/HT/FT post; the title layer
+    // applies to every candidate exactly as it did before.
+    const cleanTitle = cleanBreakingTitle(it.title, it.sourceName);
+    const candIdentity = extractStoryIdentity(cleanTitle, it.description);
+    if (storyEventMatches(candIdentity, cleanTitle, events, nowMs)) { eventDupes++; continue; }
     // Per-event dedupe, match layer (D13): a result story whose team
     // pair is already in the 72 h registry is the same match even
     // when the wording shares no tokens with the posted title (AR vs
     // EN titles overlap 0). Non-match stories yield null and pass
     // through untouched — same semantics as the slot pick.
-    const cleanTitle = cleanBreakingTitle(it.title, it.sourceName);
     const mk = extractMatchKey(cleanTitle + " " + (it.description || ""), "ar")
       || extractMatchKey(cleanTitle + " " + (it.description || ""), "en");
     if (mk && postedMatchKeys.has(mk)) { matchDupes++; continue; }
@@ -8589,7 +9145,10 @@ async function runBreaking(env, opts = {}) {
   // D13: claim the event BEFORE the LLM/post window so a second tick
   // inside it cannot pick the same event. A failed claim put only
   // logs — the post still records the event afterwards.
-  const claimed = await claimBreakingEvent(env, date, picked.title, picked.hash, nowMs);
+  // SHARED STORY-EVENT DEDUPE (fix 2026-11-26): the claim carries
+  // the title + description so the identity is computed from the
+  // full item, not the title alone.
+  const claimed = await claimBreakingEvent(env, date, picked.title, picked.hash, nowMs, picked.title + " " + (picked.description || ""));
   if (!claimed) log("breaking_claim_fail", { ...base, title: (picked.title || "").slice(0, 80) });
   const recordKey = BREAKING_RECORD_KEY(date, picked.hash);
   const res = await postPickedItem(env, "sports", date, picked, seen, recordKey,
@@ -8612,7 +9171,10 @@ async function runBreaking(env, opts = {}) {
     // ticks. Real posts only — dry-run / preview record nothing.
     // A failed record put is logged (the claim above already expired
     // or will; Hermes sees the gap instead of it failing silently).
-    const recorded = await recordBreakingEvent(env, date, picked.title, picked.hash);
+    // SHARED STORY-EVENT DEDUPE (fix 2026-11-26): the record carries
+    // the title + description so the identity is computed from the
+    // full item; recordBreakingEvent mirrors it into the shared set.
+    const recorded = await recordBreakingEvent(env, date, picked.title, picked.hash, picked.title + " " + (picked.description || ""));
     if (!recorded) log("breaking_event_record_fail", { ...base, title: (picked.title || "").slice(0, 80) });
   }
   return res;
@@ -9060,4 +9622,4 @@ export { reorderFreshestTop, checkPublishFreshness, breakingAgeMin, parseRssItem
 // F2 test surface (2026-11-21): named exports for the node test harness
 // (test-f2-arabic-ladder.mjs) only. The Worker entrypoint is the default
 // export above; these add no runtime behaviour.
-export { diagnoseSlotLlm, gradeSlotDiag, parseSlotLlm, validArabicText, arabicRatio, repairLegs, repairSlotLlm, slotLadder, postPickedItem, runSlot, pickFreshItem, searchKeenable, searchSerper, parseSerperDate, searchYoucom, parseYoucomSSE, mapYoucomResults, callLLM, llmLegs, loadBreakers, LLM_SLOT_PROMPT, LLM_REPAIR_PROMPT, LLM_SYSTEM_PROMPT_SPORTS, SLOT_LADDER_DEADLINE_MS, scoreSlotItem, hasConcreteFact, fnv1a, guardianArticlePhotoFromHtml, fetchGuardianArticlePhoto, upgradeGuardianPhotos, isGuardianItem, checkSlotFacts, checkRestorationVerbs, checkRestorationContext, checkStaleFraming, checkWriterMeaning, isRestorationStory, isDecisionRestoration, normArTokens, slotSourceText, checkArabicTypos, extractMatchKey, extractMatchTeams, isMatchStory, loadPostedMatches, savePostedMatches, normArKey, normLatin, stripArTeamPrefix, arTeamTokens, canonicalizeArNames, checkGenderAgreement, finalizeSlotText, isWomensStory, AR_NAME_FIXES, extractScorerClaims, applyClaimVerdicts, crosscheckBreakingScorers, tokenOverlap, eventMatchesTitle, readBreakingEvents, readBreakingEventsWindow, recordBreakingEvent, claimBreakingEvent, prevAlgiersDate, breakingLatinTeams, fmFindMatch, fmScorerCounts, fmTeamKey, arNameSkeleton, latinNameSkeleton, scorerNamesMatch, foreignScriptLetters, checkScriptPurity, correctNearMissTeamNames, editDistIsOne, checkNationalTeamCountry, detectSourceCountries, checkWomensQualifier, checkGoallessContradiction, checkPointsDeduction, checkBreakingText, checkLiveMatchFacts, extractScoreClaims, wordedScoreIn, liveGoalsCount, goalCountClaimIn, fmFindMatchEntry, fmHalfTimeScore, checkBareMonths, checkCurrentScoresFreshness, checkCurrentSituationCoverage, checkTechnicalTermGrounding, checkResultHasScore, checkAppointmentRecency, scoreFraming, writerUserMessage, arToLatinTeamMap, isRoundupDraft };
+export { diagnoseSlotLlm, gradeSlotDiag, parseSlotLlm, validArabicText, arabicRatio, repairLegs, repairSlotLlm, slotLadder, postPickedItem, runSlot, pickFreshItem, searchKeenable, searchSerper, parseSerperDate, searchYoucom, parseYoucomSSE, mapYoucomResults, callLLM, llmLegs, loadBreakers, LLM_SLOT_PROMPT, LLM_REPAIR_PROMPT, LLM_SYSTEM_PROMPT_SPORTS, SLOT_LADDER_DEADLINE_MS, scoreSlotItem, hasConcreteFact, fnv1a, guardianArticlePhotoFromHtml, fetchGuardianArticlePhoto, upgradeGuardianPhotos, isGuardianItem, checkSlotFacts, checkRestorationVerbs, checkRestorationContext, checkStaleFraming, checkWriterMeaning, isRestorationStory, isDecisionRestoration, normArTokens, slotSourceText, checkArabicTypos, extractMatchKey, extractMatchTeams, isMatchStory, loadPostedMatches, savePostedMatches, normArKey, normLatin, stripArTeamPrefix, arTeamTokens, canonicalizeArNames, checkGenderAgreement, finalizeSlotText, isWomensStory, AR_NAME_FIXES, extractScorerClaims, applyClaimVerdicts, crosscheckBreakingScorers, tokenOverlap, eventMatchesTitle, readBreakingEvents, readBreakingEventsWindow, recordBreakingEvent, claimBreakingEvent, prevAlgiersDate, breakingLatinTeams, fmFindMatch, fmScorerCounts, fmTeamKey, arNameSkeleton, latinNameSkeleton, scorerNamesMatch, foreignScriptLetters, checkScriptPurity, correctNearMissTeamNames, editDistIsOne, checkNationalTeamCountry, detectSourceCountries, checkWomensQualifier, checkGoallessContradiction, checkPointsDeduction, checkBreakingText, checkLiveMatchFacts, extractScoreClaims, wordedScoreIn, liveGoalsCount, goalCountClaimIn, fmFindMatchEntry, fmHalfTimeScore, checkBareMonths, checkCurrentScoresFreshness, checkCurrentSituationCoverage, checkTechnicalTermGrounding, checkResultHasScore, checkAppointmentRecency, scoreFraming, writerUserMessage, arToLatinTeamMap, isRoundupDraft, extractStoryIdentity, storyClasses, storyEntity, extractStoryTeams, storySubject, latinTeamTokens, storyEventMatches, isLiveStoryEvent, storyEventAgeMs, readStoryEvents, readStoryEventsStrict, readStoryEventsWindow, readStoryEventsWindowStrict, readStoryEventsForPick, recordStoryEvent, claimStoryEvent, storyEventsKey, STORY_EVENT_MAX_AGE_MS, STORY_EVENTS_MAX };
