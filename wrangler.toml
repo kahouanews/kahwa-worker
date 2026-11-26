@@ -273,9 +273,6 @@ FB_API_VERSION = "v26.0"
 # Page IDs — REPLACE with the real numeric Page IDs before deploy.
 # (Public IDs, not secrets — but never guess them; copy from
 # facebook.com > Page > Settings, or GET /me/accounts.)
-FB_PAGE_ID_NEWS = "REPLACE_WITH_NEWS_PAGE_ID"
-FB_PAGE_ID_SPORTS = "REPLACE_WITH_SPORTS_PAGE_ID"
-FB_PAGE_ID_TECH = "REPLACE_WITH_TECH_PAGE_ID"
 
 # --- Secrets (set with `wrangler secret put <NAME>` — NEVER here) ----
 #   GROQ_API_KEY         Groq API key (free tier) — ranks 7–9, only if signup ever unblocks (rank 7 = gpt-oss-120b)
