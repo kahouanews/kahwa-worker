@@ -1232,7 +1232,11 @@ const LLM_SLOT_PROMPT =
   " وإذا ذكرت شهراً بلا يوم فليكن شهر النشر الحالي أو الشهر الذي قبله فقط (مثل «في نوفمبر الجاري» أو «في أكتوبر الماضي»)، ولا تنسب حدثاً إلى شهر أقدم دون سنة أو يوم. " +
   "ولا تكتب «النتائج الحالية» إلا إذا كان الخبر نفسه حديثاً، ولا تذكر نتائج حالية من خبر قديم. " +
   "وإذا كان العنوان عن الوضع الحالي للاعب (مثل «وضعيته الحالية») فاذكر وضعه الحالي في الخلاصة: أين يلعب الآن، وهل هو أساسي أم مستبعد، وأرقامه هذا الموسم. " +
-  "ولا تكتب «نصف طائرة» إلا إذا ذكر الخبر صراحةً أنها نصف طائرة (half-volley) — والتسديدة الطائرة الكاملة هي «تسديدة طائرة» لا «نصف طائرة».";
+  "ولا تكتب «نصف طائرة» إلا إذا ذكر الخبر صراحةً أنها نصف طائرة (half-volley) — والتسديدة الطائرة الكاملة هي «تسديدة طائرة» لا «نصف طائرة»." +
+  // 2026-11-27 (audit E5+E6): award posts must name the winners and
+  // the list; never repeat a word twice in a row — the gates enforce
+  // these; this only helps the LLM get it right on the first try.
+  " وإذا كان الخبر عن جائزة (لاعب الأسبوع، التشكيلة المثالية، أفضل لاعب) فاذكر اسم الفائز أو اللاعبين صراحةً في العنوان أو الخلاصة، واذكر مصدر القائمة (اليويفا الرسمية أو 365) — ولا تكتب خبر جائزة بلا أسماء. ولا تكرر الكلمة نفسها مرتين متتاليتين.";
 
 // Haya slot prompt (owner 2026-11-21, Arabic-first headlines): Haya Tech
 // headlines are Arabic first; the English technical term stays in
@@ -2528,6 +2532,10 @@ function gradeSlotDiag(diag) {
   if (r === "result-no-score") return "C"; // 2026-11-26: result framed with no score ("بنتيجة غير معروفة") — re-pick, never repair
   if (r === "result-stale-event") return "C"; // 2026-11-26: finished match from an earlier day as fresh news — re-pick, never repair
   if (r === "appointment-unverified") return "C"; // 2026-11-26: "new" staff/appointment with no announcement in the source — re-pick, never repair
+  if (r === "award-nameless") return "C"; // 2026-11-27 (audit E5): award post naming nobody — re-pick, never repair (the repair preserves wording literally)
+  if (r === "award-count") return "C"; // 2026-11-27 (audit E5): claimed XI player count != named players — re-pick, never repair
+  if (r === "award-unlabelled") return "C"; // 2026-11-27 (audit E5): XI post with no list label (UEFA/365) — re-pick, never repair
+  if (r === "award-list-mix") return "C"; // 2026-11-27 (audit E5): XI attributed to the wrong list — re-pick, never repair
   if (r === "womens-qualifier") return "C"; // 2026-11-25: women's story without "للسيدات" — re-pick, never repair
   if (r === "stale-current-scores") return "C"; // 2026-11-25: "current results" from a >15-min-old source — re-pick, never repair
   if (r === "headline-body-current") return "C"; // 2026-11-25: headline promises the present, body is history only — re-pick, never repair
@@ -2772,6 +2780,8 @@ function checkSlotFacts(headline, body, item) {
   const srcPairs = new Set(scorePairsIn(src).map((p) => p.a + "-" + p.b));
   const bad = [];
   for (const w of checkArabicTypos(out)) bad.push("typo:" + w); // 2026-11-23 (item 2): a typo is a fact fail — Grade C (re-pick, never repair) on Sports, skip on News/Haya
+  const dup = checkDuplicatedWords(headline, body); // 2026-11-27 (audit E6, post [39]): "نادي النادي" — the paraphrase's own slip, source text clean; a duplicated word is a fact fail, same grade as a typo
+  if (!dup.ok) bad.push(...dup.bad);
   const pd = checkPointsDeduction(headline, body, item); // 2026-11-25 (post 122114119707518080): "خصم نقطتين" for a 3-point deduction — the dual form escapes the number-word check and numbers <= 2 are exempt
   if (!pd.ok) bad.push(...pd.bad);
   const tt = checkTechnicalTermGrounding(headline, body, item); // 2026-11-25 (post 122114354751518080): "نصف طائرة" for a full volley — narrow grounding check, same pattern as AR_TYPO_DENY
@@ -3671,15 +3681,287 @@ function checkAppointmentRecency(headline, body, item) {
   if (APPOINTMENT_ANNOUNCE_RE.test(src)) return { ok: true };
   return { ok: false, bad: ["appointment:unverified"] };
 }
+// --- Audit E5+E6 (27 Nov 2026, sports morning audit) -----------------
+// E5 — UCL POTW/TOTW posts named NO players ([18] vague-but-true,
+// [10] "لاعبان" undercounts the official three). The summariser
+// dropped the names (and the count); the news leg must refuse a
+// nameless award post and must verify the named winners + the count
+// before posting. E6 — the paraphrase introduced "نادي النادي" and a
+// developing story posted a stale reason; the duplicated-word guard
+// lives in checkSlotFacts (next to checkArabicTypos) and the
+// freshness guard in checkPublishFreshness (below). All three new
+// checks are pure functions; checkWriterMeaning / checkSlotFacts /
+// checkPublishFreshness wire them into the ladder AND the News/Haya
+// single-call path AND breaking (via checkBreakingText).
+
+// Duplicated-word guard (audit E6, post [39]): the post wrote "وفد
+// نادي النادي الأفريقي التونسي" — the source text is clean, the
+// garble is the paraphrase's own slip. Adjacent identical Arabic
+// words are never legitimate news prose, except emphatic reduplication
+// of a small adjective/adverb allowlist ("جدا جدا"). Comparison is
+// modulo attached prefixes (ال, و/ف/ب/ل/ك, transitively — "نادي",
+// "النادي", "والنادي" are one word), but a strip only counts when it
+// lands on a form the OTHER token also has: blindly stripping ف from
+// "فريق" gives "ريق", which is a different word. The reported form is
+// the longest form both tokens share ("فريق", not "ريق"). Tokens
+// shorter than 3 letters are skipped ("التي التي", "لا لا").
+const DUP_WORD_ALLOW = new Set(["جدا", "كثير", "كبير", "صغير", "سريع", "قوي", "طويل", "قصير", "جميل", "رائع", "مهم", "جيد", "حلو", "سعيد", "حزين", "قليل"]);
+function checkDuplicatedWords(headline, body) {
+  const text = normTemporalAr((headline || "") + " " + (body || ""));
+  const toks = [...text.matchAll(/[\u0600-\u06FF]+/g)].map((m) => m[0]);
+  const strip1 = (w) => {
+    const out = [];
+    if (w.startsWith("ال") && w.length > 4) out.push(w.slice(2));
+    if ("وفبلك".includes(w[0]) && w.length > 4) out.push(w.slice(1));
+    return out;
+  };
+  const forms = (w) => {
+    const out = new Set([w]);
+    const q = [w];
+    for (let k = 0; k < 2 && q.length; k++) {
+      const cur = q.shift();
+      for (const s of strip1(cur)) if (!out.has(s)) { out.add(s); q.push(s); }
+    }
+    return out;
+  };
+  const dupForm = (a, b) => {
+    const fa = forms(a), fb = forms(b);
+    let best = null;
+    for (const f of fa) if (fb.has(f) && (!best || f.length > best.length)) best = f;
+    return best;
+  };
+  const bad = [];
+  for (let i = 1; i < toks.length; i++) {
+    const f = dupForm(toks[i - 1], toks[i]);
+    if (f && f.length >= 3 && !DUP_WORD_ALLOW.has(f) && !bad.includes("dup:" + f)) bad.push("dup:" + f);
+  }
+  return bad.length === 0 ? { ok: true } : { ok: false, bad };
+}
+
+// Award-name gate (audit E5). A draft about an award (POTW / TOTW /
+// Ballon d'Or / best player) must NAME its winner(s):
+// (1) nameless — the draft reproduces none of the winners the source
+// names (Latin source names are matched with the worker's own
+// consonant-skeleton matcher, lenient: ج/غ folded, h dropped, ANY
+// token may match, so "جوردون" matches "Gordon" and "أنتوني" matches
+// "Anthony"; Arabic sources fall back to verbatim person-name
+// windows from the source text, stopwords + team names excluded);
+// (2) count — an XI draft claiming N players ("لاعبان", "ثلاثة
+// لاعبين") must name exactly N; (3) label — an XI draft must say
+// which list it is (اليويفا الرسمية / 365); (4) list-mix — a draft
+// attributing the XI to 365 when the source is UEFA (or vice versa)
+// mixes the two XIs, which must never happen. When the source itself
+// names no winners, the check passes (fail-open: nothing to verify).
+// Grade C everywhere (re-pick, never repair — the repair preserves
+// wording literally).
+const AWARD_AR_MARKERS = ["لاعب الأسبوع", "لاعب الشهر", "لاعب الموسم", "التشكيلة المثالية", "تشكيلة الأسبوع", "فريق الأسبوع", "تشكيلة الموسم", "أفضل لاعب", "جائزة أفضل", "الكرة الذهبية"];
+const AWARD_XI_MARKERS = ["التشكيلة المثالية", "تشكيلة الأسبوع", "فريق الأسبوع", "تشكيلة الموسم"];
+const AWARD_EN_MARKERS = [/player of the (?:week|month|season)/i, /team of the (?:week|month|season)/i, /golden boot/i, /ballon d.?or/i, /named (?:the )?player of/i];
+const AWARD_COUNT_RES = [
+  // Number-word counts FIRST: "ثلاثة لاعبين" contains "لاعبين", so
+  // the dual pattern below must never run before these (audit E5:
+  // "ثلاثة لاعبين" was read as 2).
+  { n: 3, re: /(ثلاثة|ثلاث) لاعب/ },
+  { n: 4, re: /(أربعة|أربع) لاعب/ },
+  { n: 5, re: /(خمسة|خمس) لاعب/ },
+  { n: 6, re: /(ستة|ست) لاعب/ },
+  { n: 2, re: /(لاعبان|لاعبين|لاعبا|لاعبي)(?![\u0600-\u06FF])/ },
+];
+const AWARD_LABEL_RE = /(يويفا|رسمي|365)/;
+const AWARD_NAME_STOP = new Set(["the", "champions", "league", "player", "team", "week", "month", "season", "award", "awards", "club", "cup", "football", "soccer", "news", "breaking", "live", "official", "uefa", "fifa", "caf", "golden", "boot", "ballon", "dor", "year", "years", "world", "europa", "conference", "premier", "serie", "bundesliga", "ligue", "la", "liga", "group", "stage", "matchday", "round"]);
+let _awardTeamLatin = null;
+function awardTeamLatin() {
+  if (!_awardTeamLatin) {
+    _awardTeamLatin = new Set();
+    for (const [en] of MATCH_TEAMS_EN) _awardTeamLatin.add(normLatin(en));
+  }
+  return _awardTeamLatin;
+}
+function extractAwardLatinNames(item) {
+  const src = (item?.title || "") + " " + slotSourceText(item || {});
+  const phrases = src.match(/\p{Lu}\p{Ll}{2,}(?: \p{Lu}\p{Ll}{2,})+/gu) || [];
+  const out = [];
+  for (const p of phrases) {
+    const norm = normLatin(p);
+    if (awardTeamLatin().has(norm)) continue;
+    const toks = norm.split(/[^a-z0-9]+/).filter(Boolean);
+    if (toks.length < 2) continue;
+    if (toks.some((t) => AWARD_NAME_STOP.has(t))) continue;
+    if (!out.includes(p)) out.push(p);
+  }
+  return out;
+}
+function awardSkel(s) { return String(s || "").replace(/j/g, "g").replace(/h/g, ""); }
+function awardNameMatches(arWindow, latinName) {
+  const at = arNameSkeleton(arWindow);
+  const lt = latinNameSkeleton(latinName);
+  for (const a of at) {
+    const na = awardSkel(a);
+    if (na.length < 2) continue;
+    for (const l of lt) {
+      const nl = awardSkel(l);
+      if (nl.length < 2) continue;
+      if (skelTokenMatch(na, nl)) return true;
+    }
+  }
+  return false;
+}
+// Arabic-source fallback stopwords: function words, football generics
+// ("نجم", "مهاجم" — the nameless audit drafts hide behind those),
+// common verbs, number words, months. The set is stored in normArKey
+// form (أ→ا, ة→ه, ى→ي) and every lookup normalises the same way —
+// a raw "الأسبوع" entry would never match the normalised "الاسبوع"
+// token, which let the word "week" itself count as a name (audit E5
+// probe: the Arabic-source nameless draft passed on "متفوقا" and
+// "الاسبوع" before this was fixed).
+const AWARD_AR_STOP_RAW = ["في", "من", "إلى", "على", "أن", "إن", "كان", "كانت", "هذا", "هذه", "الذي", "التي", "ما", "لا", "لم", "لن", "قد", "هو", "هي", "هم", "نحن", "مع", "بعد", "قبل", "عند", "بين", "دون", "غير", "كل", "أي", "أو", "ثم", "كما", "لكن", "حيث", "منذ", "حتى", "عن", "لدى", "نحو", "ضد", "خلال", "أمام", "خلف", "فوق", "تحت", "بلا", "سوى", "إذا", "عندما", "بينما", "رغم", "مباراة", "المباراة", "مباريات", "فريق", "الفريق", "نادي", "النادي", "منتخب", "المنتخب", "دوري", "الدوري", "بطولة", "البطولة", "هدف", "الهدف", "أهداف", "جولة", "الجولة", "موسم", "الموسم", "لاعب", "اللاعب", "لاعبين", "لاعبان", "مدرب", "المدرب", "حارس", "دفاع", "هجوم", "وسط", "تشكيلة", "التشكيلة", "جائزة", "الجائزة", "أسبوع", "الأسبوع", "شهر", "الشهر", "كرة", "الكرة", "ذهبية", "الذهبية", "أفضل", "نجم", "النجم", "نجوم", "مهاجم", "المهاجم", "لاعبة", "اللاعبة", "نجمة", "النجمة", "قائد", "القائد", "قائدة", "كابتن", "مرمى", "شباك", "ملعب", "الملعب", "جماهير", "الجماهير", "نتيجة", "النتيجة", "فوز", "الفوز", "خسارة", "الخسارة", "تعادل", "التعادل", "صدارة", "الصدارة", "ترتيب", "الترتيب", "نقاط", "النقاط", "تصفيات", "نهائي", "النهائي", "نصف", "ربع", "أوروبا", "أبطال", "سجل", "سجلت", "فاز", "فازت", "خسر", "خسرت", "قاد", "قادت", "أعلن", "أعلنت", "أكد", "قال", "قالت", "أضاف", "حقق", "حققت", "تألق", "شارك", "شاركت", "لعب", "لعبت", "غاب", "غابت", "عاد", "عادت", "انتقل", "وقع", "وقعت", "جدد", "توج", "توجت", "نال", "نالت", "حصد", "حصل", "حصلت", "قدم", "قدمت", "ساهم", "اختير", "تم", "يتم", "جرت", "أقيمت", "واحد", "واحدة", "اثنان", "اثنين", "ثلاثة", "ثلاث", "أربعة", "أربع", "خمسة", "خمس", "ستة", "ست", "سبعة", "سبع", "ثمانية", "ثمان", "تسعة", "تسع", "عشرة", "عشر", "يناير", "فبراير", "مارس", "أبريل", "مايو", "يونيو", "يوليو", "أغسطس", "سبتمبر", "أكتوبر", "نوفمبر", "ديسمبر", "متفوق", "متفوقا", "متفوقة", "تفوق", "الماضي", "الماضية", "الجاري", "المقبل", "المقبلة", "الحالي", "الحالية", "السابق", "السابقة", "الأخير", "الأخيرة", "القادم", "القادمة", "تألق", "تألقه", "ثنائيته", "ثنائية", "ثلاثية", "رباعية", "خماسية"];
+const AWARD_AR_STOP = new Set(AWARD_AR_STOP_RAW.map((w) => normArKey(w)));
+let _awardTeamAr = null;
+function awardTeamAr() {
+  if (!_awardTeamAr) {
+    _awardTeamAr = new Set();
+    for (const [phrase] of MATCH_TEAMS_AR) {
+      for (const part of String(phrase).split("|")) _awardTeamAr.add(normArKey(part.trim()));
+    }
+    for (const org of STORY_ORGS_AR) for (const a of org.aliases) _awardTeamAr.add(normArKey(a));
+  }
+  return _awardTeamAr;
+}
+let _awardTeamArToks = null;
+function awardTeamArToks() {
+  if (!_awardTeamArToks) {
+    _awardTeamArToks = new Set();
+    for (const w of awardTeamAr()) for (const t of w.split(/\s+/).filter(Boolean)) _awardTeamArToks.add(t);
+  }
+  return _awardTeamArToks;
+}
+function extractAwardArWindows(text) {
+  const toks = [...normTemporalAr(text).matchAll(/[\u0600-\u06FF]+/g)].map((m) => m[0]);
+  const out = new Set();
+  for (let i = 0; i + 1 < toks.length; i++) {
+    if (AWARD_AR_STOP.has(normArKey(toks[i])) || AWARD_AR_STOP.has(normArKey(toks[i + 1]))) continue;
+    const w = toks[i] + " " + toks[i + 1];
+    if (awardTeamAr().has(normArKey(w))) continue;
+    out.add(normArKey(w));
+  }
+  return out;
+}
+function checkAwardNames(headline, body, item) {
+  const draft = normTemporalAr((headline || "") + " " + (body || ""));
+  const draftNums = normDigitsStr(draft);
+  const srcEn = (item?.title || "") + " " + slotSourceText(item || {});
+  const isAwardDraft = AWARD_AR_MARKERS.some((m) => draft.includes(normTemporalAr(m)));
+  const srcAwardEn = AWARD_EN_MARKERS.some((re) => re.test(srcEn));
+  const isAward = isAwardDraft || (srcAwardEn && /(جائزه|الافضل|توج)/.test(normArKey(draft)));
+  if (!isAward) return { ok: true };
+  const isXi = AWARD_XI_MARKERS.some((m) => draft.includes(normTemporalAr(m))) || /team of the (?:week|month|season)/i.test(srcEn);
+  // (1) Named winners: distinct source names the draft reproduces.
+  const latinNames = extractAwardLatinNames(item);
+  let named = 0;
+  if (latinNames.length > 0) {
+    const draftLatin = ((headline || "") + " " + (body || "")).match(/\p{Lu}\p{Ll}{2,}(?: \p{Lu}\p{Ll}{2,})+/gu) || [];
+    const draftArToks = [...draft.matchAll(/[\u0600-\u06FF]+/g)].map((m) => m[0]);
+    const windows = [];
+    for (let i = 0; i < draftArToks.length; i++) {
+      windows.push(draftArToks[i]);
+      if (i + 1 < draftArToks.length) windows.push(draftArToks[i] + " " + draftArToks[i + 1]);
+    }
+    for (const ln of latinNames) {
+      let hit = windows.some((w) => awardNameMatches(w, ln));
+      if (!hit) hit = draftLatin.some((dl) => {
+        const a = normLatin(dl), b = normLatin(ln);
+        return a === b || a.includes(b) || b.includes(a);
+      });
+      if (hit) named++;
+    }
+  } else {
+    // Arabic-source fallback: the draft must reproduce a person-name
+    // window (or a distinctive single token, >= 5 letters, not a
+    // stopword or team token) from the source text.
+    const srcWins = extractAwardArWindows(srcEn);
+    const draftWins = extractAwardArWindows(draft);
+    for (const w of draftWins) if (srcWins.has(w)) named++;
+    if (named === 0) {
+      const srcSingles = new Set([...normTemporalAr(srcEn).matchAll(/[\u0600-\u06FF]{5,}/g)].map((m) => normArKey(m[0])).filter((t) => !AWARD_AR_STOP.has(t) && !awardTeamArToks().has(t)));
+      for (const t of [...draft.matchAll(/[\u0600-\u06FF]{5,}/g)].map((m) => normArKey(m[0]))) {
+        if (srcSingles.has(t)) { named++; break; }
+      }
+    }
+  }
+  if (named === 0) return { ok: false, reason: "award-nameless", bad: ["award:nameless"] };
+  if (isXi) {
+    // (2) Count: a claimed player count must equal the named players.
+    let claimed = null;
+    for (const c of AWARD_COUNT_RES) if (c.re.test(draftNums)) { claimed = c.n; break; }
+    const digitClaim = draftNums.match(/(\d+)\s*لاعب/);
+    if (digitClaim) claimed = +digitClaim[1];
+    if (claimed !== null && claimed !== named) return { ok: false, reason: "award-count", bad: ["award:count-claimed-" + claimed + "-named-" + named] };
+    // (3) Label: an XI post must say which list it is.
+    if (!AWARD_LABEL_RE.test(draft)) return { ok: false, reason: "award-unlabelled", bad: ["award:unlabelled-xi"] };
+    // (4) List-mix: the draft must not attribute the XI to the other list.
+    const srcLow = srcEn.toLowerCase();
+    const srcHas365 = srcLow.includes("365");
+    const srcOfficial = /uefa|official/.test(srcLow) || /يويفا|رسمي/.test(normTemporalAr(srcEn));
+    const draftHas365 = draft.includes("365");
+    const draftOfficial = /(يويفا|رسمي)/.test(draft);
+    if ((draftHas365 && !srcHas365) || (draftOfficial && srcHas365 && !srcOfficial)) return { ok: false, reason: "award-list-mix", bad: ["award:list-mix"] };
+  }
+  return { ok: true };
+}
+
+// Developing-story freshness (audit E6, post [40]): the slot posted
+// the earlier "request" story at 17:01 CET while the CAF approval +
+// victims' identity had published at 16:56 CET. The picked item's
+// own age was legal, so checkPublishFreshness passed it — the leg
+// must prefer the latest update on the same story when one is in the
+// candidate pool. Same story = same story identity, title overlap
+// >= 0.7, or same entity + >= 2 shared distinctive title tokens
+// (entity tokens excluded from the count, so "CAF fines Zamalek" is
+// not the same story as "CAF approves Zamalek"). A newer update
+// counts only when it is >= 5 min newer (same-wire re-posts share a
+// timestamp), not future-dated, and itself within the slot age limit.
+const DEV_STORY_EN_STOP = new Set(["the", "a", "an", "and", "or", "of", "to", "in", "on", "at", "for", "with", "after", "before", "over", "from", "into", "ahead", "amid", "says", "say", "said", "new", "latest", "breaking", "live", "report", "reports", "confirms", "confirmed", "announces", "announced"]);
+function sameDevelopingStory(a, b) {
+  const ida = extractStoryIdentity(a.title, a.description);
+  const idb = extractStoryIdentity(b.title, b.description);
+  if (ida && idb && ida === idb) return true;
+  if (tokenOverlap(a.title || "", b.title || "") >= 0.7) return true;
+  const entA = storyEntity((a.title || "") + " " + (a.description || ""), a.title || "");
+  const entB = storyEntity((b.title || "") + " " + (b.description || ""), b.title || "");
+  if (!entA || entA !== entB) return false;
+  const entToks = new Set(String(entA).toLowerCase().split(/[^a-z0-9\u0600-\u06FF]+/).filter(Boolean));
+  const toks = (t) => new Set(normTokens(t).filter((w) => !DEV_STORY_EN_STOP.has(w) && !entToks.has(w)));
+  const ta = toks(a.title || ""), tb = toks(b.title || "");
+  let shared = 0;
+  for (const w of ta) if (tb.has(w)) shared++;
+  return shared >= 2;
+}
+function checkDevelopingStoryFreshness(picked, candidates, nowMs, maxAgeMin = 240) {
+  const pub = Date.parse(picked?.pubDate || "");
+  if (Number.isNaN(pub)) return { ok: true }; // undated pick: the age check owns it
+  const now = nowMs === undefined ? Date.now() : nowMs;
+  for (const c of candidates || []) {
+    if (c === picked) continue;
+    const cp = Date.parse(c?.pubDate || "");
+    if (Number.isNaN(cp)) continue;
+    if (cp <= pub + 5 * 60000) continue; // not newer (5-min grace for same-wire re-posts)
+    if (cp > now) continue; // future-dated update is unverifiable
+    if (now - cp > maxAgeMin * 60000) continue; // the update itself is stale
+    if (sameDevelopingStory(picked, c)) return { ok: false, bad: ["publish-stale:newer-update"], newer: { title: c.title || "", pubDate: c.pubDate || "" } };
+  }
+  return { ok: true };
+}
 // One call for the ladder: restoration verb, then (on a DECISION-based
 // restoration story) the why-context, then national-team country,
 // women's qualifier, goalless contradiction, appointment recency,
 // then staleness, then current-scores freshness, then headline–body
-// current-situation coverage. Returns {ok:true} or {ok:false, reason,
-// bad} with reason in restoration-verb | restoration-context |
-// national-team-country | womens-qualifier | goalless-contradiction |
-// appointment-unverified | stale-framing | stale-current-scores |
-// headline-body-current. Pure function — the ladder logs.
+// current-situation coverage, then the award-name gate (E5). Returns
+// {ok:true} or {ok:false, reason, bad} with reason in restoration-verb
+// | restoration-context | national-team-country | womens-qualifier |
+// goalless-contradiction | appointment-unverified | award-nameless |
+// award-count | award-unlabelled | award-list-mix | stale-framing |
+// stale-current-scores | headline-body-current. Pure function — the
+// ladder logs.
 function checkWriterMeaning(headline, body, item, nowMs) {
   const rv = checkRestorationVerbs(headline, body);
   if (!rv.ok) return { ok: false, reason: "restoration-verb", bad: rv.bad };
@@ -3699,6 +3981,12 @@ function checkWriterMeaning(headline, body, item, nowMs) {
   if (!gc.ok) return { ok: false, reason: "goalless-contradiction", bad: gc.bad };
   const ap = checkAppointmentRecency(headline, body, item);
   if (!ap.ok) return { ok: false, reason: "appointment-unverified", bad: ap.bad };
+  // 2026-11-27 (audit E5): an award post naming nobody, miscounting
+  // its XI, posting an XI with no list label, or attributing the XI
+  // to the wrong list. Grade C (re-pick, never repair) like the other
+  // meaning gates — the repair preserves wording literally.
+  const aw = checkAwardNames(headline, body, item);
+  if (!aw.ok) return { ok: false, reason: aw.reason, bad: aw.bad };
   const sf = checkStaleFraming(headline, body, item);
   if (!sf.ok) return { ok: false, reason: "stale-framing", bad: sf.bad };
   const cs = checkCurrentScoresFreshness(headline, body, item, nowMs);
@@ -3811,7 +4099,7 @@ async function repairSlotLlm(env, picked, draftText) {
 // pickFreshItem. Returns {ok:true, picked, seen, message, llmText} or
 // {ok:false, reason:"arabic gate", grade, bestRatio, leg, story} where
 // story is the last pick tried (for the §2e(ii) failed record).
-async function slotLadder(env, page, date, picked, seen, base, attempt, extraMatches = new Set()) {
+async function slotLadder(env, page, date, picked, seen, base, attempt, extraMatches = new Set(), newerItems = []) {
   const deadline = Date.now() + SLOT_LADDER_DEADLINE_MS;
   let cur = picked, curSeen = seen;
   const excluded = new Set();
@@ -3829,6 +4117,11 @@ async function slotLadder(env, page, date, picked, seen, base, attempt, extraMat
   for (const k of extraMatches) matchKeySet.add(k);
   const rejectedMatchKeys = new Set();
   let acceptedMatchKey = null;
+  // Audit E6 (27 Nov 2026): the developing-story pool rides along —
+  // the initial pick's pool arrives in newerItems, each re-pick
+  // refreshes it from its own pickFreshItem call, so the publish-time
+  // freshness re-check in postPickedItem sees the freshest pool.
+  let ladNewer = newerItems || [];
   for (let p = 0; p < SLOT_LADDER_MAX_PICKS; p++) {
     if (Date.now() > deadline) { log("slot_failed", { ...base, reason: "slot deadline (60s), ladder stopped", picks: p, repairs }); break; }
     // returnBest: the ladder grades the best failed draft itself (Grade B
@@ -3898,7 +4191,7 @@ async function slotLadder(env, page, date, picked, seen, base, attempt, extraMat
       }
     }
     if (diag.ok) {
-      return { ok: true, picked: cur, seen: curSeen, message: buildMessage("sports", diag.headline, diag.body, cur.sourceName), llmText, matchKey: acceptedMatchKey || cur.matchKey || null };
+      return { ok: true, picked: cur, seen: curSeen, message: buildMessage("sports", diag.headline, diag.body, cur.sourceName), llmText, matchKey: acceptedMatchKey || cur.matchKey || null, newerItems: ladNewer };
     }
     const grade = gradeSlotDiag(diag);
     const ratio = Math.max(diag.headlineRatio || 0, diag.bodyRatio || 0);
@@ -3958,7 +4251,7 @@ async function slotLadder(env, page, date, picked, seen, base, attempt, extraMat
                 rejectedMatchKeys.add(rmk);
                 rMatchDup = true;
               } else {
-                return { ok: true, picked: cur, seen: curSeen, message: buildMessage("sports", rdiag.headline, rdiag.body, cur.sourceName), llmText: rep.text, matchKey: rmk || cur.matchKey || null };
+                return { ok: true, picked: cur, seen: curSeen, message: buildMessage("sports", rdiag.headline, rdiag.body, cur.sourceName), llmText: rep.text, matchKey: rmk || cur.matchKey || null, newerItems: ladNewer };
               }
             }
           }
@@ -3981,6 +4274,7 @@ async function slotLadder(env, page, date, picked, seen, base, attempt, extraMat
     const r2 = await pickFreshItem(env, page, date, excluded, new Set([...rejectedMatchKeys, ...extraMatches]));
     if (!r2.picked) { log("slot_failed", { ...base, reason: "re-pick found no further candidate", picks: p + 1 }); break; }
     cur = r2.picked; curSeen = r2.seen;
+    if (r2.allCandidates && r2.allCandidates.length) ladNewer = r2.allCandidates;
   }
   return { ok: false, reason: "arabic gate", grade: best ? best.grade : "C", bestRatio: best ? +best.ratio.toFixed(2) : 0, leg: best ? best.leg : "main", story: cur };
 }
@@ -5874,6 +6168,21 @@ function reorderFreshestTop(ordered, nowMs) {
   return out;
 }
 
+// Candidate-pool dedup (audit E6, 27 Nov 2026): the developing-story
+// pool unions feeds + search legs, so the same article can appear
+// twice (feed 1 + a search leg). Dedup by guid/link/title, keeping
+// first-seen order.
+function dedupCandidatePool(list) {
+  const seenK = new Set();
+  const out = [];
+  for (const it of list || []) {
+    const k = String(it?.guid || it?.link || it?.title || "").trim();
+    if (!k || seenK.has(k)) continue;
+    seenK.add(k);
+    out.push(it);
+  }
+  return out;
+}
 async function pickFreshItem(env, page, date, extraSeen = new Set(), extraMatches = new Set()) {
   const category = pageToCategory(page);
   const feeds = FEEDS[category] || [];
@@ -5881,6 +6190,13 @@ async function pickFreshItem(env, page, date, extraSeen = new Set(), extraMatche
   // Feed-2 fallback pool (radical fix 2026-11-21, Haya starved): items
   // from the later feeds, tried ONLY when feed 1 yields no pick.
   let fallbackCandidates = [];
+  // Developing-story pool (audit E6, 27 Nov 2026): every item the
+  // picker saw — feeds + search legs — so the publish-time freshness
+  // re-check can refuse a pick when a newer update on the same story
+  // is in the pool. Returned as allCandidates (deduped) on the two
+  // success returns; the pick itself is in the pool too (its own
+  // pubDate never counts as newer than itself).
+  let searchPool = [];
   for (let fi = 0; fi < feeds.length; fi++) {
     const items = await fetchFeed(feeds[fi]);
     if (items.length === 0) continue;
@@ -6029,7 +6345,7 @@ async function pickFreshItem(env, page, date, extraSeen = new Set(), extraMatche
   // TEXT_ONLY its imageless items may post as text, and when photos
   // return the photo gate above blocks them again automatically.
   const picked = selectFrom(candidates) || (fallbackCandidates.length > 0 ? selectFrom(fallbackCandidates) : null);
-  if (picked) return { picked, seen, feedsChecked: feeds.length };
+  if (picked) return { picked, seen, feedsChecked: feeds.length, allCandidates: dedupCandidatePool([...candidates, ...fallbackCandidates, ...searchPool]) };
   // Search fallback (Keenable, 2026-11-22): the feeds yielded no pick —
   // one realtime search, same gates, never overrides a feed pick. A
   // search failure (or a 402) returns [] and the slot stays empty,
@@ -6038,7 +6354,7 @@ async function pickFreshItem(env, page, date, extraSeen = new Set(), extraMatche
   let viaSerper = false;
   try {
     const searchItems = await searchKeenable(env, page);
-    if (searchItems.length > 0) searchPicked = selectFrom(searchItems);
+    if (searchItems.length > 0) { searchPool.push(...searchItems); searchPicked = selectFrom(searchItems); }
   } catch { /* the search leg never fails the slot */ }
   // Search fallback 2 (Serper, 2026-11-22): only when the feeds AND
   // Keenable yielded no pick — one Serper news search, same gates,
@@ -6048,6 +6364,7 @@ async function pickFreshItem(env, page, date, extraSeen = new Set(), extraMatche
     try {
       const serperItems = await searchSerper(env, page);
       if (serperItems.length > 0) {
+        searchPool.push(...serperItems);
         searchPicked = selectFrom(serperItems);
         viaSerper = !!searchPicked;
       }
@@ -6063,12 +6380,13 @@ async function pickFreshItem(env, page, date, extraSeen = new Set(), extraMatche
     try {
       const youcomItems = await searchYoucom(env, page);
       if (youcomItems.length > 0) {
+        searchPool.push(...youcomItems);
         searchPicked = selectFrom(youcomItems);
         viaYoucom = !!searchPicked;
       }
     } catch { /* the search leg never fails the slot */ }
   }
-  if (searchPicked) return { picked: searchPicked, seen, feedsChecked: feeds.length, viaSearch: true, viaSerper, viaYoucom };
+  if (searchPicked) return { picked: searchPicked, seen, feedsChecked: feeds.length, viaSearch: true, viaSerper, viaYoucom, allCandidates: dedupCandidatePool([...candidates, ...fallbackCandidates, ...searchPool]) };
   return { picked: null, reason: "no fresh news item", seen, feedsChecked: feeds.length };
 }
 
@@ -6099,13 +6417,18 @@ async function hcPingHaya(env, ok, detail) {
 // Missing/unparseable pubDate fails (unverifiable). Pure function —
 // the caller logs slot_publish_stale and returns WITHOUT writing a
 // KV claim, so the T+90 sweep retries with a fresh pick.
-function checkPublishFreshness(picked, isBreaking, nowMs) {
+function checkPublishFreshness(picked, isBreaking, nowMs, newerItems = []) {
   const pub = Date.parse(picked?.pubDate || "");
   if (Number.isNaN(pub)) return { ok: false, reason: "publish-stale", bad: ["publish-stale:undated"] };
   const now = nowMs === undefined ? Date.now() : nowMs;
   const ageMin = (now - pub) / 60000;
   const limitMin = isBreaking ? 30 : 240;
   if (ageMin < 0 || ageMin > limitMin) return { ok: false, reason: "publish-stale", bad: ["publish-stale:" + Math.round(ageMin) + "min>limit" + limitMin], ageMin };
+  // 2026-11-27 (audit E6): a legal-age pick can still be stale when a
+  // newer update on the same story is in the candidate pool — prefer
+  // the latest update; the T+90 sweep retries with a fresh pick.
+  const dev = checkDevelopingStoryFreshness(picked, newerItems, now, limitMin);
+  if (!dev.ok) return { ok: false, reason: "publish-stale", bad: dev.bad, ageMin, newer: dev.newer };
   return { ok: true, ageMin };
 }
 
@@ -6129,6 +6452,11 @@ async function postPickedItem(env, page, date, picked, seen, recordKey, base, at
   // sets it write-only (no check) when the breaking text is itself
   // a match result.
   let matchKey = null;
+  // Audit E6 (27 Nov 2026): the developing-story pool for the
+  // publish-time freshness re-check — runSlot / burst pass the pick
+  // pool in opts.newerItems; the Sports ladder may refresh it on a
+  // re-pick (lad.newerItems).
+  let newerItems = opts.newerItems || null;
 
   // Source-facts gate (fix 2026-11-20, slot-quality; F1 fix
   // 2026-11-21 — now all slots, Momo's order 11:50 CET): never ask
@@ -6152,7 +6480,7 @@ async function postPickedItem(env, page, date, picked, seen, recordKey, base, at
   let llmText;
   let message;
   if (!opts.breakingRewrite && category === "sports") {
-    const lad = await slotLadder(env, page, date, picked, seen, base, attempt, opts.extraMatches || new Set());
+    const lad = await slotLadder(env, page, date, picked, seen, base, attempt, opts.extraMatches || new Set(), opts.newerItems || []);
     if (!lad.ok) {
       // F2 §2e(ii): a terminal gate failure leaves a VISIBLE KV record
       // (the 14:30 slot left none) so runSlot's "failed twice" cap
@@ -6164,6 +6492,7 @@ async function postPickedItem(env, page, date, picked, seen, recordKey, base, at
     // The ladder may have re-picked: the WINNING pick + seen set drive
     // the photo gates, the seen write and the done record below.
     picked = lad.picked; seen = lad.seen;
+    if (lad.newerItems && lad.newerItems.length) newerItems = lad.newerItems;
     llmText = lad.llmText;
     message = lad.message;
     matchKey = lad.matchKey || null;
@@ -6389,7 +6718,7 @@ async function postPickedItem(env, page, date, picked, seen, recordKey, base, at
   // both slot and breaking paths (opts.breakingRewrite selects the
   // limit). On fail: no KV claim is written, so the T+90 sweep
   // retries the slot with a fresh pick instead of publishing stale.
-  const pf = checkPublishFreshness(picked, !!opts.breakingRewrite, Date.now());
+  const pf = checkPublishFreshness(picked, !!opts.breakingRewrite, Date.now(), newerItems || []);
   if (!pf.ok) {
     log("slot_publish_stale", { ...base, ageMin: pf.ageMin === undefined ? null : Math.round(pf.ageMin * 10) / 10, limitMin: opts.breakingRewrite ? 30 : 240 });
     return { ok: false, reason: "publish-stale" };
@@ -6676,10 +7005,10 @@ async function runBurst(env, page, date, planned) {
     // cap by a couple — accepted and logged (same as the counter
     // note above).
     if (startCount + posted >= cap) { log("burst_cap", { ...base, posted, cap }); break; }
-    const { picked } = await pickFreshItem(env, page, date, postedHashes, postedMatchKeys);
+    const { picked, allCandidates } = await pickFreshItem(env, page, date, postedHashes, postedMatchKeys);
     if (!picked) { log("burst_empty", { ...base, posted }); break; }
     const seq = startCount + posted + 1;
-    const r = await postPickedItem(env, page, date, picked, postedHashes, burstKey(page, date, seq), { ...base, slot: "burst" }, seq, { batchSeen: true, extraMatches: postedMatchKeys });
+    const r = await postPickedItem(env, page, date, picked, postedHashes, burstKey(page, date, seq), { ...base, slot: "burst" }, seq, { batchSeen: true, extraMatches: postedMatchKeys, newerItems: allCandidates || [] });
     if (r.reason === "dry-run") { log("burst_dry_run", { ...base, posted }); break; }
     if (r.reason === "match-dup") { log("burst_match_dup", { ...base, posted }); continue; } // same match, next pick — not a failure
     if (!r.ok) { log("burst_stop", { ...base, posted, reason: r.reason }); break; } // backoff: stop at first failure
@@ -6855,7 +7184,7 @@ async function runSlot(env, page, slot, attempt, dateOverride) {
 
   // 4+5. Pick the next fresh, clean story (shared core — see
   // pickFreshItem above; the burst leg uses the same function).
-  const { picked, seen, feedsChecked } = await pickFreshItem(env, page, date);
+  const { picked, seen, feedsChecked, allCandidates } = await pickFreshItem(env, page, date);
   if (!picked) {
     // KV REDUCTION (2026-11-26, R2): no `empty` record write.
     // status "empty" is in no skip list (runSlot dedups only on
@@ -6869,7 +7198,10 @@ async function runSlot(env, page, slot, attempt, dateOverride) {
   }
 
   // 6–8. Build the text and publish it (or dry-run it) — shared core.
-  const r = await postPickedItem(env, page, date, picked, seen, slotKey(page, date, slot), base, attempts);
+  // Audit E6 (27 Nov 2026): the pick pool rides along so the
+  // publish-time freshness re-check can refuse a pick superseded by
+  // a newer update on the same story.
+  const r = await postPickedItem(env, page, date, picked, seen, slotKey(page, date, slot), base, attempts, { newerItems: allCandidates || [] });
   return { ...r, slot, category };
 }
 
@@ -9618,6 +9950,11 @@ export default {
 // end-of-file export section) — the existing list is untouched, and
 // the two-post fix's change to that list's line stays a clean merge.
 export { reorderFreshestTop, checkPublishFreshness, breakingAgeMin, parseRssItems };
+
+// Audit E5+E6 (2026-11-27): news-leg guards — same separate-statement
+// convention as the radical fix above, so the existing export list
+// stays untouched for rebase.
+export { checkAwardNames, checkDuplicatedWords, checkDevelopingStoryFreshness, sameDevelopingStory };
 
 // F2 test surface (2026-11-21): named exports for the node test harness
 // (test-f2-arabic-ladder.mjs) only. The Worker entrypoint is the default
