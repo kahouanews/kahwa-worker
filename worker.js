@@ -1252,7 +1252,11 @@ const LLM_SLOT_PROMPT =
   // نتيجة/أدى إلى), never name a body part the source does not name
   // (الفخذ/الركبة/الكاحل...), and state a match minute exactly as
   // the source states it (الدقيقة 14 تعني 14 لا 15).
-  " ولا تنسب سبباً لم يذكره الخبر صراحةً (بسبب، نتيجة، أدى إلى)، ولا تحدد جزءاً من الجسم لم يذكره الخبر (الفخذ، الركبة، الكاحل)، واذكر الدقيقة كما ذكرها الخبر حرفياً.";
+  " ولا تنسب سبباً لم يذكره الخبر صراحةً (بسبب، نتيجة، أدى إلى)، ولا تحدد جزءاً من الجسم لم يذكره الخبر (الفخذ، الركبة، الكاحل)، واذكر الدقيقة كما ذكرها الخبر حرفياً."+
+  // 2026-11-28 (audit F1+F2+F3): winner/loser direction + event
+  // months + transfer windows — the gates enforce these; this only
+  // helps the LLM get it right on the first try (and on re-picks).
+  " ولا تنسب نتيجة مباراة إلى الفريق الخاسر: الفائز والخاسر كما في الخبر تماماً. ولا تقل «في <الشهر> الجاري» عن مباراة أو انتقال إلا إذا ذكر الخبر صراحةً أن الحدث وقع في ذلك الشهر؛ والمباراة المستعادة من شهر سابق تبقى في شهرها (مثل «في أكتوبر الماضي»)، والانتقال يبقى في النافذة التي ذكرها الخبر (مثل صيف 2027) ولا يُنسب أبداً إلى الشهر الجاري.";
 
 // Haya slot prompt (owner 2026-11-21, Arabic-first headlines): Haya Tech
 // headlines are Arabic first; the English technical term stays in
@@ -2559,6 +2563,9 @@ function gradeSlotDiag(diag) {
   if (r === "award-toprated") return "C"; // 2026-11-28 (audit F5): top-rated claim with no source, wrong value, or a tie presented as sole-top — re-pick, never repair
   if (r === "causal-reversed") return "C"; // 2026-11-28 (audit F4): causal claim reversed vs the source ("reduced to 7 due to injuries" for a team that STARTED with 7) — re-pick, never repair
   if (r === "causal-unsupported") return "C"; // 2026-11-28 (audit F4): concrete cause the source never states — re-pick, never repair
+  if (r === "result-direction") return "C"; // 2026-11-28 (audit F1): inverted scoreline (winner/loser flipped) — re-pick, never repair
+  if (r === "event-date") return "C"; // 2026-11-28 (audit F3): event dated to the wrong month — re-pick, never repair
+  if (r === "transfer-window") return "C"; // 2026-11-28 (audit F2): transfer dated to the wrong window — re-pick, never repair
   if (r === "womens-qualifier") return "C"; // 2026-11-25: women's story without "للسيدات" — re-pick, never repair
   if (r === "stale-current-scores") return "C"; // 2026-11-25: "current results" from a >15-min-old source — re-pick, never repair
   if (r === "headline-body-current") return "C"; // 2026-11-25: headline promises the present, body is history only — re-pick, never repair
@@ -2588,6 +2595,11 @@ function gradeSlotDiag(diag) {
 //   catches. Known limit: a number that appears ANYWHERE in the source
 //   passes even in a different sense ("lost by three goals" passes if
 //   the snippet contains a "3-0" — the margin sense is not checked).
+//   2026-11-28 (audit F1): the direction half of this limit is now
+//   covered by checkResultDirection in checkWriterMeaning (the
+//   draft's winner, read off the result verb, is verified against
+//   the winner stated in the source); the number-presence check
+//   itself is unchanged.
 //   A fail is Grade C in the ladder: re-pick, never repair (the repair
 //   prompt keeps numbers literally, so it would preserve the invention).
 //   2026-11-28 (audit F4): the "appears ANYWHERE" rule above let a
@@ -2759,6 +2771,120 @@ function checkBareMonths(headline, body, item) {
     if (bm.month !== (bm.past ? prev : cur)) bad.push(`bare-month:${bm.month}`);
   }
   return bad.length === 0 ? { ok: true } : { ok: false, bad: [...new Set(bad)] };
+}
+// 2026-11-28 (audit F2+F3) — EVENT-DATE guard. checkBareMonths and
+// the date check in checkSlotFacts anchor every month to the
+// ARTICLE's pubDate — so a November article recalling an October
+// match ("في نوفمبر الجاري" for Como 4-1 Man Utd, 21 Oct 2026)
+// passes every gate: the month is right for the article and wrong
+// for the event. This guard anchors the draft's month to the EVENT
+// date the SOURCE itself states: when a source sentence about the
+// same event (same scoreline, or same teams + a result word) carries
+// a date in a different month — or the same month but a different
+// day, for a day+month draft claim — the draft's date is refused.
+// A linked sentence only CONTRADICTS when none of its dates supports
+// the draft month (a sentence may mention both the appointment month
+// and the match month). Fail-open when the source states no date for
+// the event: the feed snippet is all the worker ever sees, so an
+// undated recall cannot be verified deterministically — the prompt
+// now also forbids dating an event the source does not date. Pure —
+// wired into checkWriterMeaning. Grade C (re-pick, never repair).
+const EN_MONTHS = { january: 1, jan: 1, february: 2, feb: 2, march: 3, mar: 3, april: 4, apr: 4, may: 5, june: 6, jun: 6, july: 7, jul: 7, august: 8, aug: 8, september: 9, sep: 9, sept: 9, october: 10, oct: 10, november: 11, nov: 11, december: 12, dec: 12 };
+function enDatesIn(t) {
+  // -> [{day|null, month}] for "21 October 2026", "October 21, 2026",
+  // "21 Oct", and bare "October" (day null).
+  const out = [];
+  const names = Object.keys(EN_MONTHS).sort((a, b) => b.length - a.length).join("|");
+  const s = String(t || "");
+  let m;
+  const re1 = new RegExp(`(\\d{1,2})(?:st|nd|rd|th)?\\s+(${names})\\b`, "gi");
+  while ((m = re1.exec(s))) out.push({ day: +m[1], month: EN_MONTHS[m[2].toLowerCase()], start: m.index, end: m.index + m[0].length });
+  const re2 = new RegExp(`\\b(${names})\\s+(\\d{1,2})(?:st|nd|rd|th)?\\b`, "gi");
+  while ((m = re2.exec(s))) {
+    if (out.some((d) => d.start === m.index)) continue;
+    out.push({ day: +m[2], month: EN_MONTHS[m[1].toLowerCase()], start: m.index, end: m.index + m[0].length });
+  }
+  const re3 = new RegExp(`\\b(${names})\\b`, "gi");
+  while ((m = re3.exec(s))) {
+    if (out.some((d) => m.index >= d.start && m.index < d.end)) continue;
+    out.push({ day: null, month: EN_MONTHS[m[1].toLowerCase()], start: m.index, end: m.index + m[0].length });
+  }
+  return out;
+}
+const SRC_RESULT_WORD_RE = /\b(?:beat|beats|defeated|won|lost|win|victory|draw|drew|scored|goal)\b|فاز|خسر|تعادل|انتهت|انتهى|سجل|هدف|فوز|هزيمة/i;
+function sourceSentenceLinks(sentence, draftClause, draftTeamIds) {
+  // Same scoreline, or same teams + a result word. The result-word
+  // requirement keeps appointment sentences ("appointed in June")
+  // from linking to a match claim about the same club.
+  const sPairs = scorePairsIn(sentence), dPairs = scorePairsIn(draftClause);
+  for (const sp of sPairs) for (const dp of dPairs) {
+    if ((sp.a === dp.a && sp.b === dp.b) || (sp.a === dp.b && sp.b === dp.a)) return true;
+  }
+  if (!SRC_RESULT_WORD_RE.test(sentence)) return false;
+  for (const id of draftTeamIds || []) {
+    const other = (draftTeamIds || []).find((x) => x !== id);
+    if (sentenceMentionsTeam(sentence, id, other)) return true;
+  }
+  return false;
+}
+function checkEventDate(headline, body, item) {
+  const src = cleanText(item?.title || "") + "\n" + slotSourceText(item || {});
+  const text = (headline || "") + "\n" + (body || "");
+  const clauses = text.split(/[.!؟؛،\n]+/).map((s) => s.trim()).filter(Boolean);
+  const sentences = String(src || "").split(/[.!?\n]+/).map((s) => s.trim()).filter(Boolean);
+  for (const cl of clauses) {
+    const claims = [];
+    for (const bm of bareMonthsIn(cl)) claims.push({ month: bm.month, day: null });
+    for (const dm of dateMentionsIn(cl)) if (dm.month !== null) claims.push({ month: dm.month, day: dm.day });
+    if (!claims.length) continue;
+    const clTeams = arTeamPositions(cl).map((t) => t.id);
+    for (const dc of claims) {
+      for (const sent of sentences) {
+        if (!sourceSentenceLinks(sent, cl, clTeams)) continue;
+        const sDates = [
+          ...enDatesIn(sent),
+          ...dateMentionsIn(sent).filter((d) => d.month !== null).map((d) => ({ day: d.day, month: d.month })),
+          ...bareMonthsIn(sent).map((b) => ({ day: null, month: b.month })),
+        ];
+        if (!sDates.length) continue;
+        if (!sDates.some((d) => d.month === dc.month)) return { ok: false, bad: [`event-date:${dc.month}vs${sDates.map((d) => d.month).join(",")}`] };
+        if (dc.day !== null) {
+          const sameMonth = sDates.filter((d) => d.month === dc.month && d.day !== null);
+          if (sameMonth.length && !sameMonth.some((d) => d.day === dc.day)) return { ok: false, bad: [`event-date:${dc.day}/${dc.month}vs${sameMonth.map((d) => d.day).join(",")}/${dc.month}`] };
+        }
+      }
+    }
+  }
+  return { ok: true };
+}
+// 2026-11-28 (audit F2) — TRANSFER-WINDOW guard. A November article
+// about a SUMMER 2027 move ("Arsenal identify Paz as a priority
+// target for the 2027 summer transfer window") is summarised as a
+// November move ("يسعى أرسنال للتعاقد معه في نوفمبر الجاري") and
+// checkBareMonths blesses it — November is the pub month. Refuse a
+// draft that attaches a current-month marker to a transfer claim
+// when the source states a future window (summer 2027 / next summer
+// / finishes the season at Como / no January move). Fail-open when
+// the source states no window. Whole-source match: the snippet is
+// one story, and a false refuse costs one re-pick, not a bad post.
+// Pure — wired into checkWriterMeaning. Grade C (re-pick, never
+// repair).
+const AR_TRANSFER_RE = /التعاقد|يتعاقد|يسعى للتعاقد|يريد التعاقد|ضم|انتقال|ينتقل|صفقة|التوقيع|يرغب في ضم|التعاقد مع/;
+const TRANSFER_WINDOW_SRC = [
+  { label: "summer-2027", re: /summer\s+(?:of\s+)?2027|2027\s+summer|next summer|صيف\s*2027|الصيف المقبل/i },
+  { label: "stays-this-season", re: /finish(?:es|ing)? the season at|going to finish the season|will stay at|staying at|ينهي الموسم|سيبقى حتى نهاية الموسم|البقاء حتى نهاية الموسم/i },
+  { label: "no-january", re: /forget about .* for the january (transfer )?window|not.*january (transfer )?window|لن ينتقل في يناير/i },
+];
+function checkTransferWindow(headline, body, item) {
+  const text = (headline || "") + "\n" + (body || "");
+  if (!AR_TRANSFER_RE.test(text)) return { ok: true };
+  const hasCurrentMonth = bareMonthsIn(text).some((b) => !b.past) || /هذا الشهر|الشهر الجاري|الشهر الحالي/.test(text);
+  if (!hasCurrentMonth) return { ok: true };
+  const src = cleanText(item?.title || "") + "\n" + slotSourceText(item || {});
+  for (const w of TRANSFER_WINDOW_SRC) {
+    if (w.re.test(src)) return { ok: false, bad: [`transfer-window:${w.label}`] };
+  }
+  return { ok: true };
 }
 // 2026-11-23 (sports audit, item 2): deterministic Arabic-typo guard.
 // Two mechanisms produce these corruptions in LLM Arabic output:
@@ -4744,6 +4870,16 @@ function checkWriterMeaning(headline, body, item, nowMs) {
   // Grade C (re-pick, never repair) like the other meaning gates.
   const ca = checkCausalClaims(headline, body, item);
   if (!ca.ok) return { ok: false, reason: ca.reason, bad: ca.bad };
+  // 2026-11-28 (audit F1+F2+F3): scoreline direction (an inverted
+  // 3-0), event dates (an October match dated November), transfer
+  // windows (a summer-2027 move dated November). Grade C (re-pick,
+  // never repair) like the other meaning gates.
+  const rd = checkResultDirection(headline, body, item);
+  if (!rd.ok) return { ok: false, reason: "result-direction", bad: rd.bad };
+  const ed = checkEventDate(headline, body, item);
+  if (!ed.ok) return { ok: false, reason: "event-date", bad: ed.bad };
+  const tw = checkTransferWindow(headline, body, item);
+  if (!tw.ok) return { ok: false, reason: "transfer-window", bad: tw.bad };
   const sf = checkStaleFraming(headline, body, item);
   if (!sf.ok) return { ok: false, reason: "stale-framing", bad: sf.bad };
   const cs = checkCurrentScoresFreshness(headline, body, item, nowMs);
@@ -9919,18 +10055,36 @@ function goalCountClaimIn(cl) {
 // verify and is skipped. teamGoals/goalsId (2026-11-26) is a bare
 // goal-count claim ("بهدفين سجلهما X Y") — one team's total goals,
 // verified against FotMob even though there is no scoreline.
+// Win/defeat verbs for result-direction reasoning (2026-11-28,
+// audit F1): who won is read off the VERB, never off digit order —
+// Arabic writers use both "خسر 3-0" (winner-first) and "خسر 0-3"
+// (subject-first) for the same defeat, so a digit pair alone cannot
+// say who won. "فوز/انتصار" nouns count as win verbs ("في فوز
+// فريقه" = the subject won); "هزيمة/خسارة" nouns count as defeat.
+const AR_WIN_VERB_RE = /فاز|فازت|انتصر|انتصرت|تغلب|تغلبت|اكتسح|اكتسحت|سحق|سحقت|حسم|حسمت|فوز|انتصار/;
+const AR_LOSE_VERB_RE = /خسر|خسرت|هزيمة|الهزيمة|خسارة|الخسارة|سقط|سقطت|تلقى[^،.!؟\n]{0,24}هزيمة|تلقت[^،.!؟\n]{0,24}هزيمة/;
 function extractScoreClaims(headline, body) {
   const text = (headline || "") + "\n" + (body || "");
   const clauses = text.split(/[.!؟؛،\n]+/).map((s) => s.trim()).filter(Boolean);
   const out = [];
+  const unpaired = [];
   for (const cl of clauses) {
     const pair = extractMatchTeams(cl, "ar");
-    if (!pair) continue;
     let framing = scoreFraming(cl);
     let score = null;
     const digits = scorePairsIn(cl);
+    let worded = false;
     if (digits.length) score = { a: digits[0].a, b: digits[0].b };
-    else score = wordedScoreIn(cl);
+    else { score = wordedScoreIn(cl); worded = score !== null; }
+    if (!pair) {
+      // 2026-11-28 (audit F1): a score-bearing clause that names only
+      // ONE team is remembered for the cross-clause pass below — the
+      // old code dropped it here, so the FotMob gate never saw the
+      // claim at all (City in the headline, Liverpool alone in the
+      // score clause -> claims [] -> live gate blind).
+      if (score) unpaired.push({ cl, framing, score, worded, pos: arTeamPositions(cl) });
+      continue;
+    }
     if (!framing && score) framing = "score";
     if (!framing) continue;
     if (framing === "half" && !score) continue;
@@ -9953,7 +10107,42 @@ function extractScoreClaims(headline, body) {
         else if (/فاز|فازت|تغلب|انتصر|اكتسح|سحق|حسم|تعادل|يتقدم|يتفوق|تتقدم|تتفوق/.test(cl)) { teamGoals = n; goalsId = firstId; }
       }
     }
-    out.push({ clause: cl, framing, pair, firstId, score, teamGoals, goalsId });
+    out.push({ clause: cl, framing, pair, firstId, score, teamGoals, goalsId, oriented: false });
+  }
+  // 2026-11-28 (audit F1) — CROSS-CLAUSE pair resolution: a worded
+  // score in a clause that names one team, when the whole draft
+  // names exactly TWO teams (so the pair is unambiguous). The other
+  // team is the draft's subject (headline / other clause). Worded
+  // scores are winner-first ("بثلاثة أهداف دون رد" = the winner's
+  // three), so firstId is the WINNER: a win verb means the subject
+  // (the team NOT in the clause) won; a defeat verb means the named
+  // team won. A clause with both verbs, or neither, is ambiguous
+  // and stays unresolved (fail open, as before). DIGIT pairs are
+  // NOT resolved here: "خسر 3-0" vs "خسر 0-3" are both live
+  // conventions and the order cannot be disambiguated from the
+  // clause alone — the pure direction guard (checkResultDirection)
+  // covers digit pairs verb-first instead, with no digit-order
+  // assumption. A roundup (4+ teams) never resolves: the pair would
+  // be a guess.
+  if (unpaired.length) {
+    const draftTeams = arTeamPositions(text);
+    const draftIds = [...new Set(draftTeams.map((t) => t.id))];
+    if (draftIds.length === 2) {
+      for (const u of unpaired) {
+        if (!u.score || !u.worded) continue;
+        if (u.pos.length !== 1) continue;
+        const named = u.pos[0].id;
+        const other = draftIds.find((id) => id !== named);
+        if (!other) continue;
+        const win = AR_WIN_VERB_RE.test(u.cl);
+        const lose = AR_LOSE_VERB_RE.test(u.cl);
+        if (win === lose) continue;
+        let framing = u.framing;
+        if (!framing && u.score) framing = "score";
+        if (!framing || framing === "half") continue;
+        out.push({ clause: u.cl, framing, pair: [named, other].sort(), firstId: win ? other : named, score: u.score, teamGoals: null, goalsId: null, oriented: true });
+      }
+    }
   }
   return out;
 }
@@ -9982,6 +10171,244 @@ function scorelessResultPairs(headline, body) {
 function checkResultHasScore(headline, body) {
   const bad = scorelessResultPairs(headline, body);
   return bad.length ? { ok: false, bad: ["result-no-score:" + bad[0]] } : { ok: true };
+}
+// 2026-11-28 (audit F1) — SCORELINE-DIRECTION guard. The FotMob
+// gate can only check a claim it extracts, and checkSlotFacts only
+// checks that numbers appear SOMEWHERE in the source — neither ever
+// checks WHO won. The live F1 post ("تلقى هزيمة بثلاثة أهداف دون رد
+// أمام ليفربول") inverted a real 3-0 WIN into a defeat and every
+// gate passed it. This guard compares the draft's winner — derived
+// from the RESULT VERB, never from digit order (Arabic writers use
+// both "خسر 3-0" and "خسر 0-3" for the same defeat) — against the
+// winner stated in the SOURCE text (scoreline listing "Liverpool
+// 0-3 Man City", "3-0 win over Liverpool", "City beat Liverpool
+// 3-0", Arabic equivalents). It refuses ONLY when both winners are
+// known and disagree; any unparseable side fails OPEN (the FotMob
+// gate is the backstop for in-window matches). Pure — wired into
+// checkWriterMeaning, so the ladder, the News/Haya path and breaking
+// all get it. Grade C (re-pick, never repair).
+function teamNameTokens(id) {
+  const latin = arToLatinTeamMap().get(id) || "";
+  return { lat: toksLatin(latin), ar: toksAr(id) };
+}
+function tokensContainSeq(hay, needle) {
+  if (!needle.length) return false;
+  for (let i = 0; i + needle.length <= hay.length; i++) {
+    let ok = true;
+    for (let j = 0; j < needle.length; j++) if (hay[i + j] !== needle[j]) { ok = false; break; }
+    if (ok) return true;
+  }
+  return false;
+}
+function sentenceMentionsTeam(sentence, id, otherId) {
+  const t = teamNameTokens(id);
+  if (t.lat.length && tokensContainSeq(toksLatin(sentence), t.lat)) return true;
+  if (t.ar.length && tokensContainSeq(toksAr(sentence), t.ar)) return true;
+  // Distinctive single-token fallback ("City" for Manchester City,
+  // "Como" for Como 1907): a token of this team that the OTHER team
+  // does not share, so "United" can never stand for both Man Utd
+  // and Newcastle United in the same pair.
+  const other = teamNameTokens(otherId || "");
+  const otherToks = new Set([...other.lat, ...other.ar]);
+  const singles = [...new Set([...t.lat, ...t.ar])].filter((x) => x.length >= 4 && !otherToks.has(x));
+  const hayLat = toksLatin(sentence), hayAr = toksAr(sentence);
+  for (const x of singles) if (hayLat.includes(x) || hayAr.includes(x)) return true;
+  return false;
+}
+function teamAltPatterns(id, otherId) {
+  // Regex alternations matching the team in a source sentence:
+  // {lat} for Latin text ("manchester city", "City"), {ar} for
+  // Arabic text. BOTH sides are norm-folded the same way the text
+  // they match is folded (toksLatin / normArKey), so a team with a
+  // folded letter ("الزمالك" -> "السمالك") still matches. The Arabic
+  // phrase is also tried without a leading ال (sources write
+  // "لمانشستر سيتي" with the ل prefix attached).
+  const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const t = teamNameTokens(id);
+  const other = teamNameTokens(otherId || "");
+  const otherToks = new Set([...other.lat, ...other.ar]);
+  const latParts = [], arParts = [];
+  if (t.lat.length > 1) latParts.push(t.lat.map(esc).join("\\s+"));
+  else if (t.lat.length === 1) latParts.push(esc(t.lat[0]));
+  if (t.ar.length > 1) arParts.push(t.ar.map(esc).join("\\s+"));
+  else if (t.ar.length === 1) arParts.push(esc(t.ar[0]));
+  if (t.ar.length > 1) {
+    const noAl = [...t.ar];
+    if (noAl[0].startsWith("ال")) noAl[0] = noAl[0].slice(2);
+    if (noAl[0] !== t.ar[0]) arParts.push(noAl.map(esc).join("\\s+"));
+  }
+  for (const x of [...new Set([...t.lat])]) if (x.length >= 4 && !otherToks.has(x)) latParts.push(esc(x));
+  for (const x of [...new Set([...t.ar])]) if (x.length >= 4 && !otherToks.has(x)) arParts.push(esc(x));
+  return {
+    lat: latParts.length ? "(?:" + latParts.join("|") + ")" : null,
+    ar: arParts.length ? "(?:" + arParts.join("|") + ")" : null,
+  };
+}
+function sourceWinnerForScore(src, pair, score) {
+  // Winner of the given scoreline as stated in the source text, or
+  // null when the source does not state it unambiguously. The
+  // sentence must contain the same score pair (either orientation);
+  // votes from every pattern must agree, else null (fail open).
+  // Latin patterns run on the raw sentence, Arabic patterns on the
+  // normArKey-folded sentence (verbs AND team names folded the same
+  // way — "فاز" is "فاس" after folding, "الزمالك" is "السمالك").
+  if (!score || score.a === score.b) return null;
+  const [t1, t2] = pair;
+  const a1 = teamAltPatterns(t1, t2), a2 = teamAltPatterns(t2, t1);
+  const p1 = a1.lat, p2 = a2.lat, q1 = a1.ar, q2 = a2.ar;
+  if ((!p1 || !p2) && (!q1 || !q2)) return null;
+  const AR_WIN = normArKey("فاز|فازت|تغلب|تغلبت|انتصر|انتصرت|اكتسح|اكتسحت");
+  const AR_LOSE = normArKey("خسر|خسرت");
+  const AR_ON = normArKey("على|علي");
+  const AR_AGAINST = normArKey("أمام|امام|من");
+  const votes = new Set();
+  const sentences = String(src || "").split(/[.!?\n]+/).map((s) => s.trim()).filter(Boolean);
+  for (const raw of sentences) {
+    const s = normDigitsStr(raw);
+    const sn = normArKey(s);
+    // The sentence must state the same scoreline — as digits
+    // ("Liverpool 0-3 Man City") or in words (Arabic "بثلاثة أهداف
+    // دون رد"). A worded source score has no digits to list, but the
+    // verb patterns below still read the winner off it.
+    const sWorded = wordedScoreIn(s);
+    const hasScore = scorePairsIn(s).some((p) => (p.a === score.a && p.b === score.b) || (p.a === score.b && p.b === score.a))
+      || (sWorded !== null && ((sWorded.a === score.a && sWorded.b === score.b) || (sWorded.a === score.b && sWorded.b === score.a)));
+    if (!hasScore) continue;
+    let m;
+    // Listing: "Liverpool 0-3 Man City" / "Man City 3-0 Liverpool" (either script).
+    if (p1 && p2) {
+      m = s.match(new RegExp(p1 + "\\W{0,16}(\\d+)\\s*[-–:]\\s*(\\d+)\\W{0,16}" + p2, "iu"));
+      if (m) votes.add(+m[1] > +m[2] ? t1 : +m[2] > +m[1] ? t2 : null);
+      m = s.match(new RegExp(p2 + "\\W{0,16}(\\d+)\\s*[-–:]\\s*(\\d+)\\W{0,16}" + p1, "iu"));
+      if (m) votes.add(+m[1] > +m[2] ? t2 : +m[2] > +m[1] ? t1 : null);
+    }
+    if (q1 && q2) {
+      m = sn.match(new RegExp(q1 + "\\W{0,16}(\\d+)\\s*[-–:]\\s*(\\d+)\\W{0,16}" + q2, "u"));
+      if (m) votes.add(+m[1] > +m[2] ? t1 : +m[2] > +m[1] ? t2 : null);
+      m = sn.match(new RegExp(q2 + "\\W{0,16}(\\d+)\\s*[-–:]\\s*(\\d+)\\W{0,16}" + q1, "u"));
+      if (m) votes.add(+m[1] > +m[2] ? t2 : +m[2] > +m[1] ? t1 : null);
+    }
+    if (p1 && p2) {
+      // "3-0 win over Liverpool" — the named team LOST.
+      m = s.match(new RegExp("(\\d+)\\s*[-–:]\\s*(\\d+)\\s+(?:win|victory|triumph)\\s+(?:over|against|versus|vs\\.?)\\s+" + p1, "iu"));
+      if (m) votes.add(t2);
+      m = s.match(new RegExp("(\\d+)\\s*[-–:]\\s*(\\d+)\\s+(?:win|victory|triumph)\\s+(?:over|against|versus|vs\\.?)\\s+" + p2, "iu"));
+      if (m) votes.add(t1);
+      // "Man City beat Liverpool 3-0" (score elsewhere in the sentence).
+      m = s.match(new RegExp(p1 + "\\s+(?:beat|beats|defeated|thrashed|edged|downed|overcame)\\s+" + p2, "iu"));
+      if (m) votes.add(t1);
+      m = s.match(new RegExp(p2 + "\\s+(?:beat|beats|defeated|thrashed|edged|downed|overcame)\\s+" + p1, "iu"));
+      if (m) votes.add(t2);
+      // "Liverpool lost 3-0 to Man City" — the named team LOST.
+      m = s.match(new RegExp(p1 + "\\s+(?:lost|fell)\\s+(?:\\d+\\s*[-–:]\\s*\\d+\\s+)?to\\s+" + p2, "iu"));
+      if (m) votes.add(t2);
+      m = s.match(new RegExp(p2 + "\\s+(?:lost|fell)\\s+(?:\\d+\\s*[-–:]\\s*\\d+\\s+)?to\\s+" + p1, "iu"));
+      if (m) votes.add(t1);
+    }
+    if (q1 && q2) {
+      // Arabic is verb-first: "فاز مانشستر سيتي على ليفربول" /
+      // "خسر ليفربول أمام مانشستر سيتي".
+      m = sn.match(new RegExp(`(?:${AR_WIN})\\s+${q1}\\s+(?:${AR_ON})\\s+${q2}`, "u"));
+      if (m) votes.add(t1);
+      m = sn.match(new RegExp(`(?:${AR_WIN})\\s+${q2}\\s+(?:${AR_ON})\\s+${q1}`, "u"));
+      if (m) votes.add(t2);
+      m = sn.match(new RegExp(`(?:${AR_LOSE})\\s+${q1}\\s+(?:${AR_AGAINST})\\s+${q2}`, "u"));
+      if (m) votes.add(t2);
+      m = sn.match(new RegExp(`(?:${AR_LOSE})\\s+${q2}\\s+(?:${AR_AGAINST})\\s+${q1}`, "u"));
+      if (m) votes.add(t1);
+    }
+  }
+  votes.delete(null);
+  if (votes.size !== 1) return null;
+  return [...votes][0];
+}
+function draftWinnerForClaim(claim) {
+  // Winner implied by the DRAFT claim, or null when it cannot be
+  // determined. Worded scores are winner-first ("بهدفين نظيفين" =
+  // the winner's two): a win verb means the first-named/subject team
+  // won, a defeat verb means the OTHER team won. Digit pairs are
+  // written in first-named-team order (existing convention), so the
+  // winner is simply the side with more goals. Cross-clause claims
+  // (oriented: true) already carry firstId = winner.
+  const { score, pair, firstId, clause } = claim;
+  if (!score || score.a === score.b) return null;
+  const other = pair.find((id) => id !== firstId) || null;
+  if (!other) return null;
+  if (claim.oriented) return score.a > score.b ? firstId : other;
+  if (scorePairsIn(clause).length) return score.a > score.b ? firstId : other;
+  const win = AR_WIN_VERB_RE.test(clause);
+  const lose = AR_LOSE_VERB_RE.test(clause);
+  if (win && !lose) return firstId;
+  if (lose && !win) return other;
+  return null;
+}
+function checkResultDirection(headline, body, item) {
+  const claims = extractScoreClaims(headline, body);
+  const src = cleanText(item?.title || "") + "\n" + slotSourceText(item || {});
+  for (const c of claims) {
+    const dw = draftWinnerForClaim(c);
+    if (!dw) continue;
+    const sw = sourceWinnerForScore(src, c.pair, c.score);
+    if (!sw) continue;
+    if (sw !== dw) return { ok: false, bad: [`direction:${c.pair.join("|")} draft-winner=${dw} source-winner=${sw}`] };
+  }
+  // Digit cross-clause claims: extractScoreClaims deliberately does
+  // NOT resolve digit pairs across clauses (ambiguous conventions),
+  // so they are scanned here — the winner comes from the VERB alone,
+  // never from the digit order, and the source winner from the
+  // source listing/verb patterns. Same refusal shape as above.
+  for (const dc of draftDigitCrossClaims(headline, body)) {
+    const sw = sourceWinnerForScore(src, dc.pair, dc.score);
+    if (!sw) continue;
+    if (sw !== dc.winner) return { ok: false, bad: [`direction:${dc.pair.join("|")} draft-winner=${dc.winner} source-winner=${sw}`] };
+  }
+  return { ok: true };
+}
+// Digit score in a clause naming one team, draft naming exactly two:
+// {pair, score, winner}. The winner is read off the verb + the named
+// team's role: subject ("فاز ليفربول 3-0") vs opponent ("فاز 3-0 على
+// ليفربول" / "تلقى هزيمة 3-0 أمام ليفربول"). Unknown role -> skipped
+// (fail open). The digit order itself is never trusted.
+function digitCrossWinner(clause, namedId, otherId, isWin) {
+  const phrase = toksAr(namedId).join(" ");
+  const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const ph = phrase.split(" ").map(esc).join("\\s+");
+  const norm = normArKey(clause);
+  // Verbs AND prepositions are normArKey-folded before matching
+  // ("فاز" is "فاس" after folding — testing the raw verb against
+  // folded text never matches).
+  const verbs = normArKey("فاز|فازت|خسر|خسرت|انتصر|انتصرت|تغلب|تغلبت|اكتسح|اكتسحت|سحق|سحقت|حسم|حسمت|سقط|سقطت|تلقى|تلقت");
+  const preps = normArKey("أمام|امام|على|علي|ضد|من");
+  const subj = new RegExp(`(?:${verbs})\\s+(?:ال)?${ph}`).test(norm);
+  const opp = new RegExp(`(?:${preps})\\s+(?:ال)?${ph}`).test(norm);
+  if (subj && !opp) return isWin ? namedId : otherId;
+  if (opp && !subj) return isWin ? otherId : namedId;
+  return null;
+}
+function draftDigitCrossClaims(headline, body) {
+  const text = (headline || "") + "\n" + (body || "");
+  const clauses = text.split(/[.!؟؛،\n]+/).map((s) => s.trim()).filter(Boolean);
+  const draftTeams = arTeamPositions(text);
+  const draftIds = [...new Set(draftTeams.map((t) => t.id))];
+  if (draftIds.length !== 2) return [];
+  const out = [];
+  for (const cl of clauses) {
+    const digits = scorePairsIn(cl);
+    if (!digits.length) continue;
+    if (extractMatchTeams(cl, "ar")) continue; // paired already — covered by extractScoreClaims above
+    const pos = arTeamPositions(cl);
+    if (pos.length !== 1) continue;
+    const named = pos[0].id;
+    const other = draftIds.find((id) => id !== named);
+    if (!other) continue;
+    const win = AR_WIN_VERB_RE.test(cl);
+    const lose = AR_LOSE_VERB_RE.test(cl);
+    if (win === lose) continue;
+    const winner = digitCrossWinner(cl, named, other, win);
+    if (!winner) continue;
+    out.push({ pair: [named, other].sort(), score: digits[0], winner });
+  }
+  return out;
 }
 // Roundup framing: the draft says it is reporting PAST results
 // ("نتائج الأمس"), so a yesterday-bundle match is legitimate there.
@@ -10761,4 +11188,4 @@ export { checkAwardNames, checkDuplicatedWords, checkDevelopingStoryFreshness, s
 // F2 test surface (2026-11-21): named exports for the node test harness
 // (test-f2-arabic-ladder.mjs) only. The Worker entrypoint is the default
 // export above; these add no runtime behaviour.
-export { diagnoseSlotLlm, gradeSlotDiag, parseSlotLlm, validArabicText, arabicRatio, repairLegs, repairSlotLlm, slotLadder, postPickedItem, runSlot, pickFreshItem, searchKeenable, searchSerper, parseSerperDate, searchYoucom, parseYoucomSSE, mapYoucomResults, callLLM, llmLegs, loadBreakers, LLM_SLOT_PROMPT, LLM_REPAIR_PROMPT, LLM_SYSTEM_PROMPT_SPORTS, SLOT_LADDER_DEADLINE_MS, scoreSlotItem, hasConcreteFact, fnv1a, guardianArticlePhotoFromHtml, fetchGuardianArticlePhoto, upgradeGuardianPhotos, isGuardianItem, checkSlotFacts, checkRestorationVerbs, checkRestorationContext, checkStaleFraming, checkWriterMeaning, isRestorationStory, isDecisionRestoration, normArTokens, slotSourceText, checkArabicTypos, extractMatchKey, extractMatchTeams, isMatchStory, loadPostedMatches, savePostedMatches, normArKey, normLatin, stripArTeamPrefix, arTeamTokens, canonicalizeArNames, checkGenderAgreement, finalizeSlotText, isWomensStory, AR_NAME_FIXES, extractScorerClaims, applyClaimVerdicts, crosscheckBreakingScorers, tokenOverlap, eventMatchesTitle, readBreakingEvents, readBreakingEventsWindow, recordBreakingEvent, claimBreakingEvent, prevAlgiersDate, breakingLatinTeams, fmFindMatch, fmScorerCounts, fmTeamKey, arNameSkeleton, latinNameSkeleton, scorerNamesMatch, foreignScriptLetters, checkScriptPurity, correctNearMissTeamNames, editDistIsOne, checkNationalTeamCountry, detectSourceCountries, checkWomensQualifier, checkGoallessContradiction, checkPointsDeduction, checkBreakingText, checkLiveMatchFacts, extractScoreClaims, wordedScoreIn, liveGoalsCount, goalCountClaimIn, fmFindMatchEntry, fmHalfTimeScore, checkBareMonths, checkCurrentScoresFreshness, checkCurrentSituationCoverage, checkTechnicalTermGrounding, checkResultHasScore, checkAppointmentRecency, scoreFraming, writerUserMessage, arToLatinTeamMap, isRoundupDraft, extractStoryIdentity, storyClasses, storyEntity, extractStoryTeams, storySubject, latinTeamTokens, storyEventMatches, isLiveStoryEvent, storyEventAgeMs, readStoryEvents, readStoryEventsStrict, readStoryEventsWindow, readStoryEventsWindowStrict, readStoryEventsForPick, recordStoryEvent, claimStoryEvent, storyEventsKey, STORY_EVENT_MAX_AGE_MS, STORY_EVENTS_MAX };
+export { diagnoseSlotLlm, gradeSlotDiag, parseSlotLlm, validArabicText, arabicRatio, repairLegs, repairSlotLlm, slotLadder, postPickedItem, runSlot, pickFreshItem, searchKeenable, searchSerper, parseSerperDate, searchYoucom, parseYoucomSSE, mapYoucomResults, callLLM, llmLegs, loadBreakers, LLM_SLOT_PROMPT, LLM_REPAIR_PROMPT, LLM_SYSTEM_PROMPT_SPORTS, SLOT_LADDER_DEADLINE_MS, scoreSlotItem, hasConcreteFact, fnv1a, guardianArticlePhotoFromHtml, fetchGuardianArticlePhoto, upgradeGuardianPhotos, isGuardianItem, checkSlotFacts, checkRestorationVerbs, checkRestorationContext, checkStaleFraming, checkWriterMeaning, isRestorationStory, isDecisionRestoration, normArTokens, slotSourceText, checkArabicTypos, extractMatchKey, extractMatchTeams, isMatchStory, loadPostedMatches, savePostedMatches, normArKey, normLatin, stripArTeamPrefix, arTeamTokens, canonicalizeArNames, checkGenderAgreement, finalizeSlotText, isWomensStory, AR_NAME_FIXES, extractScorerClaims, applyClaimVerdicts, crosscheckBreakingScorers, tokenOverlap, eventMatchesTitle, readBreakingEvents, readBreakingEventsWindow, recordBreakingEvent, claimBreakingEvent, prevAlgiersDate, breakingLatinTeams, fmFindMatch, fmScorerCounts, fmTeamKey, arNameSkeleton, latinNameSkeleton, scorerNamesMatch, foreignScriptLetters, checkScriptPurity, correctNearMissTeamNames, editDistIsOne, checkNationalTeamCountry, detectSourceCountries, checkWomensQualifier, checkGoallessContradiction, checkPointsDeduction, checkBreakingText, checkLiveMatchFacts, extractScoreClaims, wordedScoreIn, liveGoalsCount, goalCountClaimIn, fmFindMatchEntry, fmHalfTimeScore, checkBareMonths, checkResultDirection, checkEventDate, checkTransferWindow, checkCurrentScoresFreshness, checkCurrentSituationCoverage, checkTechnicalTermGrounding, checkResultHasScore, checkAppointmentRecency, scoreFraming, writerUserMessage, arToLatinTeamMap, isRoundupDraft, extractStoryIdentity, storyClasses, storyEntity, extractStoryTeams, storySubject, latinTeamTokens, storyEventMatches, isLiveStoryEvent, storyEventAgeMs, readStoryEvents, readStoryEventsStrict, readStoryEventsWindow, readStoryEventsWindowStrict, readStoryEventsForPick, recordStoryEvent, claimStoryEvent, storyEventsKey, STORY_EVENT_MAX_AGE_MS, STORY_EVENTS_MAX };
