@@ -1236,7 +1236,11 @@ const LLM_SLOT_PROMPT =
   // 2026-11-27 (audit E5+E6): award posts must name the winners and
   // the list; never repeat a word twice in a row — the gates enforce
   // these; this only helps the LLM get it right on the first try.
-  " وإذا كان الخبر عن جائزة (لاعب الأسبوع، التشكيلة المثالية، أفضل لاعب) فاذكر اسم الفائز أو اللاعبين صراحةً في العنوان أو الخلاصة، واذكر مصدر القائمة (اليويفا الرسمية أو 365) — ولا تكتب خبر جائزة بلا أسماء. ولا تكرر الكلمة نفسها مرتين متتاليتين.";
+  " وإذا كان الخبر عن جائزة (لاعب الأسبوع، التشكيلة المثالية، أفضل لاعب) فاذكر اسم الفائز أو اللاعبين صراحةً في العنوان أو الخلاصة، واذكر مصدر القائمة (اليويفا الرسمية أو 365) — ولا تكتب خبر جائزة بلا أسماء. ولا تكرر الكلمة نفسها مرتين متتاليتين." +
+  // 2026-11-28 (audit F6+F7): renewal/appointment posts must name
+  // the person; Slegers spelling — the gates enforce these; this only
+  // helps the LLM get it right on the first try.
+  " وإذا كان الخبر عن تجديد عقد أو تعيين جديد فاذكر اسم اللاعب أو المدرب صراحةً في العنوان أو الخلاصة — ولا تكتب خبر تجديد أو تعيين بلا اسم. واسم رينيه سليغرس يكتب «رينيه سليغرس» لا «رينيه سليغرز».";
 
 // Haya slot prompt (owner 2026-11-21, Arabic-first headlines): Haya Tech
 // headlines are Arabic first; the English technical term stays in
@@ -2536,6 +2540,9 @@ function gradeSlotDiag(diag) {
   if (r === "award-count") return "C"; // 2026-11-27 (audit E5): claimed XI player count != named players — re-pick, never repair
   if (r === "award-unlabelled") return "C"; // 2026-11-27 (audit E5): XI post with no list label (UEFA/365) — re-pick, never repair
   if (r === "award-list-mix") return "C"; // 2026-11-27 (audit E5): XI attributed to the wrong list — re-pick, never repair
+  if (r === "renewal-nameless") return "C"; // 2026-11-28 (audit F7): renewal post naming nobody — re-pick, never repair (the repair preserves wording literally)
+  if (r === "appointment-nameless") return "C"; // 2026-11-28 (audit F7): appointment post naming nobody — re-pick, never repair
+  if (r === "name-spelling") return "C"; // 2026-11-28 (audit F6): wrong spelling of a canonical name — re-pick, never repair
   if (r === "womens-qualifier") return "C"; // 2026-11-25: women's story without "للسيدات" — re-pick, never repair
   if (r === "stale-current-scores") return "C"; // 2026-11-25: "current results" from a >15-min-old source — re-pick, never repair
   if (r === "headline-body-current") return "C"; // 2026-11-25: headline promises the present, body is history only — re-pick, never repair
@@ -2893,6 +2900,8 @@ function checkPointsDeduction(headline, body, item) {
 // proven; never add a variant spelling (فيرتز/ويرتز are both fine).
 const AR_NAME_FIXES = [
   ["لامين جمال", "لامين يامال"], // PROVEN 2026-11-23, post 122113770801518080
+  ["رينيه سليغرز", "رينيه سليغرس"], // PROVEN 2026-11-28 (audit F6), posts 122114996007518080 (15:35Z, "سليغرز") + 122115024633518080 (19:05Z, "سليغرس"): the same person spelled two ways on the same day. Slegers ends in "s", so "سليغرس" (س) is faithful and "سليغرز" (ز) is wrong. Full name first: canonicalizeArNames walks the list in order, so the full-name pair fires before the bare-surname pair below.
+  ["سليغرز", "سليغرس"], // bare surname, same defect — a draft may name her by surname only.
   ["محكمة التحقيق الرياضية", "محكمة التحكيم الرياضية"], // PROVEN 2026-11-24, post 122113760433518080 (AFCON 2025 / CAS): the model wrote "التحقيق" (investigation) for the Court of Arbitration for Sport — the court is "التحكيم" (arbitration). Full-phrase match only; bare "التحقيق" elsewhere is untouched.
 ];
 
@@ -3846,16 +3855,22 @@ function extractAwardArWindows(text) {
   }
   return out;
 }
-function checkAwardNames(headline, body, item) {
+// Shared person-name matching (audit F7, 28 Nov 2026): how many of the
+// persons the source names does the Arabic draft reproduce? Returns
+// { named, sourceCount } where sourceCount is how many persons the
+// source names at all (0 = the source names nobody). Latin sources:
+// capitalised multi-word phrases (team names + generics excluded),
+// matched with the worker's own lenient skeleton matcher (any token
+// may match) or as a Latin draft phrase. Arabic sources: verbatim
+// person-name windows from the source text (stopwords + team names
+// excluded), falling back to a distinctive single token. This is
+// verbatim the E5 checkAwardNames §(1) logic, factored out so the
+// renewal/appointment guard (checkNamedPersonRequired, below) shares
+// it instead of duplicating it — checkAwardNames behaviour is
+// unchanged (its §(1) now calls this; the E5 suite pins it).
+function countNamedSourcePersons(headline, body, item) {
   const draft = normTemporalAr((headline || "") + " " + (body || ""));
-  const draftNums = normDigitsStr(draft);
   const srcEn = (item?.title || "") + " " + slotSourceText(item || {});
-  const isAwardDraft = AWARD_AR_MARKERS.some((m) => draft.includes(normTemporalAr(m)));
-  const srcAwardEn = AWARD_EN_MARKERS.some((re) => re.test(srcEn));
-  const isAward = isAwardDraft || (srcAwardEn && /(جائزه|الافضل|توج)/.test(normArKey(draft)));
-  if (!isAward) return { ok: true };
-  const isXi = AWARD_XI_MARKERS.some((m) => draft.includes(normTemporalAr(m))) || /team of the (?:week|month|season)/i.test(srcEn);
-  // (1) Named winners: distinct source names the draft reproduces.
   const latinNames = extractAwardLatinNames(item);
   let named = 0;
   if (latinNames.length > 0) {
@@ -3874,20 +3889,35 @@ function checkAwardNames(headline, body, item) {
       });
       if (hit) named++;
     }
-  } else {
-    // Arabic-source fallback: the draft must reproduce a person-name
-    // window (or a distinctive single token, >= 5 letters, not a
-    // stopword or team token) from the source text.
-    const srcWins = extractAwardArWindows(srcEn);
-    const draftWins = extractAwardArWindows(draft);
-    for (const w of draftWins) if (srcWins.has(w)) named++;
-    if (named === 0) {
-      const srcSingles = new Set([...normTemporalAr(srcEn).matchAll(/[\u0600-\u06FF]{5,}/g)].map((m) => normArKey(m[0])).filter((t) => !AWARD_AR_STOP.has(t) && !awardTeamArToks().has(t)));
-      for (const t of [...draft.matchAll(/[\u0600-\u06FF]{5,}/g)].map((m) => normArKey(m[0]))) {
-        if (srcSingles.has(t)) { named++; break; }
-      }
+    return { named, sourceCount: latinNames.length };
+  }
+  // Arabic-source fallback: the draft must reproduce a person-name
+  // window (or a distinctive single token, >= 5 letters, not a
+  // stopword or team token) from the source text.
+  const srcWins = extractAwardArWindows(srcEn);
+  const draftWins = extractAwardArWindows(draft);
+  for (const w of draftWins) if (srcWins.has(w)) named++;
+  let sourceCount = srcWins.size;
+  if (named === 0) {
+    const srcSingles = new Set([...normTemporalAr(srcEn).matchAll(/[\u0600-\u06FF]{5,}/g)].map((m) => normArKey(m[0])).filter((t) => !AWARD_AR_STOP.has(t) && !awardTeamArToks().has(t)));
+    sourceCount = Math.max(sourceCount, srcSingles.size);
+    for (const t of [...draft.matchAll(/[\u0600-\u06FF]{5,}/g)].map((m) => normArKey(m[0]))) {
+      if (srcSingles.has(t)) { named++; break; }
     }
   }
+  return { named, sourceCount };
+}
+function checkAwardNames(headline, body, item) {
+  const draft = normTemporalAr((headline || "") + " " + (body || ""));
+  const draftNums = normDigitsStr(draft);
+  const srcEn = (item?.title || "") + " " + slotSourceText(item || {});
+  const isAwardDraft = AWARD_AR_MARKERS.some((m) => draft.includes(normTemporalAr(m)));
+  const srcAwardEn = AWARD_EN_MARKERS.some((re) => re.test(srcEn));
+  const isAward = isAwardDraft || (srcAwardEn && /(جائزه|الافضل|توج)/.test(normArKey(draft)));
+  if (!isAward) return { ok: true };
+  const isXi = AWARD_XI_MARKERS.some((m) => draft.includes(normTemporalAr(m))) || /team of the (?:week|month|season)/i.test(srcEn);
+  // (1) Named winners: distinct source names the draft reproduces.
+  const { named } = countNamedSourcePersons(headline, body, item);
   if (named === 0) return { ok: false, reason: "award-nameless", bad: ["award:nameless"] };
   if (isXi) {
     // (2) Count: a claimed player count must equal the named players.
@@ -3905,6 +3935,104 @@ function checkAwardNames(headline, body, item) {
     const draftHas365 = draft.includes("365");
     const draftOfficial = /(يويفا|رسمي)/.test(draft);
     if ((draftHas365 && !srcHas365) || (draftOfficial && srcHas365 && !srcOfficial)) return { ok: false, reason: "award-list-mix", bad: ["award:list-mix"] };
+  }
+  return { ok: true };
+}
+
+// Named-person guard (audit F7, 28 Nov 2026): the E5 award-nameless
+// guard never fired on a nameless RENEWAL because it only fires on
+// award markers — the 19:41Z Real Madrid renewal post
+// (122115030741518080, "مدّد نادي ريال مدريد عقداً جديداً لأحد أبرز
+// نجومه رسمياً") contains no award marker and its source
+// (realmadrid.com: "Brahim Díaz ... extend the contract ... until
+// June 30, 2031") matches no AWARD_EN_MARKER, so checkAwardNames
+// returned {ok:true} without ever looking at names — proven by
+// reproduction (checkAwardNames + checkWriterMeaning both {ok:true}
+// on the verbatim post). The story class is NOT the gap:
+// storyClasses(source) already yields ["contract"]
+// (STORY_EVENT_CLASSES "contract" + STORY_PERSON_CLASSES) — the
+// class exists but no nameless guard ever consults it. This guard
+// does: a renewal or appointment post whose source names a specific
+// person must name that person in the draft. Renewal detection is
+// tanwin-safe ("عقداً جديداً" normalises to "عقدا جديدا", so both
+// forms are markers) and mirrors the award pattern (draft markers,
+// or an English renewal source + a contract word in the draft).
+// Appointment detection reuses checkAppointmentRecency's own
+// newness test (APPOINTMENT_NEWNESS_RE / APPOINTMENT_ROLE_NEW_RE),
+// which checks recency but never required a name. Fail-CLOSED when
+// the source names a person (the draft must reproduce one — shared
+// countNamedSourcePersons matcher); fail-OPEN only when the source
+// itself names nobody (sourceCount === 0 — nothing to verify, e.g.
+// a single-name-only source the extractor cannot see). Grade C
+// (re-pick, never repair — the repair preserves wording literally).
+// KNOWN LIMIT: the Arabic-source fallback counts ANY shared name
+// window as "named" (the E5 looseness) — a generic shared phrase
+// such as "عقد جديد" can pass a nameless Arabic-source draft. Latin
+// sources (the usual news-leg case) are exact.
+const RENEWAL_AR_MARKERS = ["تجديد العقد", "تمديد العقد", "تجديد عقده", "تمديد عقده", "جدد عقده", "مدد عقده", "يجدد عقده", "يمدد عقده", "عقدا جديدا", "عقد جديد", "وقع عقدا جديدا", "وقع عقد جديد"];
+const RENEWAL_EN_MARKERS = [/contract extension/i, /extends? (?:his |her |their |the )?contract/i, /renews? (?:his |her |their )?contract/i, /\brenewal\b/i, /new contract/i, /signs? new deal/i, /agreed (?:a )?new (?:deal|contract)/i];
+function checkNamedPersonRequired(headline, body, item) {
+  const draft = normTemporalAr((headline || "") + " " + (body || ""));
+  const srcEn = (item?.title || "") + " " + slotSourceText(item || {});
+  const isRenewalDraft = RENEWAL_AR_MARKERS.some((m) => draft.includes(normTemporalAr(m)));
+  const srcRenewalEn = RENEWAL_EN_MARKERS.some((re) => re.test(srcEn));
+  const isRenewal = isRenewalDraft || (srcRenewalEn && /(عقد|تجديد|تمديد|مدد|جدد)/.test(normArKey(draft)));
+  const claimsNewAppt = APPOINTMENT_NEWNESS_RE.test(draft) ||
+    (APPOINTMENT_ROLE_NEW_RE.test(draft) && /(الجديد|الجديدة|جديد)/.test(draft));
+  const srcAppt = APPOINTMENT_ANNOUNCE_RE.test(normTemporalAr(srcEn));
+  const isAppointment = claimsNewAppt || (srcAppt && /(مدرب|تعيين|الجهاز الفني|المدير الفني|الطاقم الفني)/.test(normArKey(draft)));
+  if (!isRenewal && !isAppointment) return { ok: true };
+  const { named, sourceCount } = countNamedSourcePersons(headline, body, item);
+  if (sourceCount === 0) return { ok: true }; // fail-open: the source itself names nobody
+  if (named === 0) {
+    const reason = isRenewal ? "renewal-nameless" : "appointment-nameless";
+    return { ok: false, reason, bad: [reason] };
+  }
+  return { ok: true };
+}
+
+// Name-spelling guard (audit F6, 28 Nov 2026): the two Slegers posts
+// spelled the surname two ways because AR_NAME_FIXES had no Slegers
+// entry, so each LLM call transliterated freely — and NO check could
+// have caught it, because normArKey folds س/ص/ز/ظ/ذ/ث all to س:
+// normArKey("سليغرز") === normArKey("سليغرس"), so every skeleton
+// matcher in the worker (awardNameMatches, scorerNamesMatch, the
+// Arabic-source fallback) is BLIND to exactly this defect — proven
+// by reproduction (the wrong spelling passes checkAwardNames even as
+// an award winner). The deterministic fix is the AR_NAME_FIXES entry
+// (finalizeSlotText canonicalizes before the gates on every path, so
+// the listed wrong form never reaches a post). This guard is the
+// second layer: it refuses any draft containing an UNLISTED spelling
+// variant of a canonical name — a token window whose normArKey
+// skeleton equals the canonical name's skeleton but whose raw text
+// (tashkeel-stripped, ز/س-sensitive) differs from it. It runs on the
+// post-finalize text in checkWriterMeaning, so listed forms are
+// already fixed and it only fires on variants canonicalize missed.
+// Prefixes (ال, و/ف/ب/ل/ك) are stripped for both comparisons, so
+// "ورينيه سليغرز" is caught and "ورينيه سليغرس" passes.
+// KNOWN LIMIT: variants differing outside the folded families
+// (ج/غ, other consonants, dropped letters — e.g. "لامين يمال") have
+// a different skeleton and are NOT caught; only the AR_NAME_FIXES
+// entry covers those. FEMALE_PLAYERS_AR names are not covered —
+// that list holds correct spellings only and has no wrong→right
+// pairs to guard against.
+function checkNameSpelling(headline, body) {
+  const text = normTemporalAr((headline || "") + " " + (body || ""));
+  const toks = [...text.matchAll(/[\u0600-\u06FF]+/g)].map((m) => m[0]);
+  for (const [, good] of AR_NAME_FIXES) {
+    const goodToks = [...normTemporalAr(good).matchAll(/[\u0600-\u06FF]+/g)].map((m) => m[0]);
+    if (!goodToks.length) continue;
+    const goodSkel = goodToks.map((t) => normArKey(stripArPrefix(t))).join(" ");
+    const goodRaw = goodToks.map((t) => stripArPrefix(t)).join(" ");
+    for (let i = 0; i + goodToks.length <= toks.length; i++) {
+      const win = toks.slice(i, i + goodToks.length);
+      const winSkel = win.map((t) => normArKey(stripArPrefix(t))).join(" ");
+      if (winSkel !== goodSkel) continue;
+      const winRaw = win.map((t) => stripArPrefix(t)).join(" ");
+      if (winRaw !== goodRaw) {
+        return { ok: false, reason: "name-spelling", bad: ["name:spelling:" + winRaw + "!=" + goodRaw] };
+      }
+    }
   }
   return { ok: true };
 }
@@ -3959,7 +4087,8 @@ function checkDevelopingStoryFreshness(picked, candidates, nowMs, maxAgeMin = 24
 // {ok:true} or {ok:false, reason, bad} with reason in restoration-verb
 // | restoration-context | national-team-country | womens-qualifier |
 // goalless-contradiction | appointment-unverified | award-nameless |
-// award-count | award-unlabelled | award-list-mix | stale-framing |
+// award-count | award-unlabelled | award-list-mix | renewal-nameless |
+// appointment-nameless | name-spelling | stale-framing |
 // stale-current-scores | headline-body-current. Pure function — the
 // ladder logs.
 function checkWriterMeaning(headline, body, item, nowMs) {
@@ -3987,6 +4116,14 @@ function checkWriterMeaning(headline, body, item, nowMs) {
   // meaning gates — the repair preserves wording literally.
   const aw = checkAwardNames(headline, body, item);
   if (!aw.ok) return { ok: false, reason: aw.reason, bad: aw.bad };
+  // 2026-11-28 (audit F6+F7): a draft misspelling a canonical name
+  // ("رينيه سليغرز" for Slegers), and a renewal/appointment post
+  // naming nobody (F7: Real Madrid renewal with no player named).
+  // Grade C (re-pick, never repair) like the other meaning gates.
+  const ns = checkNameSpelling(headline, body);
+  if (!ns.ok) return { ok: false, reason: ns.reason, bad: ns.bad };
+  const np = checkNamedPersonRequired(headline, body, item);
+  if (!np.ok) return { ok: false, reason: np.reason, bad: np.bad };
   const sf = checkStaleFraming(headline, body, item);
   if (!sf.ok) return { ok: false, reason: "stale-framing", bad: sf.bad };
   const cs = checkCurrentScoresFreshness(headline, body, item, nowMs);
@@ -9999,7 +10136,7 @@ export { pickBreakingItem };
 // Audit E5+E6 (2026-11-27): news-leg guards — same separate-statement
 // convention as the radical fix above, so the existing export list
 // stays untouched for rebase.
-export { checkAwardNames, checkDuplicatedWords, checkDevelopingStoryFreshness, sameDevelopingStory };
+export { checkAwardNames, checkDuplicatedWords, checkDevelopingStoryFreshness, sameDevelopingStory, checkNamedPersonRequired, checkNameSpelling };
 
 // F2 test surface (2026-11-21): named exports for the node test harness
 // (test-f2-arabic-ladder.mjs) only. The Worker entrypoint is the default
