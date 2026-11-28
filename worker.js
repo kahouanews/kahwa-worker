@@ -1236,11 +1236,16 @@ const LLM_SLOT_PROMPT =
   // 2026-11-27 (audit E5+E6): award posts must name the winners and
   // the list; never repeat a word twice in a row — the gates enforce
   // these; this only helps the LLM get it right on the first try.
-  " وإذا كان الخبر عن جائزة (لاعب الأسبوع، التشكيلة المثالية، أفضل لاعب) فاذكر اسم الفائز أو اللاعبين صراحةً في العنوان أو الخلاصة، واذكر مصدر القائمة (اليويفا الرسمية أو 365) — ولا تكتب خبر جائزة بلا أسماء. ولا تكرر الكلمة نفسها مرتين متتاليتين." +
+  " وإذا كان الخبر عن جائزة (لاعب الأسبوع، التشكيلة المثالية، أفضل لاعب) فاذكر اسم الفائز أو اللاعبين صراحةً في العنوان أو الخلاصة، واذكر مصدر القائمة (اليويفا الرسمية أو 365 أو مصدر التقييمات: فوت موب، سوفا سكور، لايف سكور، فلاش سكور، هو سكورد) — ولا تكتب خبر جائزة بلا أسماء. ولا تكرر الكلمة نفسها مرتين متتاليتين." +
   // 2026-11-28 (audit F6+F7): renewal/appointment posts must name
   // the person; Slegers spelling — the gates enforce these; this only
   // helps the LLM get it right on the first try.
-  " وإذا كان الخبر عن تجديد عقد أو تعيين جديد فاذكر اسم اللاعب أو المدرب صراحةً في العنوان أو الخلاصة — ولا تكتب خبر تجديد أو تعيين بلا اسم. واسم رينيه سليغرس يكتب «رينيه سليغرس» لا «رينيه سليغرز».";
+  " وإذا كان الخبر عن تجديد عقد أو تعيين جديد فاذكر اسم اللاعب أو المدرب صراحةً في العنوان أو الخلاصة — ولا تكتب خبر تجديد أو تعيين بلا اسم. واسم رينيه سليغرس يكتب «رينيه سليغرس» لا «رينيه سليغرز»."+
+  // 2026-11-28 (audit F5): one source, reproduced exactly — the MD5
+  // post blended UEFA expert picks with ratings picks under a "حسب
+  // التقييمات" label. The gates enforce this; the hint only helps
+  // the LLM get it right on the first try.
+  " وإذا كانت القائمة تشكيلة أسبوع فانسخ تشكيلة مصدر واحد فقط حرفياً كما هي، ولا تخلط لاعبين من قائمتين مختلفتين، ولا تضف لاعباً أو تحذف لاعباً منها. وإذا ذكرت «الأعلى تقييماً» فاذكر مصدر التقييم والقيمة كما هي في المصدر.";
 
 // Haya slot prompt (owner 2026-11-21, Arabic-first headlines): Haya Tech
 // headlines are Arabic first; the English technical term stays in
@@ -2543,6 +2548,8 @@ function gradeSlotDiag(diag) {
   if (r === "renewal-nameless") return "C"; // 2026-11-28 (audit F7): renewal post naming nobody — re-pick, never repair (the repair preserves wording literally)
   if (r === "appointment-nameless") return "C"; // 2026-11-28 (audit F7): appointment post naming nobody — re-pick, never repair
   if (r === "name-spelling") return "C"; // 2026-11-28 (audit F6): wrong spelling of a canonical name — re-pick, never repair
+  if (r === "award-xi-mismatch") return "C"; // 2026-11-28 (audit F5): draft XI != the single source XI (omission/addition — a blend) — re-pick, never repair
+  if (r === "award-toprated") return "C"; // 2026-11-28 (audit F5): top-rated claim with no source, wrong value, or a tie presented as sole-top — re-pick, never repair
   if (r === "womens-qualifier") return "C"; // 2026-11-25: women's story without "للسيدات" — re-pick, never repair
   if (r === "stale-current-scores") return "C"; // 2026-11-25: "current results" from a >15-min-old source — re-pick, never repair
   if (r === "headline-body-current") return "C"; // 2026-11-25: headline promises the present, body is history only — re-pick, never repair
@@ -3761,11 +3768,39 @@ function checkDuplicatedWords(headline, body) {
 // attributing the XI to 365 when the source is UEFA (or vice versa)
 // mixes the two XIs, which must never happen. When the source itself
 // names no winners, the check passes (fail-open: nothing to verify).
+// Audit F5 (28 Nov 2026) adds (5) single-source completeness —
+// when the source item parses as a full XI (exactly 11 names), the
+// draft's XI must match it exactly: no omissions (Bellingham was in
+// all five published MD5 XIs yet missing from the post), no additions
+// (Güler was in NO published MD5 XI; Hermoso only in UEFA's expert
+// XI, not a ratings XI). A blend passes (1)–(4) with a single label
+// word ("الرسمية") and a list of 11 names, so only the set comparison
+// kills it. Fail-open when the source XI cannot be parsed (snippet,
+// roundup, Arabic source) or the draft is not list-shaped (prose
+// drafts stay with the count guard). (6) top-rated claim —
+// "الأعلى تقييماً: مبابي (9.5)" must name its ratings source and the
+// value must match that source, and sole-top must actually be sole
+// on that source (Sofascore ties Mbappé with Isak at 9.5;
+// Flashscore has 9.7, WhoScored 9.69). Fail-open on the value/tie
+// when the source states no ratings; the source-naming requirement
+// itself never fails open.
 // Grade C everywhere (re-pick, never repair — the repair preserves
 // wording literally).
-const AWARD_AR_MARKERS = ["لاعب الأسبوع", "لاعب الشهر", "لاعب الموسم", "التشكيلة المثالية", "تشكيلة الأسبوع", "فريق الأسبوع", "تشكيلة الموسم", "أفضل لاعب", "جائزة أفضل", "الكرة الذهبية"];
-const AWARD_XI_MARKERS = ["التشكيلة المثالية", "تشكيلة الأسبوع", "فريق الأسبوع", "تشكيلة الموسم"];
-const AWARD_EN_MARKERS = [/player of the (?:week|month|season)/i, /team of the (?:week|month|season)/i, /golden boot/i, /ballon d.?or/i, /named (?:the )?player of/i];
+const AWARD_AR_MARKERS = ["لاعب الأسبوع", "لاعب الشهر", "لاعب الموسم", "التشكيلة المثالية", "تشكيلة الأسبوع", "التشكيلة الرسمية", "فريق الأسبوع", "تشكيلة الموسم", "أفضل لاعب", "جائزة أفضل", "الكرة الذهبية"];
+const AWARD_XI_MARKERS = ["التشكيلة المثالية", "تشكيلة الأسبوع", "التشكيلة الرسمية", "فريق الأسبوع", "تشكيلة الموسم"];
+const AWARD_EN_MARKERS = [/player of the (?:week|month|season)/i, /team of the (?:week|month|round|season)/i, /golden boot/i, /ballon d.?or/i, /named (?:the )?player of/i];
+// Marker fragility (audit F5 probe): "التشكيلة الرسمية للأسبوع" does
+// not contain the substring "تشكيلة الأسبوع", so on main the E5 award
+// gate never even ran on the relabelled F5 draft — isAward was false
+// and the blended XI passed every guard by dodging them. An XI marker
+// also matches when "التشكيلة" and "الأسبوع"/"الموسم" appear within
+// two words of each other ("التشكيلة الرسمية للأسبوع").
+function hasXiMarker(draftNorm) {
+  const d = normTemporalAr(draftNorm); // idempotent: callers pass raw or normalised text
+  if (AWARD_XI_MARKERS.some((m) => d.includes(normTemporalAr(m)))) return true;
+  return /تشكيله(?:\s+[\u0600-\u06FF]+){0,2}\s+\S*الاسبوع/.test(d)
+    || /تشكيله(?:\s+[\u0600-\u06FF]+){0,2}\s+\S*الموسم/.test(d);
+}
 const AWARD_COUNT_RES = [
   // Number-word counts FIRST: "ثلاثة لاعبين" contains "لاعبين", so
   // the dual pattern below must never run before these (audit E5:
@@ -3776,7 +3811,7 @@ const AWARD_COUNT_RES = [
   { n: 6, re: /(ستة|ست) لاعب/ },
   { n: 2, re: /(لاعبان|لاعبين|لاعبا|لاعبي)(?![\u0600-\u06FF])/ },
 ];
-const AWARD_LABEL_RE = /(يويفا|رسمي|365)/;
+const AWARD_LABEL_RE = /(يويفا|رسمي|365|فوت موب|فوتموب|سوفا سكور|سوفاسكور|لايف سكور|لايفسكور|فلاش سكور|فلاشسكور|هو سكورد|هوسكورد|fotmob|sofascore|livescore|flashscore|whoscored)/;
 const AWARD_NAME_STOP = new Set(["the", "champions", "league", "player", "team", "week", "month", "season", "award", "awards", "club", "cup", "football", "soccer", "news", "breaking", "live", "official", "uefa", "fifa", "caf", "golden", "boot", "ballon", "dor", "year", "years", "world", "europa", "conference", "premier", "serie", "bundesliga", "ligue", "la", "liga", "group", "stage", "matchday", "round"]);
 let _awardTeamLatin = null;
 function awardTeamLatin() {
@@ -3802,13 +3837,17 @@ function extractAwardLatinNames(item) {
 }
 function awardSkel(s) { return String(s || "").replace(/j/g, "g").replace(/h/g, ""); }
 function awardNameMatches(arWindow, latinName) {
-  const at = arNameSkeleton(arWindow);
-  const lt = latinNameSkeleton(latinName);
-  for (const a of at) {
-    const na = awardSkel(a);
+  // Audit F5: also try the no-ال-strip skeletons ("أليسون" reads as
+  // "اليسون" after normTemporalAr and loses its L) and fold ز→س /
+  // ق→ك (Arabic writes Latin S as ز in "روزاريو"/"إيزاك" and Latin K
+  // as ق in "شرقي" for Cherki). Only adds matches — a draft naming
+  // nobody still scores named=0.
+  const fold = (t) => awardSkel(t).replace(/z/g, "s").replace(/q/g, "k");
+  const at = [...arNameSkeleton(arWindow), ...arNameSkeletonKeepAl(arWindow)].map(fold);
+  const lt = latinNameSkeleton(latinName).map(fold);
+  for (const na of at) {
     if (na.length < 2) continue;
-    for (const l of lt) {
-      const nl = awardSkel(l);
+    for (const nl of lt) {
       if (nl.length < 2) continue;
       if (skelTokenMatch(na, nl)) return true;
     }
@@ -3872,6 +3911,15 @@ function countNamedSourcePersons(headline, body, item) {
   const draft = normTemporalAr((headline || "") + " " + (body || ""));
   const srcEn = (item?.title || "") + " " + slotSourceText(item || {});
   const latinNames = extractAwardLatinNames(item);
+  // Surname-only source names (audit F5 probe): ratings lists print
+  // "Bellingham 8.9", so extractAwardLatinNames (2+ tokens) sees
+  // only "Logan Costa" in a Sofascore XI and a draft sharing 5
+  // players with it scores named=0 — refused as nameless for the
+  // wrong reason. The "Name rating" pairs supply the missing names;
+  // the XI-set check below is the one that must judge the draft.
+  for (const [norm, r] of extractSourceRatings(srcEn)) {
+    if (!latinNames.some((n) => normLatin(n) === norm)) latinNames.push(r.name);
+  }
   let named = 0;
   if (latinNames.length > 0) {
     const draftLatin = ((headline || "") + " " + (body || "")).match(/\p{Lu}\p{Ll}{2,}(?: \p{Lu}\p{Ll}{2,})+/gu) || [];
@@ -3907,15 +3955,251 @@ function countNamedSourcePersons(headline, body, item) {
   }
   return { named, sourceCount };
 }
+// ---- Audit F5 (28 Nov 2026): single-source TOTW completeness + top-rated claim ----
+// The five ratings providers the worker recognises as a ratings
+// source. Arabic forms are the transliterations the Arabic-only
+// draft can carry ("فوت موب", "سوفا سكور", ...); Latin forms cover a
+// draft that kept the provider name in Latin.
+const AWARD_RATING_SOURCES = [
+  { key: "fotmob", latin: /fotmob/i, ar: ["فوت موب", "فوتموب"] },
+  { key: "sofascore", latin: /sofascore/i, ar: ["سوفا سكور", "سوفاسكور"] },
+  { key: "livescore", latin: /livescore/i, ar: ["لايف سكور", "لايفسكور"] },
+  { key: "flashscore", latin: /flashscore/i, ar: ["فلاش سكور", "فلاشسكور"] },
+  { key: "whoscored", latin: /whoscored/i, ar: ["هو سكورد", "هوسكورد"] },
+];
+// "Name 9.5" pairs in a source text (TOTW articles list a rating per
+// player; match reports list ratings the same way). A name may carry
+// an optional parenthetical club — "Mbuyamba (LASK) 8.4". Team names
+// and generic words are filtered out the same way as in
+// extractAwardLatinNames. Returns Map normLatin(name) -> {name, rating}
+// (first occurrence wins). Pure function.
+function extractSourceRatings(text) {
+  const out = new Map();
+  const re = /(\p{Lu}\p{Ll}{2,}(?: \p{Lu}\p{Ll}{2,})?)(?: \([^)]*\))?\s+(\d{1,2}\.\d)/gu;
+  for (const m of String(text || "").matchAll(re)) {
+    const name = m[1];
+    const norm = normLatin(name);
+    if (awardTeamLatin().has(norm)) continue;
+    const toks = norm.split(/[^a-z0-9]+/).filter(Boolean);
+    if (toks.length === 0) continue;
+    if (toks.some((t) => AWARD_NAME_STOP.has(t))) continue;
+    if (!out.has(norm)) out.set(norm, { name, rating: parseFloat(m[2]) });
+  }
+  return out;
+}
+// Parse the source item's XI, or null when it cannot be parsed
+// (fail-open). Parseable = the item is a TOTW article (English "Team
+// of the Week/Month/Round/Season" in title/description, or "تشكيلة"
+// in an Arabic source) AND the union of its full Latin names and its
+// "Name rating" pairs is exactly 11 distinct players. The rating
+// pairs matter because ratings lists print surnames only ("Alisson
+// 8.6", "Nusa 9.0", "Buchanan 8.4") — the full-name extractor alone
+// sees only "Logan Costa" there. A snippet, a roundup, or an article
+// that names extra players in prose yields != 11 and fails open.
+const AWARD_TOTW_SRC_RE = /team of the (?:week|month|round|season)/i;
+function extractSourceXi(item) {
+  const src = (item?.title || "") + " " + slotSourceText(item || {});
+  const isTotwSrc = AWARD_TOTW_SRC_RE.test(src) || /تشكيله/.test(normTemporalAr(src));
+  if (!isTotwSrc) return null;
+  const byNorm = new Map();
+  for (const n of extractAwardLatinNames(item)) byNorm.set(normLatin(n), n);
+  const ratings = extractSourceRatings(src);
+  for (const [norm, r] of ratings) if (!byNorm.has(norm)) byNorm.set(norm, r.name);
+  if (byNorm.size !== 11) return null;
+  return { names: [...byNorm.values()], ratings };
+}
+// Skeleton-subsequence helper for the XI matcher (audit F5): the
+// shorter skeleton (>= 3 chars) must appear in order inside the
+// longer one — "bkn" inside "bshn" is false, but inside the "sh"->"k"
+// variant "bkn" it is true (exact equality, handled by the caller).
+function _skelSubseq(short, long) {
+  if (!short || !long || short.length < 3) return false;
+  let j = 0;
+  for (let i = 0; i < long.length && j < short.length; i++) if (long[i] === short[j]) j++;
+  return j === short.length;
+}
+// Surname-primary XI matching (audit F5 probes): the E5 lenient
+// ANY-token rule conflates first names ("أنتوني" matches both
+// "Anthony" and "Nathan" — both skeletonize to "ntn", so Gordon
+// stood in for Ngoy) and near-identical surnames ("فيرنانديز" vs
+// "هيرنانديز" differ by one consonant). A draft player matches a
+// source player iff their SURNAMES match (last token). When the
+// source name is a single token ("Alisson", "Nusa", "Isak" —
+// ratings lists print surnames only), the draft's first OR last
+// token may match it. Folds, XI-check only — the scorer matcher is
+// untouched: (i) no leading-ال strip — "أليسون" reads as "اليسون"
+// after normTemporalAr and arNameSkeleton strips its L ("lsn" ->
+// "ysn"); (ii) ز for Latin S — "روزاريو" (rzr) vs "Rosario" (rsr),
+// "إيزاك" (zk) vs "Isak" (sk); (iii) Latin "ch"->"sh" swallows the
+// K Arabic writes — "بوكانان" (bkn) vs "Buchanan" (bshn), so a
+// "sh"->"k" Latin variant is tried too. "≈" is exact equality or
+// subsequence (either way); 2-letter skeletons must be exactly
+// equal — a 2-letter subsequence would match anything.
+function arNameSkeletonKeepAl(name) {
+  const toks = String(name || "").replace(/[^\u0621-\u064A\u066E-\u06D3\s]/g, " ").split(/\s+/).filter(Boolean);
+  return toks.map((t) => {
+    let out = "";
+    [...t].forEach((ch, i) => {
+      if (i > 0 && (ch === "ي" || ch === "و")) return; // vocalic, dropped
+      const m = AR_SKEL_MAP[ch];
+      if (m) out += m;
+    });
+    return dedupeConsonants(out);
+  }).filter(Boolean);
+}
+function _skelEqOrSubseq(a, b) {
+  if (!a || !b) return false;
+  if (a === b) return true;
+  if (Math.min(a.length, b.length) < 3) return false;
+  return _skelSubseq(a, b) || _skelSubseq(b, a);
+}
+function xiNameMatches(arName, latinName) {
+  // NOTE: the E5 lenient ANY-token rule is deliberately NOT used
+  // here — it conflates first names (Anthony/Nathan) and
+  // near-identical surnames (Fernandes/Hernandez). Only the surname
+  // rule below decides.
+  // Fold (XI-check only): j→g, ز→s, ق→k — but 'h' is KEPT, unlike
+  // awardSkel: awardSkel strips 'h', so Latin "ch"->"sh" becomes
+  // "s" and the "sh"->"k" variant below can never be built
+  // ("Buchanan" skeletons to "bsn", never "bkn").
+  const fold = (s) => s.replace(/j/g, "g").replace(/z/g, "s").replace(/q/g, "k");
+  const arToks = arNameSkeleton(arName).map(fold);
+  const arToksKeepAl = arNameSkeletonKeepAl(arName).map(fold);
+  const latRaw = latinNameSkeleton(latinName);
+  const latToks = latRaw.map(fold);
+  if (arToks.length === 0 || latToks.length === 0) return false;
+  const arLast = new Set([...arToks.slice(-1), ...arToksKeepAl.slice(-1)]);
+  const arFirst = new Set([...arToks.slice(0, 1), ...arToksKeepAl.slice(0, 1)]);
+  const latLast = new Set();
+  for (const t of latToks) { latLast.add(t); latLast.add(t.replace(/sh/g, "k")); }
+  if (latToks.length === 1) {
+    // Surname-only source ("Alisson", "Nusa"): the draft's first or
+    // last token may match it.
+    for (const a of [...arLast, ...arFirst]) for (const l of latLast) if (_skelEqOrSubseq(a, l)) return true;
+    return false;
+  }
+  for (const a of arLast) for (const l of latLast) if (_skelEqOrSubseq(a, l)) return true;
+  return false;
+}
+// Draft-side XI extraction: the list-shaped player names in the
+// draft ("أليسون بيكر (ليفربول)" lines, comma/newline separated).
+// Parenthetical clubs are stripped first; the headline segment
+// ("تشكيلة الأسبوع ... حسب التقييمات"), the top-rated line and
+// position headers are skipped; leading position words ("الدفاع:",
+// "حارس المرمى") are stripped before taking the first two tokens.
+// A one-token segment is kept only when it skeleton-matches a source
+// XI name (surname-only listings: "جادو", "بوكانان") — a stray word
+// cannot smuggle itself in that way. Returns null when fewer than 5
+// players parse (prose draft, not list-shaped — fail open).
+const AWARD_XI_SEG_SKIP = ["تشكيل", "الاسبوع", "الجولة", "الاعلي", "تقييم", "حسب", "دوري", "ابطال", "اوروبا"];
+const AWARD_XI_POS_LEAD = ["حارس", "حراسه", "دفاع", "وسط", "هجوم", "خط"];
+function extractDraftXiPlayers(headline, body, sourceNames = []) {
+  const text = normTemporalAr((headline || "") + "\n" + (body || ""));
+  const clean = text.replace(/\([^)]*\)/g, " ");
+  const out = [];
+  const stopish = (t) => {
+    const k = normArKey(t).replace(/^ال/, "");
+    return AWARD_AR_STOP.has(k) || awardTeamArToks().has(k) || AWARD_AR_STOP.has(normArKey(t)) || awardTeamArToks().has(normArKey(t));
+  };
+  for (const seg of clean.split(/[\n،,;؛]/)) {
+    const toks = [...seg.matchAll(/[\u0600-\u06FF]+/g)].map((m) => m[0]);
+    if (toks.length === 0) continue;
+    if (AWARD_XI_SEG_SKIP.some((w) => toks.join(" ").includes(w))) continue;
+    let i = 0;
+    while (i < toks.length && AWARD_XI_POS_LEAD.some((p) => normArKey(toks[i]) === normArKey(p) || normArKey(toks[i]) === normArKey("ال" + p))) i++;
+    const rest = toks.slice(i);
+    if (rest.length === 0) continue;
+    if (rest.length === 1) {
+      if (stopish(rest[0])) continue;
+      // Surname-only: keep only on a source-XI match.
+      if (sourceNames.some((ln) => xiNameMatches(rest[0], ln))) {
+        if (!out.includes(rest[0])) out.push(rest[0]);
+      }
+      continue;
+    }
+    const name = rest.slice(0, 2);
+    if (name.some((t) => stopish(t))) continue;
+    const n = name.join(" ");
+    if (!out.includes(n)) out.push(n);
+  }
+  return out.length >= 5 ? out : null;
+}
+// Top-rated claim check (audit F5). A draft saying "الأعلى تقييماً:
+// <player> (<rating>)" must (a) name its ratings source in the draft
+// (FotMob/Sofascore/LiveScore/Flashscore/WhoScored, Arabic or Latin —
+// the F5 post named none, so the claim was unverifiable as written),
+// (b) not contradict the source item's provider when the item names
+// one (tolerant: only fires when the item names provider(s) and none
+// of them is the draft's), and (c) when the source states ratings,
+// the value must match that source for the player and the player
+// must actually be sole-top on it (a tie refuses unless the draft
+// says joint: "مناصفة"/"بالتساوي"/"مشترك"). (c) fails open when the
+// source states no rating for the player. Returns {ok:true} or
+// {ok:false, bad:[...]}. Pure function.
+const AWARD_TOPRATED_RE = /الاعلي تقييما/;
+const AWARD_JOINT_RE = /مناصفة|بالتساوي|مشترك|بالاشتراك/;
+function draftRatingSource(draftNorm, draftRaw) {
+  for (const s of AWARD_RATING_SOURCES) {
+    if (s.latin.test(draftRaw)) return s.key;
+    for (const a of s.ar) if (draftNorm.includes(normTemporalAr(a))) return s.key;
+  }
+  return null;
+}
+function checkTopRatedClaim(headline, body, item) {
+  const draftNorm = normTemporalAr((headline || "") + " " + (body || ""));
+  if (!AWARD_TOPRATED_RE.test(draftNorm)) return { ok: true };
+  const draftRaw = (headline || "") + " " + (body || "");
+  // The claim's source is the provider named in the top-rated line
+  // itself ("الأعلى تقييماً حسب فلاش سكور: ..."); when the line
+  // names none, the post's own label is the source (a post headed
+  // "حسب تقييمات فلاش سكور" attributes its top rating to Flashscore
+  // too). The line is searched first so a draft naming two providers
+  // does not pick whichever happens to come first in list order.
+  const tpAt = draftNorm.search(AWARD_TOPRATED_RE);
+  const tpLine = tpAt >= 0 ? draftNorm.slice(tpAt) : draftNorm;
+  const srcKey = draftRatingSource(tpLine, tpLine) || draftRatingSource(draftNorm, draftRaw);
+  if (!srcKey) return { ok: false, bad: ["award:toprated-no-source"] };
+  const srcEn = (item?.title || "") + " " + slotSourceText(item || {});
+  const itemKeys = AWARD_RATING_SOURCES.filter((s) => s.latin.test(srcEn) || s.ar.some((a) => normTemporalAr(srcEn).includes(normTemporalAr(a)))).map((s) => s.key);
+  if (itemKeys.length > 0 && !itemKeys.includes(srcKey)) return { ok: false, bad: ["award:toprated-source-mismatch"] };
+  // Value: the first "Name (rating)" after the top-rated phrase — the
+  // phrase may carry a source clause first ("الأعلى تقييماً حسب فلاش
+  // سكور: كيليان مبابي (9.7)"), so the name is the 1–2 Arabic tokens
+  // immediately before the parenthesised rating, not the words right
+  // after the phrase.
+  const tp = draftNorm.match(AWARD_TOPRATED_RE);
+  const after = tp ? draftNorm.slice(tp.index + tp[0].length) : "";
+  const m = after.match(/([\u0600-\u06FF]+(?: [\u0600-\u06FF]+)?)\s*\((\d{1,2}\.\d)\)/);
+  if (!m) return { ok: true }; // no numeric value claimed: source naming is all we can check
+  const claimedName = m[1].trim();
+  const claimed = parseFloat(m[2]);
+  const ratings = extractSourceRatings(srcEn);
+  let claimedNorm = null, claimedEntry = null;
+  for (const [norm, r] of ratings) {
+    if (awardNameMatches(claimedName, r.name)) { claimedNorm = norm; claimedEntry = r; break; }
+  }
+  if (!claimedEntry) return { ok: true }; // source does not rate the player: fail open
+  if (Math.abs(claimedEntry.rating - claimed) > 0.001) return { ok: false, bad: ["award:toprated-value"] };
+  const joint = AWARD_JOINT_RE.test(draftNorm);
+  for (const [norm, r] of ratings) {
+    if (norm === claimedNorm) continue;
+    if (r.rating > claimed) return { ok: false, bad: ["award:toprated-not-top"] };
+    if (r.rating === claimed && !joint) return { ok: false, bad: ["award:toprated-tie"] };
+  }
+  return { ok: true };
+}
 function checkAwardNames(headline, body, item) {
   const draft = normTemporalAr((headline || "") + " " + (body || ""));
   const draftNums = normDigitsStr(draft);
   const srcEn = (item?.title || "") + " " + slotSourceText(item || {});
-  const isAwardDraft = AWARD_AR_MARKERS.some((m) => draft.includes(normTemporalAr(m)));
+  const isAwardDraft = AWARD_AR_MARKERS.some((m) => draft.includes(normTemporalAr(m))) || hasXiMarker(draft);
   const srcAwardEn = AWARD_EN_MARKERS.some((re) => re.test(srcEn));
   const isAward = isAwardDraft || (srcAwardEn && /(جائزه|الافضل|توج)/.test(normArKey(draft)));
-  if (!isAward) return { ok: true };
-  const isXi = AWARD_XI_MARKERS.some((m) => draft.includes(normTemporalAr(m))) || /team of the (?:week|month|season)/i.test(srcEn);
+  // A bare top-rated line with no award marker still gets the claim
+  // check (audit F5 §6) — it must not dodge it by omitting the XI.
+  const tr = checkTopRatedClaim(headline, body, item);
+  if (!isAward) return tr.ok ? { ok: true } : { ok: false, reason: "award-toprated", bad: tr.bad };
+  const isXi = hasXiMarker(draft) || /team of the (?:week|month|round|season)/i.test(srcEn);
   // (1) Named winners: distinct source names the draft reproduces.
   const { named } = countNamedSourcePersons(headline, body, item);
   if (named === 0) return { ok: false, reason: "award-nameless", bad: ["award:nameless"] };
@@ -3934,8 +4218,37 @@ function checkAwardNames(headline, body, item) {
     const srcOfficial = /uefa|official/.test(srcLow) || /يويفا|رسمي/.test(normTemporalAr(srcEn));
     const draftHas365 = draft.includes("365");
     const draftOfficial = /(يويفا|رسمي)/.test(draft);
-    if ((draftHas365 && !srcHas365) || (draftOfficial && srcHas365 && !srcOfficial)) return { ok: false, reason: "award-list-mix", bad: ["award:list-mix"] };
+    const itemRatingKeys = AWARD_RATING_SOURCES.filter((s) => s.latin.test(srcEn) || s.ar.some((a) => normTemporalAr(srcEn).includes(normTemporalAr(a)))).map((s) => s.key);
+    if ((draftHas365 && !srcHas365) || (draftOfficial && srcHas365 && !srcOfficial) || (draftOfficial && !srcOfficial && itemRatingKeys.length > 0)) return { ok: false, reason: "award-list-mix", bad: ["award:list-mix"] };
+    // (4b) Ratings-label mix (audit F5): a draft labelled with one
+    // ratings provider while the source item names another provider
+    // (or is UEFA's official, expert-picked list — "حسب تقييمات فوت
+    // موب" on a UEFA source attributes an expert XI to a ratings
+    // provider). The XI-set check below is the backstop when the
+    // item names no provider at all. The key is read from the draft
+    // BEFORE the top-rated line: the XI label and the top-rated
+    // source are independent claims (an XI by Flashscore can carry a
+    // FotMob top rating), so the top-rated line's provider must not
+    // be mistaken for the XI's.
+    const xiLabelNorm = draft.split(AWARD_TOPRATED_RE)[0];
+    const draftKey = draftRatingSource(xiLabelNorm, xiLabelNorm);
+    if (draftKey) {
+      if ((itemRatingKeys.length > 0 && !itemRatingKeys.includes(draftKey)) || srcOfficial) return { ok: false, reason: "award-list-mix", bad: ["award:list-mix-ratings"] };
+    }
+    // (5) Single-source completeness (audit F5): when the source item
+    // parses as a full XI, the draft's XI must be that XI exactly.
+    const xi = extractSourceXi(item);
+    if (xi) {
+      const draftXi = extractDraftXiPlayers(headline, body, xi.names);
+      if (draftXi) {
+        const missing = xi.names.filter((ln) => !draftXi.some((dp) => xiNameMatches(dp, ln)));
+        const extra = draftXi.filter((dp) => !xi.names.some((ln) => xiNameMatches(dp, ln)));
+        if (missing.length || extra.length) return { ok: false, reason: "award-xi-mismatch", bad: ["award:xi-mismatch:missing-" + missing.length + ":extra-" + extra.length] };
+      }
+    }
   }
+  // (6) Top-rated claim (audit F5): value + sole-top on the named source.
+  if (!tr.ok) return { ok: false, reason: "award-toprated", bad: tr.bad };
   return { ok: true };
 }
 
@@ -4087,8 +4400,8 @@ function checkDevelopingStoryFreshness(picked, candidates, nowMs, maxAgeMin = 24
 // {ok:true} or {ok:false, reason, bad} with reason in restoration-verb
 // | restoration-context | national-team-country | womens-qualifier |
 // goalless-contradiction | appointment-unverified | award-nameless |
-// award-count | award-unlabelled | award-list-mix | renewal-nameless |
-// appointment-nameless | name-spelling | stale-framing |
+// award-count | award-unlabelled | award-list-mix | award-xi-mismatch |
+// award-toprated | renewal-nameless | appointment-nameless | name-spelling | stale-framing |
 // stale-current-scores | headline-body-current. Pure function — the
 // ladder logs.
 function checkWriterMeaning(headline, body, item, nowMs) {
@@ -10136,7 +10449,7 @@ export { pickBreakingItem };
 // Audit E5+E6 (2026-11-27): news-leg guards — same separate-statement
 // convention as the radical fix above, so the existing export list
 // stays untouched for rebase.
-export { checkAwardNames, checkDuplicatedWords, checkDevelopingStoryFreshness, sameDevelopingStory, checkNamedPersonRequired, checkNameSpelling };
+export { checkAwardNames, checkDuplicatedWords, checkDevelopingStoryFreshness, sameDevelopingStory, checkNamedPersonRequired, checkNameSpelling, checkTopRatedClaim, extractSourceXi, extractDraftXiPlayers, extractSourceRatings, xiNameMatches, hasXiMarker };
 
 // F2 test surface (2026-11-21): named exports for the node test harness
 // (test-f2-arabic-ladder.mjs) only. The Worker entrypoint is the default
