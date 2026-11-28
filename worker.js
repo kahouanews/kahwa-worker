@@ -4178,7 +4178,17 @@ async function slotLadder(env, page, date, picked, seen, base, attempt, extraMat
           // article, so the pick-time check saw no pair) and any
           // pick-time miss. A hit is Grade C -> re-pick below.
           const mk = extractMatchKey(diag.headline + "\n" + diag.body, "ar");
-          if (mk) {
+          // F-WAVE F-18 (27 Nov 2026): check the KNOWN item key too.
+          // The LLM text can use a team alias extractMatchKey misses
+          // (null), so a text-only check let a posted match through
+          // while cur.matchKey — stashed at pick time — was never
+          // compared against the registry.
+          const knownMk = cur.matchKey || null;
+          if (knownMk && (matchKeySet.has(knownMk) || rejectedMatchKeys.has(knownMk))) {
+            log("slot_match_dup", { ...base, pick: p + 1, key: knownMk, known: true });
+            rejectedMatchKeys.add(knownMk);
+            diag = { ...diag, ok: false, reason: "match-dup" };
+          } else if (mk) {
             acceptedMatchKey = mk;
             if (matchKeySet.has(mk) || rejectedMatchKeys.has(mk)) {
               log("slot_match_dup", { ...base, pick: p + 1, key: mk });
@@ -4246,7 +4256,14 @@ async function slotLadder(env, page, date, picked, seen, base, attempt, extraMat
               // main path). A hit is Grade C -> re-pick, never a second
               // repair (the repair prompt preserves the match).
               const rmk = extractMatchKey(rdiag.headline + "\n" + rdiag.body, "ar");
-              if (rmk && (matchKeySet.has(rmk) || rejectedMatchKeys.has(rmk))) {
+              // F-WAVE F-18 (27 Nov 2026): known-key check, as in the
+              // main ladder path above.
+              const rKnownMk = cur.matchKey || null;
+              if (rKnownMk && (matchKeySet.has(rKnownMk) || rejectedMatchKeys.has(rKnownMk))) {
+                log("slot_match_dup", { ...base, pick: p + 1, key: rKnownMk, repaired: true, known: true });
+                rejectedMatchKeys.add(rKnownMk);
+                rMatchDup = true;
+              } else if (rmk && (matchKeySet.has(rmk) || rejectedMatchKeys.has(rmk))) {
                 log("slot_match_dup", { ...base, pick: p + 1, key: rmk, repaired: true });
                 rejectedMatchKeys.add(rmk);
                 rMatchDup = true;
@@ -6220,7 +6237,17 @@ async function pickFreshItem(env, page, date, extraSeen = new Set(), extraMatche
     // items). With 2 feeds this is identical behaviour.
     if (candidates.length > 0 && fi === feeds.length - 1) break;
   }
-  const seenRaw = await env.KAHWA_STATE.get(seenKey(date)).catch(() => null);
+  // F-WAVE F-7 (27 Nov 2026): the seen read must fail CLOSED. The old
+  // `.catch(() => null)` swallowed a transient KV error, left `seen`
+  // empty, and the same top article was picked and posted again. A
+  // missing key is still a fresh day (get resolves null, no throw);
+  // only a REJECTION holds the pick — the T+90 sweep retries.
+  let seenRaw;
+  try {
+    seenRaw = await env.KAHWA_STATE.get(seenKey(date));
+  } catch {
+    return { picked: null, reason: "seen-kv-unavailable", seen: new Set(), feedsChecked: feeds.length };
+  }
   const seen = new Set(seenRaw ? JSON.parse(seenRaw) : []);
   const nowMs = Date.now();
   // MATCH-DEDUP registry (2026-11-23): team pairs posted in the last
@@ -6628,10 +6655,17 @@ async function postPickedItem(env, page, date, picked, seen, recordKey, base, at
       // in-memory seen set so a burst caller never re-picks it in
       // the same call (the slot path discards the set on return).
       const mk = extractMatchKey(parsed.headline + "\n" + parsed.body, "ar");
-      if (mk) {
+      // F-WAVE F-18 (27 Nov 2026): check the KNOWN item key too —
+      // picked.matchKey was stashed at pick time, but a text alias
+      // the extractor misses skipped this check entirely.
+      const knownMk = picked.matchKey || null;
+      if (mk || knownMk) {
         const reg = await loadPostedMatches(env, page);
-        if (reg.some((e) => e.m === mk)) {
-          log("slot_match_dup", { ...base, key: mk });
+        const dupKey = (knownMk && reg.some((e) => e.m === knownMk))
+          ? knownMk
+          : (mk && reg.some((e) => e.m === mk)) ? mk : null;
+        if (dupKey) {
+          log("slot_match_dup", { ...base, key: dupKey });
           seen.add(picked.hash);
           return { ok: false, reason: "match-dup" };
         }
@@ -9363,7 +9397,15 @@ async function pickBreakingItem(env, date, nowMs) {
   for (const r of settled) if (r.status === "fulfilled") candidates.push(...r.value);
   // Newest first (breaking = freshest, not first-unseen).
   candidates.sort((a, b) => breakingAgeMin(a, nowMs) - breakingAgeMin(b, nowMs));
-  const seenRaw = await env.KAHWA_STATE.get(seenKey(date)).catch(() => null);
+  // F-WAVE F-7 (27 Nov 2026): fail CLOSED on a seen-read error — the
+  // same duplicate-post shape as pickFreshItem above (a swallowed KV
+  // error left `seen` empty and the top breaking item re-posted).
+  let seenRaw;
+  try {
+    seenRaw = await env.KAHWA_STATE.get(seenKey(date));
+  } catch {
+    return { picked: null, reason: "seen-kv-unavailable", seen: new Set(), unimportant: 0, eventDupes: 0, matchDupes: 0 };
+  }
   const seen = new Set(seenRaw ? JSON.parse(seenRaw) : []);
   // D13: today + yesterday's events (midnight rollover) + the 72 h
   // match registry the slot pick reads (breaking never read it).
@@ -9950,6 +9992,9 @@ export default {
 // end-of-file export section) — the existing list is untouched, and
 // the two-post fix's change to that list's line stays a clean merge.
 export { reorderFreshestTop, checkPublishFreshness, breakingAgeMin, parseRssItems };
+// F-WAVE F-7 (27 Nov 2026): test-only export for the breaking-picker
+// regression test (test-fwave-f7-f18-2026-11-27.mjs). No runtime behaviour.
+export { pickBreakingItem };
 
 // Audit E5+E6 (2026-11-27): news-leg guards — same separate-statement
 // convention as the radical fix above, so the existing export list

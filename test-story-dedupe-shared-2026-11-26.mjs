@@ -320,12 +320,15 @@ installStub();
 }
 {
   // (11) FAIL CLOSED: a dead dedupe store holds the slot.
+  // F-WAVE F-7 (27 Nov 2026): the `seen` read now fails closed FIRST
+  // ("seen-kv-unavailable") — before the story-events read — so the
+  // pinned reason changed; the hold itself is unchanged.
   const env = failingEnv();
   env.PUBLISHING_ENABLED = "true"; env.DRY_RUN = "false"; env.TEXT_ONLY = "true";
   feedItems = [];
   const r = await pickFreshItem(env, "sports", DATE);
-  check("KV down -> pickFreshItem holds with story-events-unavailable (fail closed)",
-    r.picked === null && r.reason === "story-events-unavailable", JSON.stringify(r));
+  check("KV down -> pickFreshItem holds with seen-kv-unavailable (fail closed)",
+    r.picked === null && r.reason === "seen-kv-unavailable", JSON.stringify(r));
 }
 {
   // (12) POST-TIME BACKSTOP through postPickedItem (Haya single-call
