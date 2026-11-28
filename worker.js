@@ -1256,7 +1256,11 @@ const LLM_SLOT_PROMPT =
   // 2026-11-28 (audit F1+F2+F3): winner/loser direction + event
   // months + transfer windows — the gates enforce these; this only
   // helps the LLM get it right on the first try (and on re-picks).
-  " ولا تنسب نتيجة مباراة إلى الفريق الخاسر: الفائز والخاسر كما في الخبر تماماً. ولا تقل «في <الشهر> الجاري» عن مباراة أو انتقال إلا إذا ذكر الخبر صراحةً أن الحدث وقع في ذلك الشهر؛ والمباراة المستعادة من شهر سابق تبقى في شهرها (مثل «في أكتوبر الماضي»)، والانتقال يبقى في النافذة التي ذكرها الخبر (مثل صيف 2027) ولا يُنسب أبداً إلى الشهر الجاري.";
+  " ولا تنسب نتيجة مباراة إلى الفريق الخاسر: الفائز والخاسر كما في الخبر تماماً. ولا تقل «في <الشهر> الجاري» عن مباراة أو انتقال إلا إذا ذكر الخبر صراحةً أن الحدث وقع في ذلك الشهر؛ والمباراة المستعادة من شهر سابق تبقى في شهرها (مثل «في أكتوبر الماضي»)، والانتقال يبقى في النافذة التي ذكرها الخبر (مثل صيف 2027) ولا يُنسب أبداً إلى الشهر الجاري." +
+  // 2026-11-28 (Sports post 122115253719518080, Al Ahly youth girls):
+  // youth-team age label — the gates enforce it; this only helps the
+  // LLM get it right on the first try (and on re-picks).
+  " وإذا ذكر الخبر «مواليد YYYY» أو «الناشئين/الناشئات» أو «تحت N سنة» فاحفظ العبارة حرفياً في العنوان أو الخلاصة (مثل «فريق الناشئات مواليد 2010») ولا تستبدلها بـ«للسيدات» أو بـ«نسخة عام YYYY»؛ فريق الشباب ليس الفريق الأول ولا فريق السيدات.";
 
 // Haya slot prompt (owner 2026-11-21, Arabic-first headlines): Haya Tech
 // headlines are Arabic first; the English technical term stays in
@@ -1279,7 +1283,10 @@ const LLM_SLOT_PROMPT_HAYA =
   "الخلاصة يجب أن تذكر حقيقة ملموسة من الخبر: اسم شركة أو منتج أو تقنية، ورقم أو تاريخ أو نتيجة — " +
   "فقط إن ذكرها الخبر حرفياً. لا تذكر أي رقم أو تاريخ أو اسم غير موجود حرفياً في الخبر؛ " +
   "إذا لم يذكر الخبر الرقم أو التاريخ فلا تخترعهما، واكتب الخلاصة بدونهما. " +
-  "لا تبدأ بـ «ستستعرض» أو «تشير تقارير» ولا تكتب جملاً عامة بلا أسماء ولا أرقام.";
+  "لا تبدأ بـ «ستستعرض» أو «تشير تقارير» ولا تكتب جملاً عامة بلا أسماء ولا أرقام." +
+  // 2026-11-28 (Sports post 122115253719518080): youth-team age label
+  // — same rule as the news/sports prompts, for any item that carries one.
+  " وإذا ذكر الخبر «مواليد YYYY» أو «الناشئين/الناشئات» فاحفظ العبارة حرفياً ولا تستبدلها بـ«للسيدات» أو بـ«نسخة عام YYYY».";
 
 // Ordered LLM leg table — BEST → WEAKEST, new legs on top, old
 // legs below as the safety net (owner rule 2026-11-07: add on top,
@@ -3698,6 +3705,29 @@ function checkWomensQualifier(headline, body, item) {
   return { ok: false, bad: ["womens-qualifier"] };
 }
 
+// Youth-team age label (fix 2026-11-28, Sports post 122115253719518080):
+// the breaking writer turned Al Ahly's 2010-born YOUTH girls team
+// (فريق الناشئات مواليد 2010) into "فريق السيدات لنسخة عام 2010" —
+// a youth-team win posted as a senior women's team win. The source
+// carried the label ("مواليد 2010"); the draft dropped it and
+// substituted "للسيدات" + "نسخة عام". Two failures, one gate:
+// (a) the draft says "نسخة عام" while the source says "مواليد" —
+// the edition-for-birth-year substitution seen live; (b) the draft
+// keeps no youth label at all while the source names one. Grade C
+// (re-pick, never repair): a repair preserves wording literally and
+// cannot restore a dropped label. Fail open when the source names
+// no youth label.
+const YOUTH_LABEL_SRC_RE = /مواليد\s*\d{4}|الناشئين|الناشئات|تحت\s*\d+|U\s?1[79]|U\s?2[013]/;
+const YOUTH_LABEL_DRAFT_RE = /مواليد\s*\d{4}|الناشئين|الناشئات|الشباب|تحت\s*\d+|U\s?1[79]|U\s?2[013]/;
+function checkYouthLabel(headline, body, item) {
+  const src = (item?.title || "") + "\n" + slotSourceText(item || {});
+  if (!YOUTH_LABEL_SRC_RE.test(src)) return { ok: true };
+  const text = (headline || "") + " " + (body || "");
+  if (/نسخة عام/.test(text) && /مواليد/.test(src)) return { ok: false, bad: ["youth-label:edition-for-birth-year"] };
+  if (!YOUTH_LABEL_DRAFT_RE.test(text)) return { ok: false, bad: ["youth-label:dropped"] };
+  return { ok: true };
+}
+
 // Stale-roundup contradiction (fix 2026-11-25, Sports post
 // 122114160069518080): the post reported Deniz Gül's 77' goal for
 // Galatasaray AND, in the same post, that a goalless draw
@@ -4846,6 +4876,12 @@ function checkWriterMeaning(headline, body, item, nowMs) {
   if (!nt.ok) return { ok: false, reason: "national-team-country", bad: nt.bad };
   const wq = checkWomensQualifier(headline, body, item);
   if (!wq.ok) return { ok: false, reason: "womens-qualifier", bad: wq.bad };
+  // 2026-11-28 (Sports post 122115253719518080, Al Ahly youth girls):
+  // a youth-team age label the draft dropped or turned into an
+  // edition ("نسخة عام 2010" for "مواليد 2010"). Grade C (re-pick,
+  // never repair) like the other meaning gates.
+  const yl = checkYouthLabel(headline, body, item);
+  if (!yl.ok) return { ok: false, reason: "youth-label", bad: yl.bad };
   const gc = checkGoallessContradiction(headline, body, item);
   if (!gc.ok) return { ok: false, reason: "goalless-contradiction", bad: gc.bad };
   const ap = checkAppointmentRecency(headline, body, item);
@@ -4930,7 +4966,12 @@ const LLM_REPAIR_PROMPT =
   // verb would survive it unless the prompt restates the rule.
   " وإذا كان الخبر عن استعادة لقب، حافظ على «تستعيد» أو «أُعيد اللقب إلى» — ولا تكتب «تُعيد» أو «يعيد» أو «أعاد» عن الطرف الذي استعاد اللقب. ولا تكتب عن مباراة انتهت بصيغة المستقبل." +
   // 2026-11-25: keep the new rules through a repair too.
-  " وإذا كان الخبر عن منتخب وطني فاذكر اسم بلده صراحةً ولا تكتب «المنتخب الوطني» وحده إلا للمنتخب الجزائري. وإذا كان الخبر عن منافسة نسائية فاذكر «للسيدات» صراحةً. ولا تخلط التعادل السلبي القديم مع هدف أحدث في نفس المباراة.";
+  " وإذا كان الخبر عن منتخب وطني فاذكر اسم بلده صراحةً ولا تكتب «المنتخب الوطني» وحده إلا للمنتخب الجزائري. وإذا كان الخبر عن منافسة نسائية فاذكر «للسيدات» صراحةً. ولا تخلط التعادل السلبي القديم مع هدف أحدث في نفس المباراة." +
+  // 2026-11-28 (Sports post 122115253719518080): keep the youth-team
+  // age label through a repair too — the repair preserves wording
+  // literally, so a dropped label would survive it unless the prompt
+  // restates the rule.
+  " وإذا كان الخبر عن فريق شباب/ناشئين فحافظ على عبارة «مواليد YYYY» أو «الناشئين/الناشئات» حرفياً ولا تستبدلها بـ«للسيدات» أو بـ«نسخة عام YYYY».";
 const SLOT_LADDER_DEADLINE_MS = 60000; // whole-slot LLM deadline, from ladder start
 const SLOT_LADDER_MAX_PICKS = 3; // 1 pick + 2 re-picks
 const SLOT_LADDER_MAX_REPAIRS = 2; // max repair attempts per slot
@@ -9206,6 +9247,10 @@ const LLM_SYSTEM_PROMPT_SPORTS =
   // (13) bare month + technical terms — the breaking path gates the
   // term (checkBreakingText); the prompt is the first-try help.
   "(13) الزمن والمصطلحات: إذا ذكرت شهراً بلا يوم فليكن شهر النشر الحالي أو الشهر الذي قبله فقط؛ ولا تكتب «نصف طائرة» إلا إذا ذكر النص صراحةً أنها نصف طائرة (half-volley) — والتسديدة الطائرة الكاملة هي «تسديدة طائرة». " +
+  // 2026-11-28 (Sports post 122115253719518080, Al Ahly youth girls):
+  // (14) youth-team age label — the breaking path gates it
+  // (checkBreakingText); the prompt is the first-try help.
+  "(14) فريق الشباب/الناشئين: إذا ذكر النص «مواليد YYYY» أو «الناشئين/الناشئات» أو «تحت N سنة» فاحفظ العبارة حرفياً (مثل «فريق الناشئات مواليد 2010») ولا تستبدلها بـ«للسيدات» أو بـ«نسخة عام YYYY»؛ فريق الشباب ليس الفريق الأول ولا فريق السيدات. " +
   "لا عنوان ولا مقدمة ولا روابط. اكتب نص المنشور كاملاً — سيُنشر كما كتبته، دون عنوان المصدر. " +
   "لا تذكر إسرائيل أو الإمارات، ولا أي عملة من هذه: ILS AED.";
 
@@ -11188,4 +11233,4 @@ export { checkAwardNames, checkDuplicatedWords, checkDevelopingStoryFreshness, s
 // F2 test surface (2026-11-21): named exports for the node test harness
 // (test-f2-arabic-ladder.mjs) only. The Worker entrypoint is the default
 // export above; these add no runtime behaviour.
-export { diagnoseSlotLlm, gradeSlotDiag, parseSlotLlm, validArabicText, arabicRatio, repairLegs, repairSlotLlm, slotLadder, postPickedItem, runSlot, pickFreshItem, searchKeenable, searchSerper, parseSerperDate, searchYoucom, parseYoucomSSE, mapYoucomResults, callLLM, llmLegs, loadBreakers, LLM_SLOT_PROMPT, LLM_REPAIR_PROMPT, LLM_SYSTEM_PROMPT_SPORTS, SLOT_LADDER_DEADLINE_MS, scoreSlotItem, hasConcreteFact, fnv1a, guardianArticlePhotoFromHtml, fetchGuardianArticlePhoto, upgradeGuardianPhotos, isGuardianItem, checkSlotFacts, checkRestorationVerbs, checkRestorationContext, checkStaleFraming, checkWriterMeaning, isRestorationStory, isDecisionRestoration, normArTokens, slotSourceText, checkArabicTypos, extractMatchKey, extractMatchTeams, isMatchStory, loadPostedMatches, savePostedMatches, normArKey, normLatin, stripArTeamPrefix, arTeamTokens, canonicalizeArNames, checkGenderAgreement, finalizeSlotText, isWomensStory, AR_NAME_FIXES, extractScorerClaims, applyClaimVerdicts, crosscheckBreakingScorers, tokenOverlap, eventMatchesTitle, readBreakingEvents, readBreakingEventsWindow, recordBreakingEvent, claimBreakingEvent, prevAlgiersDate, breakingLatinTeams, fmFindMatch, fmScorerCounts, fmTeamKey, arNameSkeleton, latinNameSkeleton, scorerNamesMatch, foreignScriptLetters, checkScriptPurity, correctNearMissTeamNames, editDistIsOne, checkNationalTeamCountry, detectSourceCountries, checkWomensQualifier, checkGoallessContradiction, checkPointsDeduction, checkBreakingText, checkLiveMatchFacts, extractScoreClaims, wordedScoreIn, liveGoalsCount, goalCountClaimIn, fmFindMatchEntry, fmHalfTimeScore, checkBareMonths, checkResultDirection, checkEventDate, checkTransferWindow, checkCurrentScoresFreshness, checkCurrentSituationCoverage, checkTechnicalTermGrounding, checkResultHasScore, checkAppointmentRecency, scoreFraming, writerUserMessage, arToLatinTeamMap, isRoundupDraft, extractStoryIdentity, storyClasses, storyEntity, extractStoryTeams, storySubject, latinTeamTokens, storyEventMatches, isLiveStoryEvent, storyEventAgeMs, readStoryEvents, readStoryEventsStrict, readStoryEventsWindow, readStoryEventsWindowStrict, readStoryEventsForPick, recordStoryEvent, claimStoryEvent, storyEventsKey, STORY_EVENT_MAX_AGE_MS, STORY_EVENTS_MAX };
+export { diagnoseSlotLlm, gradeSlotDiag, parseSlotLlm, validArabicText, arabicRatio, repairLegs, repairSlotLlm, slotLadder, postPickedItem, runSlot, pickFreshItem, searchKeenable, searchSerper, parseSerperDate, searchYoucom, parseYoucomSSE, mapYoucomResults, callLLM, llmLegs, loadBreakers, LLM_SLOT_PROMPT, LLM_SLOT_PROMPT_HAYA, LLM_REPAIR_PROMPT, LLM_SYSTEM_PROMPT_SPORTS, SLOT_LADDER_DEADLINE_MS, scoreSlotItem, hasConcreteFact, fnv1a, guardianArticlePhotoFromHtml, fetchGuardianArticlePhoto, upgradeGuardianPhotos, isGuardianItem, checkSlotFacts, checkRestorationVerbs, checkRestorationContext, checkStaleFraming, checkWriterMeaning, isRestorationStory, isDecisionRestoration, normArTokens, slotSourceText, checkArabicTypos, extractMatchKey, extractMatchTeams, isMatchStory, loadPostedMatches, savePostedMatches, normArKey, normLatin, stripArTeamPrefix, arTeamTokens, canonicalizeArNames, checkGenderAgreement, finalizeSlotText, isWomensStory, AR_NAME_FIXES, extractScorerClaims, applyClaimVerdicts, crosscheckBreakingScorers, tokenOverlap, eventMatchesTitle, readBreakingEvents, readBreakingEventsWindow, recordBreakingEvent, claimBreakingEvent, prevAlgiersDate, breakingLatinTeams, fmFindMatch, fmScorerCounts, fmTeamKey, arNameSkeleton, latinNameSkeleton, scorerNamesMatch, foreignScriptLetters, checkScriptPurity, correctNearMissTeamNames, editDistIsOne, checkNationalTeamCountry, detectSourceCountries, checkWomensQualifier, checkYouthLabel, checkGoallessContradiction, checkPointsDeduction, checkBreakingText, checkLiveMatchFacts, extractScoreClaims, wordedScoreIn, liveGoalsCount, goalCountClaimIn, fmFindMatchEntry, fmHalfTimeScore, checkBareMonths, checkResultDirection, checkEventDate, checkTransferWindow, checkCurrentScoresFreshness, checkCurrentSituationCoverage, checkTechnicalTermGrounding, checkResultHasScore, checkAppointmentRecency, scoreFraming, writerUserMessage, arToLatinTeamMap, isRoundupDraft, extractStoryIdentity, storyClasses, storyEntity, extractStoryTeams, storySubject, latinTeamTokens, storyEventMatches, isLiveStoryEvent, storyEventAgeMs, readStoryEvents, readStoryEventsStrict, readStoryEventsWindow, readStoryEventsWindowStrict, readStoryEventsForPick, recordStoryEvent, claimStoryEvent, storyEventsKey, STORY_EVENT_MAX_AGE_MS, STORY_EVENTS_MAX };
