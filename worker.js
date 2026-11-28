@@ -1245,7 +1245,14 @@ const LLM_SLOT_PROMPT =
   // post blended UEFA expert picks with ratings picks under a "حسب
   // التقييمات" label. The gates enforce this; the hint only helps
   // the LLM get it right on the first try.
-  " وإذا كانت القائمة تشكيلة أسبوع فانسخ تشكيلة مصدر واحد فقط حرفياً كما هي، ولا تخلط لاعبين من قائمتين مختلفتين، ولا تضف لاعباً أو تحذف لاعباً منها. وإذا ذكرت «الأعلى تقييماً» فاذكر مصدر التقييم والقيمة كما هي في المصدر.";
+  " وإذا كانت القائمة تشكيلة أسبوع فانسخ تشكيلة مصدر واحد فقط حرفياً كما هي، ولا تخلط لاعبين من قائمتين مختلفتين، ولا تضف لاعباً أو تحذف لاعباً منها. وإذا ذكرت «الأعلى تقييماً» فاذكر مصدر التقييم والقيمة كما هي في المصدر."+
+  // 2026-11-28 (audit F4+F8): causality + specificity — the gates
+  // enforce these; this only helps the LLM get it right on the first
+  // try. Never attribute a cause the source does not state (بسبب/
+  // نتيجة/أدى إلى), never name a body part the source does not name
+  // (الفخذ/الركبة/الكاحل...), and state a match minute exactly as
+  // the source states it (الدقيقة 14 تعني 14 لا 15).
+  " ولا تنسب سبباً لم يذكره الخبر صراحةً (بسبب، نتيجة، أدى إلى)، ولا تحدد جزءاً من الجسم لم يذكره الخبر (الفخذ، الركبة، الكاحل)، واذكر الدقيقة كما ذكرها الخبر حرفياً.";
 
 // Haya slot prompt (owner 2026-11-21, Arabic-first headlines): Haya Tech
 // headlines are Arabic first; the English technical term stays in
@@ -2550,6 +2557,8 @@ function gradeSlotDiag(diag) {
   if (r === "name-spelling") return "C"; // 2026-11-28 (audit F6): wrong spelling of a canonical name — re-pick, never repair
   if (r === "award-xi-mismatch") return "C"; // 2026-11-28 (audit F5): draft XI != the single source XI (omission/addition — a blend) — re-pick, never repair
   if (r === "award-toprated") return "C"; // 2026-11-28 (audit F5): top-rated claim with no source, wrong value, or a tie presented as sole-top — re-pick, never repair
+  if (r === "causal-reversed") return "C"; // 2026-11-28 (audit F4): causal claim reversed vs the source ("reduced to 7 due to injuries" for a team that STARTED with 7) — re-pick, never repair
+  if (r === "causal-unsupported") return "C"; // 2026-11-28 (audit F4): concrete cause the source never states — re-pick, never repair
   if (r === "womens-qualifier") return "C"; // 2026-11-25: women's story without "للسيدات" — re-pick, never repair
   if (r === "stale-current-scores") return "C"; // 2026-11-25: "current results" from a >15-min-old source — re-pick, never repair
   if (r === "headline-body-current") return "C"; // 2026-11-25: headline promises the present, body is history only — re-pick, never repair
@@ -2581,6 +2590,14 @@ function gradeSlotDiag(diag) {
 //   the snippet contains a "3-0" — the margin sense is not checked).
 //   A fail is Grade C in the ladder: re-pick, never repair (the repair
 //   prompt keeps numbers literally, so it would preserve the invention).
+//   2026-11-28 (audit F4): the "appears ANYWHERE" rule above let a
+//   MINUTE hide behind a different sense of the same number ("بعد 15
+//   دقيقة" passed because the source contains "Round 15"). Minute
+//   claims are now sense-checked separately by checkMatchMinute below:
+//   a draft minute must appear in the source in a minute context
+//   ("14th minute", "after 14 minutes", "الدقيقة 14"), never just as
+//   a round number. Other numbers keep the anywhere rule (documented
+//   residual: a margin can still hide behind a score).
 const AR_WORD_NUMS = {
   "واحد": 1, "واحدة": 1, "اثنان": 2, "اثنين": 2, "اثنتان": 2,
   "ثلاثة": 3, "ثلاث": 3, "أربعة": 4, "أربع": 4, "خمسة": 5, "خمس": 5,
@@ -2800,6 +2817,10 @@ function checkSlotFacts(headline, body, item) {
   if (!pd.ok) bad.push(...pd.bad);
   const tt = checkTechnicalTermGrounding(headline, body, item); // 2026-11-25 (post 122114354751518080): "نصف طائرة" for a full volley — narrow grounding check, same pattern as AR_TYPO_DENY
   if (!tt.ok) bad.push(...tt.bad);
+  const bp = checkBodyPartGrounding(headline, body, item); // 2026-11-28 (audit F8, post 122114868171518080): "إصابة في الفخذ" — every live source says only "muscle injury in his right leg"; a specific body part the source never names is invented specificity
+  if (!bp.ok) bad.push(...bp.bad);
+  const mm = checkMatchMinute(headline, body, item); // 2026-11-28 (audit F4, post 122115029925518080): "بعد 15 دقيقة" for a match ended in the 14th minute — the bare number check passed it because the source also contains "Round 15"; a minute claim must be grounded in a MINUTE context, not just any number in the source
+  if (!mm.ok) bad.push(...mm.bad);
   const pairs = scorePairsIn(out);
   const dates = dateMentionsIn(out);
   const covered = [...pairs, ...dates].map((x) => [x.start, x.end]);
@@ -3671,6 +3692,170 @@ function checkTechnicalTermGrounding(headline, body, item) {
   return { ok: false, bad: ["term:نصف-طائرة"] };
 }
 
+// --- Audit F4+F8 (28 Nov 2026, sports morning audit) -----------------
+// F8 — the summariser over-specifies: Atlético's club statement says
+// only "muscle injury in his right leg", the post wrote "إصابة في
+// الفخذ" (thigh). F4 — the summariser reverses causality AND picks
+// the minority minute: Karbalaa STARTED with 7 players (financial
+// crisis); the injury cut them 7 -> 6; the post wrote "تقلص إلى 7
+// لاعبين نتيجة الإصابات" and "بعد 15 دقيقة" for the 14th minute.
+// Root cause, proven by reproduction on main ae1237e (both live
+// drafts pass checkSlotFacts AND checkWriterMeaning): (a) no gate
+// inspects RELATIONS between grounded facts — 7 and 15 both appear
+// in the source (7 = "started with seven", 15 = "Round 15"), so the
+// bag-of-numbers check passes a reversed causal claim; (b) the prompt
+// rule "mention a number/date/name only if literally in the source"
+// covers numbers/dates/names, NOT body parts or causal links; (c)
+// "الفخذ" is not a number, so no numeric gate can ever see it.
+// The three checks below close exactly those holes. All are pure
+// functions; the body-part + minute checks run in checkSlotFacts
+// (fact-check path: Grade C ladder, skip News/Haya, skip breaking)
+// and the causality check runs in checkWriterMeaning (ladder +
+// News/Haya + breaking via checkBreakingText).
+
+// Body-part normalisation for this section: hamza + alef folded,
+// ة -> ه, ى -> ي, tashkeel stripped (ص stays ص, so stems below are
+// written with ص: "اصاب", not "اساب").
+const bpNorm = (s) => String(s || "").replace(/[\u064B-\u0652\u0670\u0640]/g, "").replace(/[أإآٱ]/g, "ا").replace(/ة/g, "ه").replace(/ى/g, "ي");
+// Specific body parts the writer may name ONLY when the source names
+// them (Arabic surface stem, English equivalents). DELIBERATELY
+// EXCLUDED as too ambiguous: الظهر (also "noon"), القدم (also the
+// verb "presented"), الرأس ("رأس الحربة" = the striker, not a head
+// injury), الساق/الرجل (generic "leg" — a source "right leg" grounds
+// them, so they are not over-specification). A term is checked only
+// inside an injury clause (same clause carries إصابة/ألم/كسر/تمزق/
+// التواء/جراحة/عملية/علاج/تعاف/غياب) — "ركبة" in a non-injury clause
+// is fail-open.
+const BODY_PARTS = [
+  { key: "thigh", ar: ["فخذ"], en: ["thigh"] },
+  { key: "knee", ar: ["ركب"], en: ["knee"] },
+  { key: "ankle", ar: ["كاحل"], en: ["ankle"] },
+  { key: "shoulder", ar: ["كتف"], en: ["shoulder"] },
+  { key: "hamstring", ar: ["العضله الخلفيه", "عضله خلفيه"], en: ["hamstring"] },
+  { key: "cruciate", ar: ["صليبي"], en: ["cruciate", "acl"] },
+  { key: "wrist", ar: ["رسغ"], en: ["wrist"] },
+  { key: "elbow", ar: ["مرفق"], en: ["elbow"] },
+  { key: "arm", ar: ["ذراع"], en: ["arm"] },
+];
+const INJURY_MARKER_STEMS = ["اصاب", "اصيب", "مصاب", "الم", "كسر", "تمزق", "التواء", "جراح", "عملي", "علاج", "تعاف", "غياب"];
+// Token-based, like causeTokenMatches: a 3-letter stem ("الم", "كسر")
+// must match a whole token (or its ending — "انكسر", "تألم"), never a
+// substring — "المقبلة"/"المباراة"/"المدرب" all contain "الم" and must
+// NOT mark a clause as an injury clause.
+function clauseHasInjuryMarker(clause) {
+  const toks = [...String(clause || "").matchAll(/[\u0600-\u06FF]+/g)].map((m) => bpNorm(stripArPrefix(m[0])));
+  for (const t of toks) {
+    for (const stem of INJURY_MARKER_STEMS) {
+      if (stem.length <= 3 ? (t === stem || t.endsWith(stem)) : t.startsWith(stem)) return true;
+    }
+  }
+  return false;
+}
+function checkBodyPartGrounding(headline, body, item) {
+  const draft = bpNorm((headline || "") + "\n" + (body || ""));
+  const clauses = draft.split(/[.!؟؛،\n]+/).map((s) => s.trim()).filter(Boolean);
+  if (!clauses.some((c) => clauseHasInjuryMarker(c))) return { ok: true };
+  const srcAr = bpNorm((item?.title || "") + "\n" + slotSourceText(item || {}));
+  const srcEn = ((item?.title || "") + " " + slotSourceText(item || {})).toLowerCase();
+  const srcEnWords = new Set(srcEn.split(/[^a-z]+/).filter(Boolean));
+  for (const cl of clauses) {
+    if (!clauseHasInjuryMarker(cl)) continue;
+    for (const part of BODY_PARTS) {
+      if (!part.ar.some((stem) => cl.includes(stem))) continue;
+      const groundedAr = part.ar.some((stem) => srcAr.includes(stem));
+      const groundedEn = part.en.some((e) => srcEnWords.has(e));
+      if (!groundedAr && !groundedEn) return { ok: false, bad: ["bodypart:" + part.key] };
+    }
+  }
+  return { ok: true };
+}
+
+// Match-minute grounding. The bare number check in checkSlotFacts
+// treats numbers as a bag: "بعد 15 دقيقة" passed because the source
+// contains "Round 15". A minute claim ("بعد N دقيقة", "في الدقيقة N")
+// must appear in the source IN A MINUTE CONTEXT: English "Nth
+// minute" / "after N minutes" / "N minutes" / "N'" / word ordinals,
+// Arabic "الدقيقة N" / "بعد N دقيقة" (digits or words, masculine and
+// feminine ordinals — "الخامسة عشرة" was invisible to wordNumsIn).
+// Fail-closed where the source states no minute at all: a minute the
+// source never states is unverified precision. Known limits: a source
+// stating the minute only as "Mbule (5)" (bare parenthesis, no ')
+// does not ground "الدقيقة 5"; "بعد 15 دقيقة من الشوط الثاني" (15
+// into the second half = the 60th minute) is read as minute 15.
+const MINUTE_WORD_EXTRA = {
+  "الأولى": 1, "الثانية": 2, "الثالثة": 3, "الرابعة": 4, "الخامسة": 5,
+  "السادسة": 6, "السابعة": 7, "الثامنة": 8, "التاسعة": 9, "العاشرة": 10,
+  "الحادية عشرة": 11, "الثانية عشرة": 12, "الثالثة عشرة": 13,
+  "الرابعة عشرة": 14, "الخامسة عشرة": 15, "السادسة عشرة": 16,
+  "السابعة عشرة": 17, "الثامنة عشرة": 18, "التاسعة عشرة": 19,
+  "خمس عشرة": 15, "أربع عشرة": 14, "ثلاث عشرة": 13, "ست عشرة": 16,
+  "سبع عشرة": 17, "ثماني عشرة": 18, "تسع عشرة": 19,
+  "إحدى عشرة": 11, "اثنتا عشرة": 12,
+  "الأول": 1, "الثاني": 2, "الثالث": 3, "الرابع": 4, "الخامس": 5,
+  "السادس": 6, "السابع": 7, "الثامن": 8, "التاسع": 9, "العاشر": 10,
+  "الحادي عشر": 11, "الثاني عشر": 12, "الثالث عشر": 13,
+  "الرابع عشر": 14, "الخامس عشر": 15,
+};
+let _minuteWordMap = null;
+function minuteWordMap() {
+  if (_minuteWordMap) return _minuteWordMap;
+  const m = new Map();
+  for (const [k, v] of Object.entries(AR_WORD_NUMS)) m.set(normTemporalAr(k), v);
+  for (const [k, v] of Object.entries(MINUTE_WORD_EXTRA)) m.set(normTemporalAr(k), v);
+  // "الخامسة عشرة" must also match after the regex's optional ال
+  // has eaten it: store the ال-less form too.
+  for (const [k, v] of [...m.entries()]) if (k.startsWith("ال")) m.set(k.slice(2), v);
+  _minuteWordMap = m;
+  return m;
+}
+function minuteWordsAlt() {
+  return [...minuteWordMap().keys()].sort((a, b) => b.length - a.length).join("|");
+}
+function extractDraftMinutes(text) {
+  const t = normDigitsStr(normTemporalAr(text || ""));
+  const words = minuteWordsAlt();
+  const out = [];
+  const num = (tok) => /^\d+$/.test(tok) ? +tok : minuteWordMap().get(tok);
+  const re1 = new RegExp(`بعد\\s+(\\d+|${words})\\s+دقيق[ةه]`, "g");
+  const re2 = new RegExp(`الدقيق[ةه]\\s+(?:ال)?(\\d+|${words})`, "g");
+  let m;
+  while ((m = re1.exec(t))) { const n = num(m[1]); if (n !== undefined) out.push(n); }
+  while ((m = re2.exec(t))) { const n = num(m[1]); if (n !== undefined) out.push(n); }
+  return out;
+}
+function extractSourceMinutes(text) {
+  const s = normDigitsStr(text || "");
+  const set = new Set();
+  const low = s.toLowerCase();
+  let m;
+  // NOTE: each regex MUST be stored in a const before the loop — an
+  // inline literal in the while condition re-creates the regex on
+  // every iteration, exec restarts at index 0 and the loop never ends
+  // (caught by the first post-patch run hanging, 28 Nov 2026).
+  const reOrd = /(\d+)(?:st|nd|rd|th)\s+minute/g;
+  while ((m = reOrd.exec(low))) set.add(+m[1]);
+  const reMin = /(\d+)\s+minutes?\b/g;
+  while ((m = reMin.exec(low))) set.add(+m[1]);
+  const reApos = /(\d+)'/g;
+  while ((m = reApos.exec(low))) set.add(+m[1]);
+  const reStop = /(\d+)\s*\+\s*\d+/g;
+  while ((m = reStop.exec(low))) set.add(+m[1]); // stoppage-time base: "90+1" -> 90
+  const enWords = Object.keys(EN_WORD_NUMS).sort((a, b) => b.length - a.length).join("|");
+  const reEn = new RegExp(`\\b(${enWords})\\s+minutes?\\b`, "g");
+  while ((m = reEn.exec(low))) set.add(EN_WORD_NUMS[m[1]]);
+  for (const n of extractDraftMinutes(s)) set.add(n); // Arabic minute contexts in the source
+  return set;
+}
+function checkMatchMinute(headline, body, item) {
+  const draft = extractDraftMinutes((headline || "") + " " + (body || ""));
+  if (draft.length === 0) return { ok: true };
+  const srcMin = extractSourceMinutes((item?.title || "") + "\n" + slotSourceText(item || {}));
+  for (const n of draft) {
+    if (!srcMin.has(n)) return { ok: false, bad: ["minute:" + n] };
+  }
+  return { ok: true };
+}
+
 // Appointment-recency (fix 2026-11-26, breaking post
 // 122114555685518080): Al-Ahly's official-site STAFF PAGE (a standing
 // page, Mosimane era 2020-2022) was surfaced fresh by Google News;
@@ -4392,6 +4577,121 @@ function checkDevelopingStoryFreshness(picked, candidates, nowMs, maxAgeMin = 24
   }
   return { ok: true };
 }
+// Causality guard (audit F4, post 122115029925518080): the draft wrote
+// "تقلص إلى 7 لاعبين فقط نتيجة الإصابات" — but Karbalaa STARTED with
+// 7 players (financial crisis); the injury cut them 7 -> 6. The
+// bag-of-numbers check cannot see this: 7 and "injuries" both appear
+// in the source, only the DIRECTION of the causal link is wrong.
+// (a) Reversed-count causality: a draft clause claiming a team was
+// "reduced to N players" under a causal marker (بسبب/نتيجة/أدى إلى/...)
+// while the source states the team STARTED with N players is a
+// reversal — the team never had more than N to be reduced from.
+// The marker must sit in the same clause or the next one, so a
+// roundup sentence about another match cannot trip it. (b) Unsupported
+// concrete cause: a causal claim naming a CONCRETE cause (injury, red
+// card, financial crisis, rain, suspension, illness, absence, crowd
+// trouble, referee decision, weather, technical fault) must have that
+// cause grounded in the source (Arabic stem or English equivalent).
+// Vague causes ("بسبب تألقه", "بسبب الأداء") carry no lexicon concept
+// and are fail-open — they cannot be verified deterministically and a
+// refusal would cost good posts. Grade C (re-pick, never repair).
+const CAUSAL_MARKER_RE = /(بسبب|نتيجة|ادي الي|ادت الي|مما ادي|تسبب|جراء)/;
+const CAUSE_LEXICON = [
+  { key: "injury", ar: ["اصاب", "اصيب", "مصاب"], en: ["injur"] },
+  { key: "financial-crisis", ar: ["ازمه", "ماليه"], en: ["financial", "crisis"] },
+  { key: "red-card", ar: ["طرد"], en: ["red", "sent", "dismiss"] },
+  { key: "rain", ar: ["امطار"], en: ["rain"] },
+  { key: "suspension", ar: ["ايقاف"], en: ["suspens", "ban"] },
+  { key: "illness", ar: ["مرض"], en: ["ill", "sick"] },
+  { key: "absence", ar: ["غياب"], en: ["absen", "missing", "unavailable"] },
+  { key: "crowd-trouble", ar: ["شغب"], en: ["violence", "trouble", "clash"] },
+  { key: "referee-decision", ar: ["قرار", "حكم"], en: ["decision", "referee"] },
+  { key: "weather", ar: ["طقس"], en: ["weather"] },
+  { key: "technical-fault", ar: ["عطل"], en: ["fault", "failure"] },
+];
+function causeTokenMatches(tok, stems) {
+  const t = bpNorm(stripArPrefix(tok));
+  for (const stem of stems) {
+    if (stem.length <= 3 ? t.includes(stem) : t.startsWith(stem)) return true;
+  }
+  return false;
+}
+function causeEnMatches(word, stems) {
+  const w = String(word || "").toLowerCase();
+  for (const stem of stems) {
+    if (stem.length >= 4 ? w.startsWith(stem) : w === stem) return true;
+  }
+  return false;
+}
+function parseNumToken(tok) {
+  if (/^\d+$/.test(tok)) return +tok;
+  const a = AR_WORD_NUMS[normTemporalAr(tok)];
+  if (a !== undefined) return a;
+  const e = EN_WORD_NUMS[String(tok).toLowerCase()];
+  return e !== undefined ? e : null;
+}
+function extractStartedWithPlayers(srcText) {
+  const s = String(srcText || "");
+  const low = s.toLowerCase();
+  const enAlt = Object.keys(EN_WORD_NUMS).sort((a, b) => b.length - a.length).join("|");
+  const enRes = [
+    new RegExp(`start(?:ed|s|ing)?\\s+(?:the\\s+)?(?:game|match)?\\s*with\\s+(?:only\\s+|just\\s+)?(\\d+|${enAlt})\\s+players?`),
+    new RegExp(`took to the field with\\s+(?:only\\s+|just\\s+)?(\\d+|${enAlt})\\s+players?`),
+    new RegExp(`began\\s+(?:the\\s+)?(?:game|match)?\\s*with\\s+(?:only\\s+|just\\s+)?(\\d+|${enAlt})\\s+players?`),
+    new RegExp(`fielded\\s+(?:only\\s+|just\\s+)?(\\d+|${enAlt})\\s+players?`),
+    new RegExp(`lined up with\\s+(?:only\\s+|just\\s+)?(\\d+|${enAlt})\\s+players?`),
+  ];
+  for (const re of enRes) {
+    const m = low.match(re);
+    if (m) { const n = parseNumToken(m[1]); if (n !== null) return n; }
+  }
+  const t = normTemporalAr(s);
+  const arAlt = [...minuteWordMap().keys()].sort((a, b) => b.length - a.length).join("|");
+  const arRes = [
+    new RegExp(`بدا(?:ت|وا)?\\s+(?:\\S+\\s+){0,3}ب\\s+(?:فقط\\s+)?(\\d+|${arAlt})\\s+لاعب`),
+    new RegExp(`دخل(?:ت)?\\s+(?:\\S+\\s+){0,3}ب\\s+(?:فقط\\s+)?(\\d+|${arAlt})\\s+لاعب`),
+  ];
+  for (const re of arRes) {
+    const m = t.match(re);
+    if (m) { const n = parseNumToken(m[1]); if (n !== null) return n; }
+  }
+  return null;
+}
+function checkCausalClaims(headline, body, item) {
+  const draft = normTemporalAr((headline || "") + " " + (body || ""));
+  const clauses = draft.split(/[.!؟؛،\n]+/).map((s) => s.trim()).filter(Boolean);
+  const srcText = (item?.title || "") + "\n" + slotSourceText(item || {});
+  // (a) Reversed-count causality.
+  const started = extractStartedWithPlayers(srcText);
+  if (started !== null) {
+    const arAlt = [...minuteWordMap().keys()].sort((a, b) => b.length - a.length).join("|");
+    const reducedRe = new RegExp(`(تقلص|انخفض|تراجع|نقص|هبط|بقي|تبقي|اصبح)\\s+(?:الي\\s+)?(?:فقط\\s+)?(\\d+|${arAlt})\\s+لاعب`);
+    for (let i = 0; i < clauses.length; i++) {
+      const m = clauses[i].match(reducedRe);
+      if (!m) continue;
+      const n = parseNumToken(m[2]);
+      if (n === null || n !== started) continue;
+      const window = clauses[i] + " " + (clauses[i + 1] || "");
+      if (CAUSAL_MARKER_RE.test(window)) return { ok: false, reason: "causal-reversed", bad: ["causal:reversed-to-" + n] };
+    }
+  }
+  // (b) Unsupported concrete cause.
+  const srcArToks = [...bpNorm(srcText).matchAll(/[\u0600-\u06FF]+/g)].map((m) => m[0]);
+  const srcEnToks = srcText.toLowerCase().split(/[^a-z]+/).filter(Boolean);
+  for (const cl of clauses) {
+    const mi = cl.search(CAUSAL_MARKER_RE);
+    if (mi === -1) continue;
+    const causeToks = cl.slice(mi).split(/[^\u0600-\u06FFa-z]+/).filter(Boolean).slice(0, 8);
+    for (const concept of CAUSE_LEXICON) {
+      if (!causeToks.some((t) => causeTokenMatches(t, concept.ar))) continue;
+      const groundedAr = srcArToks.some((t) => causeTokenMatches(t, concept.ar));
+      const groundedEn = srcEnToks.some((w) => causeEnMatches(w, concept.en));
+      if (!groundedAr && !groundedEn) return { ok: false, reason: "causal-unsupported", bad: ["causal:unsupported-" + concept.key] };
+    }
+  }
+  return { ok: true };
+}
+
 // One call for the ladder: restoration verb, then (on a DECISION-based
 // restoration story) the why-context, then national-team country,
 // women's qualifier, goalless contradiction, appointment recency,
@@ -4401,7 +4701,8 @@ function checkDevelopingStoryFreshness(picked, candidates, nowMs, maxAgeMin = 24
 // | restoration-context | national-team-country | womens-qualifier |
 // goalless-contradiction | appointment-unverified | award-nameless |
 // award-count | award-unlabelled | award-list-mix | award-xi-mismatch |
-// award-toprated | renewal-nameless | appointment-nameless | name-spelling | stale-framing |
+// award-toprated | renewal-nameless | appointment-nameless | name-spelling | causal-reversed |
+// causal-unsupported | stale-framing |
 // stale-current-scores | headline-body-current. Pure function — the
 // ladder logs.
 function checkWriterMeaning(headline, body, item, nowMs) {
@@ -4437,6 +4738,12 @@ function checkWriterMeaning(headline, body, item, nowMs) {
   if (!ns.ok) return { ok: false, reason: ns.reason, bad: ns.bad };
   const np = checkNamedPersonRequired(headline, body, item);
   if (!np.ok) return { ok: false, reason: np.reason, bad: np.bad };
+  // 2026-11-28 (audit F4): a causal claim whose direction the source
+  // contradicts ("reduced to 7 due to injuries" for a team that
+  // STARTED with 7), or a concrete cause the source never states.
+  // Grade C (re-pick, never repair) like the other meaning gates.
+  const ca = checkCausalClaims(headline, body, item);
+  if (!ca.ok) return { ok: false, reason: ca.reason, bad: ca.bad };
   const sf = checkStaleFraming(headline, body, item);
   if (!sf.ok) return { ok: false, reason: "stale-framing", bad: sf.bad };
   const cs = checkCurrentScoresFreshness(headline, body, item, nowMs);
@@ -10449,7 +10756,7 @@ export { pickBreakingItem };
 // Audit E5+E6 (2026-11-27): news-leg guards — same separate-statement
 // convention as the radical fix above, so the existing export list
 // stays untouched for rebase.
-export { checkAwardNames, checkDuplicatedWords, checkDevelopingStoryFreshness, sameDevelopingStory, checkNamedPersonRequired, checkNameSpelling, checkTopRatedClaim, extractSourceXi, extractDraftXiPlayers, extractSourceRatings, xiNameMatches, hasXiMarker };
+export { checkAwardNames, checkDuplicatedWords, checkDevelopingStoryFreshness, sameDevelopingStory, checkNamedPersonRequired, checkNameSpelling, checkTopRatedClaim, extractSourceXi, extractDraftXiPlayers, extractSourceRatings, xiNameMatches, hasXiMarker, checkCausalClaims, checkBodyPartGrounding, checkMatchMinute };
 
 // F2 test surface (2026-11-21): named exports for the node test harness
 // (test-f2-arabic-ladder.mjs) only. The Worker entrypoint is the default
