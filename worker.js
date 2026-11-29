@@ -1229,7 +1229,7 @@ const LLM_SLOT_PROMPT =
   // + 122114395185518080 + 122114354751518080): temporal grounding —
   // the gates enforce these; this only helps the LLM get it right
   // on the first try (and on re-picks).
-  " وإذا ذكرت شهراً بلا يوم فليكن شهر النشر الحالي أو الشهر الذي قبله فقط (مثل «في نوفمبر الجاري» أو «في أكتوبر الماضي»)، ولا تنسب حدثاً إلى شهر أقدم دون سنة أو يوم. " +
+  " وإذا ذكرت شهراً بلا يوم عن حدث الخبر نفسه فليكن شهر النشر الحالي أو الشهر الذي قبله فقط (مثل «في نوفمبر الجاري» أو «في أكتوبر الماضي»)، ولا تنسب حدثاً إلى شهر أقدم دون سنة أو يوم. ولا تضع شهراً على واقعة خلفية (تشخيص، مرض، وفاة، تعيين، إقالة، جراحة، اعتزال، تجديد عقد) إلا إذا ذكر المصدر ذلك الشهر صراحةً، وإلا فاكتبها بلا تاريخ. " +
   "ولا تكتب «النتائج الحالية» إلا إذا كان الخبر نفسه حديثاً، ولا تذكر نتائج حالية من خبر قديم. " +
   "وإذا كان العنوان عن الوضع الحالي للاعب (مثل «وضعيته الحالية») فاذكر وضعه الحالي في الخلاصة: أين يلعب الآن، وهل هو أساسي أم مستبعد، وأرقامه هذا الموسم. " +
   "ولا تكتب «نصف طائرة» إلا إذا ذكر الخبر صراحةً أنها نصف طائرة (half-volley) — والتسديدة الطائرة الكاملة هي «تسديدة طائرة» لا «نصف طائرة»." +
@@ -1256,7 +1256,7 @@ const LLM_SLOT_PROMPT =
   // 2026-11-28 (audit F1+F2+F3): winner/loser direction + event
   // months + transfer windows — the gates enforce these; this only
   // helps the LLM get it right on the first try (and on re-picks).
-  " ولا تنسب نتيجة مباراة إلى الفريق الخاسر: الفائز والخاسر كما في الخبر تماماً. ولا تقل «في <الشهر> الجاري» عن مباراة أو انتقال إلا إذا ذكر الخبر صراحةً أن الحدث وقع في ذلك الشهر؛ والمباراة المستعادة من شهر سابق تبقى في شهرها (مثل «في أكتوبر الماضي»)، والانتقال يبقى في النافذة التي ذكرها الخبر (مثل صيف 2027) ولا يُنسب أبداً إلى الشهر الجاري." +
+  " ولا تنسب نتيجة مباراة إلى الفريق الخاسر: الفائز والخاسر كما في الخبر تماماً. ولا تقل «في <الشهر> الجاري» عن أي حدث — مباراة أو انتقال أو واقعة خلفية (تشخيص، مرض، وفاة، تعيين، إقالة، جراحة، اعتزال، تجديد عقد) — إلا إذا ذكر الخبر صراحةً أن الحدث وقع في ذلك الشهر؛ والمباراة المستعادة من شهر سابق تبقى في شهرها (مثل «في أكتوبر الماضي»)، والانتقال يبقى في النافذة التي ذكرها الخبر (مثل صيف 2027) ولا يُنسب أبداً إلى الشهر الجاري." +
   // 2026-11-28 (Sports post 122115253719518080, Al Ahly youth girls):
   // youth-team age label — the gates enforce it; this only helps the
   // LLM get it right on the first try (and on re-picks).
@@ -2573,6 +2573,8 @@ function gradeSlotDiag(diag) {
   if (r === "result-direction") return "C"; // 2026-11-28 (audit F1): inverted scoreline (winner/loser flipped) — re-pick, never repair
   if (r === "event-date") return "C"; // 2026-11-28 (audit F3): event dated to the wrong month — re-pick, never repair
   if (r === "transfer-window") return "C"; // 2026-11-28 (audit F2): transfer dated to the wrong window — re-pick, never repair
+  if (r === "fact-date") return "C"; // 2026-11-29 (audit Pass C N1): source dates the background fact to a different month/season — hard fail, re-pick, never repair
+  if (r === "fact-date-unsupported") return "B"; // 2026-11-29 (audit Pass C N1): source dates nothing — the ladder strips the marker deterministically first (stripFactDateUnsupported); B is the fallback so an LLM repair leg can still try when the strip could not run
   if (r === "womens-qualifier") return "C"; // 2026-11-25: women's story without "للسيدات" — re-pick, never repair
   if (r === "stale-current-scores") return "C"; // 2026-11-25: "current results" from a >15-min-old source — re-pick, never repair
   if (r === "headline-body-current") return "C"; // 2026-11-25: headline promises the present, body is history only — re-pick, never repair
@@ -2871,6 +2873,344 @@ function checkEventDate(headline, body, item) {
     }
   }
   return { ok: true };
+}
+// 2026-11-29 (audit Pass C, N1) — BACKGROUND-FACT DATE guard.
+// Strand Larsen post 122115205131518080 (28 Nov): "جاء ذلك بعد تشخيص
+// إصابة والده أتل فيستر بمرض مميت في نوفمبر الجاري" — the diagnosis
+// was in the SPRING (VG/Halden Arbeiderblad, Sep 2026); November is
+// when the campaign + Guardian interview happened, not the diagnosis.
+// Every gate passed it by design: checkBareMonths only checks the
+// publication month; checkEventDate fails open on non-match stories
+// (linking needs a scoreline or team names; this clause has neither);
+// checkSlotFacts only sees day+month. There was NO per-fact date
+// check for non-match background facts anywhere in the writer path.
+// Convergent trio design (Opus 5.5 + Fable 5.2 + GPT-6.2 Astra,
+// audit-passC-comparison.md): Fable's checkFactDate shape (blanket
+// marker rule on BACKGROUND clauses) + GPT-6.2's enDateClaim
+// relative-date resolution + Opus's closed-class discipline
+// (fail-closed ONLY inside the BG class, fail-open elsewhere).
+// Clause classification: BACKGROUND iff no team positions + no
+// scoreline + (a BG connective OR a BG noun hit). News-event clauses
+// keep today's checkBareMonths behaviour untouched, so the 4 correct
+// November uses of 28 Nov survive. Noun table = UNION of the three
+// models. Name skeleton: recall-only booster — it can only ADD a
+// contradiction, it NEVER licenses a month (Fable: "never as the pass
+// condition"). Seasons never license, only contradict.
+// Verdicts: source dates the fact in the claimed month -> pass;
+// different month/season -> fact_month_contradicted (hard fail, no
+// repair retry); source dates nothing / "this year" only ->
+// fact_month_unsupported -> REPAIR by deleting the month marker, the
+// post ships stripped (stripFactDateUnsupported). Pure — wired into
+// checkWriterMeaning right after checkEventDate, so the Sports ladder
+// (first draft + repair), the News/Haya single-call path and breaking
+// all get it.
+const BG_FACT_NOUNS = [
+  // Opus closed class
+  { ar: ["تشخيص", "شخص"], en: ["diagnos", "terminal"] },
+  { ar: ["مرض", "مصاب"], en: ["illness", "disease", "cancer"] },
+  { ar: ["تعيين", "عين"], en: ["appoint", "named", "named as"] },
+  { ar: ["إقالة", "استقالة"], en: ["sack", "dismiss", "fired", "resign"] },
+  { ar: ["تولى تدريب"], en: ["took charge", "appoint"] },
+  { ar: ["عملية جراحية", "جراحة", "خضع لجراحة", "عملية"], en: ["surgery", "operation", "operated"] },
+  { ar: ["اعتزال", "تقاعد"], en: ["retir"] },
+  { ar: ["تجديد عقد", "مدد عقده", "تمديد عقد", "عقد"], en: ["renew", "contract extension", "new contract", "contract"] },
+  { ar: ["إيقاف", "عقوبة", "حكم قضائي"], en: ["ban", "suspend", "sentenc", "court"] },
+  // GPT-6.2 12 keys (beyond Opus): award / transfer / injury / death / birth / marriage
+  { ar: ["جائزة", "تكريم"], en: ["award", "honour", "honor", "won the"] },
+  { ar: ["انتقال", "انضم"], en: ["transfer", "signed", "signing", "joined", "joins"] },
+  { ar: ["إصابة"], en: ["injur"] },
+  { ar: ["وفاة", "توفي", "رحل عن"], en: ["died", "death", "passed away"] },
+  { ar: ["ولادة", "ولد"], en: ["born", "birth"] },
+  { ar: ["زواج", "تزوج"], en: ["marri", "wedding"] },
+];
+const BG_CONNECTIVES = ["جاء ذلك بعد", "وكان قد", "كان قد", "سبق أن", "إثر", "بعدما كان", "في وقت سابق", "في أعقاب", "بعدما", "وذلك بعد", "منذ"];
+const BG_NEWS_EVENT_NOUNS = ["مباراة", "هدف", "فوز", "فاز", "خسارة", "خسر", "هزيمة", "تعادل", "انتقال", "صفقة", "حملة", "مقابلة", "تصريح", "إعلان", "مؤتمر", "سجل", "أحرز", "تقدم"];
+const SEASON_MONTHS = { spring: [3, 4, 5], summer: [6, 7, 8], autumn: [9, 10, 11], fall: [9, 10, 11], winter: [12, 1, 2] };
+function enSeasonsIn(s) {
+  // -> [{word, months}] for "in the spring" / "this fall" / "last winter".
+  // A bare verb ("fall to defeat") must not read as a season, so a
+  // determiner (in the / this / last) is required. Never a licence,
+  // only a contradiction (see checkFactDate).
+  const low = String(s || "").toLowerCase();
+  const out = [];
+  for (const [w, months] of Object.entries(SEASON_MONTHS)) {
+    if (new RegExp(`\\b(?:in the|this|last)\\s+${w}\\b`).test(low)) out.push({ word: w, months });
+  }
+  return out;
+}
+function enDateClaim(sent, pubDate) {
+  // GPT-6.2's enDateClaim: wraps/extends enDatesIn (:2800, whose
+  // signature is kept for checkEventDate) with numeric/ISO dates and
+  // relative-date resolution against the SOURCE pubDate.
+  // -> { kind, months:Set, contradictsYear } where kind is
+  // "date" (explicit month/day or numeric/ISO) | "relative" ("last
+  // month"/"this month"/"today"/"last night"/"on Friday"/"this week")
+  // | "season" | "year" ("this year"/"last year"/"in 2026": no month)
+  // | "none". A year that differs from the pub year contradicts the
+  // claim even when the month matches ("November 2025" is not "this
+  // November").
+  const s = String(sent || "");
+  const months = new Set();
+  for (const d of enDatesIn(s)) months.add(d.month);
+  const iso = /(\d{4})-(\d{1,2})-(\d{1,2})/.exec(s);
+  if (iso) months.add(+iso[2]);
+  const dmy = /\b(\d{1,2})\/(\d{1,2})\/(\d{4})\b/.exec(s);
+  if (dmy) months.add(+dmy[2]);
+  const pubMs = Date.parse(pubDate || "");
+  const pubYear = Number.isNaN(pubMs) ? null : new Date(pubMs).getUTCFullYear();
+  const yearM = /\b(?:19|20)\d{2}\b/.exec(s);
+  if (months.size) {
+    if (yearM && pubYear !== null && +yearM[0] !== pubYear) return { kind: "date", months: new Set(), contradictsYear: true };
+    return { kind: "date", months, contradictsYear: false };
+  }
+  const low = s.toLowerCase();
+  if (!Number.isNaN(pubMs)) {
+    const pub = new Date(pubMs);
+    const pubMonth = pub.getUTCMonth() + 1;
+    if (/\bthis month\b/.test(low)) months.add(pubMonth);
+    else if (/\blast month\b/.test(low)) months.add(pubMonth === 1 ? 12 : pubMonth - 1);
+    if (/\btoday\b/.test(low)) months.add(pubMonth);
+    if (/\blast night\b/.test(low)) months.add(new Date(pubMs - 86400000).getUTCMonth() + 1);
+    if (/\bthis week\b/.test(low)) months.add(pubMonth);
+    const wdM = /\bon (sunday|monday|tuesday|wednesday|thursday|friday|saturday)\b/.exec(low);
+    if (wdM) {
+      const wd = { sunday: 0, monday: 1, tuesday: 2, wednesday: 3, thursday: 4, friday: 5, saturday: 6 }[wdM[1]];
+      const back = (pub.getUTCDay() - wd + 7) % 7;
+      months.add(new Date(pubMs - back * 86400000).getUTCMonth() + 1);
+    }
+    if (months.size) return { kind: "relative", months, contradictsYear: false };
+    if (/\bearlier this year\b/.test(low)) {
+      const range = new Set();
+      for (let i = 1; i < pubMonth; i++) range.add(i);
+      return { kind: "season", months: range, contradictsYear: false };
+    }
+  }
+  const seasons = enSeasonsIn(s);
+  if (seasons.length) {
+    const all = new Set();
+    for (const sn of seasons) for (const mm of sn.months) all.add(mm);
+    return { kind: "season", months: all, contradictsYear: false };
+  }
+  if (/\bthis year\b|\blast year\b|\bin (?:19|20)\d{2}\b/.test(low)) return { kind: "year", months: new Set(), contradictsYear: false };
+  return { kind: "none", months: new Set(), contradictsYear: false };
+}
+function bgNounsIn(clause) {
+  // -> BG_FACT_NOUNS entries whose AR key occurs in the clause
+  // (tashkeel/hamza-normalised). Substring guards: bare "شخص" must
+  // not be "شخصية" (personality); bare "عقد" must not be "معقد"
+  // (complicated) / "تعقد" (is held) / "انعقد" (convened); bare
+  // "عين" must not be "عينه" (his eye) / "العين" (the eye, Al Ain).
+  const norm = normTemporalAr(clause);
+  const out = [];
+  for (const n of BG_FACT_NOUNS) {
+    let hit = false;
+    for (const key of n.ar) {
+      const k = normTemporalAr(key);
+      let idx = norm.indexOf(k);
+      while (idx !== -1) {
+        if (k === "شخص" && norm.slice(idx, idx + 5) === "شخصية") { idx = norm.indexOf(k, idx + 1); continue; }
+        if (k === "عقد" && idx > 0 && "متن".includes(norm[idx - 1])) { idx = norm.indexOf(k, idx + 1); continue; }
+        if (k === "عين" && (norm.slice(idx, idx + 4) === "عينه" || norm.slice(Math.max(0, idx - 2), idx) === "ال")) { idx = norm.indexOf(k, idx + 1); continue; }
+        hit = true;
+        break;
+      }
+      if (hit) break;
+    }
+    if (hit && !out.includes(n)) out.push(n);
+  }
+  return out;
+}
+function clauseKindAr(clause) {
+  // BACKGROUND iff no team positions + no scoreline + (a BG
+  // connective OR a BG noun hit); else NEWS_EVENT. The news-event
+  // noun veto (Fable's NEWS_EVENT_NOUNS) keeps goal/match/report
+  // clauses out of the BG class even when they carry a connective
+  // ("بعدما سجل هدفين…") — a match clause is dated by the article,
+  // not by the background-fact rule.
+  if (arTeamPositions(clause).length) return "NEWS_EVENT";
+  if (scorePairsIn(clause).length) return "NEWS_EVENT";
+  if (/(مقابل|لمثلهما|دون رد)/.test(clause)) return "NEWS_EVENT";
+  const norm = normTemporalAr(clause);
+  if (BG_NEWS_EVENT_NOUNS.some((w) => norm.includes(normTemporalAr(w)))) return "NEWS_EVENT";
+  if (BG_CONNECTIVES.some((c) => norm.includes(normTemporalAr(c)))) return "BACKGROUND";
+  if (bgNounsIn(clause).length) return "BACKGROUND";
+  return "NEWS_EVENT";
+}
+function factDatePhrase(clause, bm) {
+  // The exact draft phrase to delete for a bare-month hit, e.g.
+  // "في نوفمبر الجاري" (bm.name is the normalised month name, so
+  // match it hamza-tolerantly in the original clause). Null when the
+  // phrase cannot be located — the caller then refuses to strip.
+  const esc = bm.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/[أإآا]/g, "[أإآا]").replace(/ى/g, "[ىي]");
+  const m = clause.match(new RegExp(`(في\\s+)?${esc}\\s+(الماضي|الماضية|الجاري|الجارية|الحالي|الحالية|المقبل|القادم)`));
+  return m ? m[0] : null;
+}
+function factDateMarkersIn(clause, curMonth, prevMonth) {
+  // -> [{month, past, phrase}] for every bare-month marker in the
+  // clause: bareMonthsIn's marker-carrying months plus "في الشهر
+  // الجاري/الماضي" (no month name; month = pub / prev month).
+  const out = [];
+  const seen = new Set();
+  for (const bm of bareMonthsIn(clause)) {
+    const key = bm.month + ":" + bm.start;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ month: bm.month, past: bm.past, phrase: factDatePhrase(clause, bm) });
+  }
+  const m = clause.match(/في\s+الشهر\s+(الجاري|الجارية|الحالي|الحالية|الماضي|الماضية)/);
+  if (m) {
+    const past = /الماضي|الماضية/.test(m[1]);
+    const month = past ? prevMonth : curMonth;
+    if (month) out.push({ month, past, phrase: m[0] });
+  }
+  return out;
+}
+const NAME_LINK_STOP = new Set(["جاء", "ذلك", "بعد", "كان", "قد", "والد", "والده", "في", "من", "إلى", "على", "مع", "عن", "أن", "إن", "هو", "هي", "تم", "يتم", "هذا", "هذه", "التي", "الذي", "كما", "بين", "قبل", "عند", "لدى", "دون", "غير", "كل", "أي"]);
+function nameSkeletonLinks(clause, sent) {
+  // GPT-6.2's name skeleton (reusing arNameSkeleton/latinNameSkeleton
+  // + skelTokenMatch): >=2 matching consonant tokens, or one exact
+  // skeleton match of length >=5. Recall-only booster: the caller
+  // lets it ADD a contradiction, never a licence. Two guards against
+  // spurious links: month names are excluded on both sides (the
+  // month word itself skeleton-matches, "نوفمبر" == "November", which
+  // would link every dated sentence), and skeletons shorter than 3
+  // ("tl" for أتل/Atle, "mt", "bd") are dropped — short function
+  // words collide across languages ("والده" == "would" == "wld").
+  const monthSkels = new Set(
+    [...Object.keys(AR_MONTHS).map((k) => arNameSkeleton(k)[0] || ""),
+     ...Object.keys(EN_MONTHS).map((k) => latinNameSkeleton(k)[0] || "")].filter(Boolean));
+  const arToks = [...String(clause || "").matchAll(/[\u0621-\u064A\u066E-\u06D3]{3,}/gu)].map((x) => x[0])
+    .filter((t) => {
+      const n = normTemporalAr(t);
+      if (NAME_LINK_STOP.has(n)) return false;
+      if (BG_FACT_NOUNS.some((e) => e.ar.some((k) => n.includes(normTemporalAr(k)) || normTemporalAr(k).includes(n)))) return false;
+      return true;
+    });
+  const enToks = [...String(sent || "").matchAll(/[A-Za-z]{3,}/g)].map((x) => x[0]);
+  if (!arToks.length || !enToks.length) return false;
+  const arSkels = arToks.map((t) => (arNameSkeleton(t)[0] || "")).filter((s) => s.length >= 3 && !monthSkels.has(s));
+  const enSkels = enToks.map((t) => (latinNameSkeleton(t)[0] || "")).filter((s) => s.length >= 3 && !monthSkels.has(s));
+  if (!arSkels.length || !enSkels.length) return false;
+  const usedEn = new Set();
+  let matches = 0;
+  for (const a of arSkels) {
+    for (let j = 0; j < enSkels.length; j++) {
+      if (usedEn.has(j)) continue;
+      if (skelTokenMatch(a, enSkels[j])) {
+        if (a.length >= 5) return true;
+        matches++;
+        usedEn.add(j);
+        break;
+      }
+    }
+  }
+  return matches >= 2;
+}
+const FACT_DATE_COUNTERS = { fail: 0, repaired: 0 };
+function checkFactDate(headline, body, item) {
+  // -> { ok:true } or { ok:false, why:"fact_month_contradicted" |
+  // "fact_month_unsupported", bad:[...], spans:[{part, month, phrase, clause}] }.
+  // Fail-fast on the first contradicted marker (hard fail); collects
+  // ALL unsupported markers so one strip pass removes them all.
+  const src = cleanText(item?.title || "") + "\n" + slotSourceText(item || {});
+  const sentences = String(src || "").split(/[.!?\n]+/).map((s) => s.trim()).filter(Boolean);
+  const pubMs = Date.parse(item?.pubDate || "");
+  const cur = Number.isNaN(pubMs) ? null : new Date(pubMs).getUTCMonth() + 1;
+  const prev = cur === null ? null : cur === 1 ? 12 : cur - 1;
+  const unsupported = [];
+  for (const part of [{ name: "headline", text: headline || "" }, { name: "body", text: body || "" }]) {
+    const clauses = String(part.text || "").split(/[.!؟؛،\n]+/).map((s) => s.trim()).filter(Boolean);
+    for (const cl of clauses) {
+      for (const mk of factDateMarkersIn(cl, cur, prev)) {
+        if (clauseKindAr(cl) !== "BACKGROUND") continue;
+        const nouns = bgNounsIn(cl);
+        let licensed = false, contradicted = false;
+        for (const s of sentences) {
+          const nounLinked = nouns.some((n) => n.en.some((w) => s.toLowerCase().includes(w)));
+          const nameLinked = !nounLinked && nameSkeletonLinks(cl, s);
+          if (!nounLinked && !nameLinked) continue;
+          const claim = enDateClaim(s, item?.pubDate || "");
+          if (claim.contradictsYear) { contradicted = true; continue; }
+          if (!claim.months.size) continue;
+          if (claim.kind === "date" || claim.kind === "relative") {
+            if (claim.months.has(mk.month)) { if (nounLinked) licensed = true; }
+            else contradicted = true;
+          } else if (claim.kind === "season") {
+            if (!claim.months.has(mk.month)) contradicted = true;
+            // season containing the month: neither licence nor
+            // contradiction — seasons never license, only contradict.
+          }
+          if (licensed) break;
+        }
+        if (licensed) continue;
+        if (contradicted) {
+          FACT_DATE_COUNTERS.fail++;
+          return { ok: false, why: "fact_month_contradicted", bad: [`fact_month_contradicted:${mk.month}`], spans: [] };
+        }
+        unsupported.push({ part: part.name, month: mk.month, phrase: mk.phrase, clause: cl });
+      }
+    }
+  }
+  if (unsupported.length) {
+    FACT_DATE_COUNTERS.fail++;
+    return { ok: false, why: "fact_month_unsupported", bad: [`fact_month_unsupported:${[...new Set(unsupported.map((u) => u.month))].join(",")}`], spans: unsupported };
+  }
+  return { ok: true };
+}
+function stripFactDateMarkers(headline, body, spans) {
+  // Deletes each span's exact phrase and tidies the leftover space /
+  // space-before-punctuation. The phrase is removed inside its own
+  // CLAUSE (spans carry it) — a plain first-occurrence replace would
+  // strip the wrong one when the same phrase occurs twice, e.g. a
+  // November news clause plus a November background clause in one
+  // body. Falls back to a first occurrence in the span's part, then
+  // the other part. Returns null when any phrase cannot be located —
+  // never half-strip.
+  let h = headline || "", b = body || "";
+  const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  for (const sp of spans || []) {
+    if (!sp.phrase) return null;
+    const re = new RegExp(esc(sp.phrase));
+    let done = false;
+    for (const part of [sp.part, sp.part === "headline" ? "body" : "headline"]) {
+      let target = part === "headline" ? h : b;
+      if (sp.clause) {
+        const ci = target.indexOf(sp.clause);
+        if (ci !== -1) {
+          const clText = target.slice(ci, ci + sp.clause.length);
+          if (re.test(clText)) {
+            target = target.slice(0, ci) + clText.replace(re, "") + target.slice(ci + sp.clause.length);
+            if (part === "headline") h = target; else b = target;
+            done = true;
+            break;
+          }
+        }
+      }
+      if (re.test(target)) {
+        target = target.replace(re, "");
+        if (part === "headline") h = target; else b = target;
+        done = true;
+        break;
+      }
+    }
+    if (!done) return null;
+  }
+  const tidy = (s) => String(s || "").replace(/ {2,}/g, " ").replace(/\s+([.!؟،؛])/g, "$1").replace(/^\s+|\s+$/g, "");
+  return { headline: tidy(h), body: tidy(b) };
+}
+function stripFactDateUnsupported(headline, body, item) {
+  // Deterministic repair for fact_month_unsupported: delete the
+  // offending month-marker phrases and re-run the gate; returns the
+  // stripped { headline, body } or null when the failure is a
+  // contradiction, the phrase cannot be located, or the re-run still
+  // fails. The caller logs fact_date_stripped and ships the post.
+  const fd = checkFactDate(headline, body, item);
+  if (fd.ok || fd.why !== "fact_month_unsupported") return null;
+  const stripped = stripFactDateMarkers(headline, body, fd.spans || []);
+  if (!stripped) return null;
+  if (!checkFactDate(stripped.headline, stripped.body, item).ok) return null;
+  FACT_DATE_COUNTERS.repaired++;
+  return stripped;
 }
 // 2026-11-28 (audit F2) — TRANSFER-WINDOW guard. A November article
 // about a SUMMER 2027 move ("Arsenal identify Paz as a priority
@@ -4922,6 +5262,16 @@ function checkWriterMeaning(headline, body, item, nowMs) {
   if (!rd.ok) return { ok: false, reason: "result-direction", bad: rd.bad };
   const ed = checkEventDate(headline, body, item);
   if (!ed.ok) return { ok: false, reason: "event-date", bad: ed.bad };
+  // 2026-11-29 (audit Pass C, N1): background-fact dates (a spring
+  // diagnosis dated November). Contradicted = hard fail, Grade C
+  // (re-pick, never repair); unsupported = the ladder / single-call /
+  // breaking path strips the marker deterministically and ships the
+  // post (stripFactDateUnsupported + fact_date_stripped log).
+  const fd = checkFactDate(headline, body, item);
+  if (!fd.ok) {
+    if (fd.why === "fact_month_unsupported") return { ok: false, reason: "fact-date-unsupported", bad: fd.bad };
+    return { ok: false, reason: "fact-date", bad: fd.bad };
+  }
   const tw = checkTransferWindow(headline, body, item);
   if (!tw.ok) return { ok: false, reason: "transfer-window", bad: tw.bad };
   const sf = checkStaleFraming(headline, body, item);
@@ -4947,13 +5297,26 @@ function checkWriterMeaning(headline, body, item, nowMs) {
 function checkBreakingText(body, item) {
   const sp = checkScriptPurity("", body);
   if (!sp.ok) return { ok: false, reason: "script-purity", bad: sp.bad };
-  const wm = checkWriterMeaning("", body, item);
-  if (!wm.ok) return wm;
-  const pd = checkPointsDeduction("", body, item);
+  let text = body;
+  const wm = checkWriterMeaning("", text, item);
+  if (!wm.ok) {
+    // 2026-11-29 (audit Pass C N1): unsupported background month on
+    // the breaking path — strip the marker and ship the stripped text
+    // (returned as .body so the caller posts the stripped version);
+    // a contradiction still skips the post, like every other gate.
+    if (wm.reason !== "fact-date-unsupported") return wm;
+    const stripped = stripFactDateUnsupported("", text, item);
+    if (!stripped) return wm;
+    log("fact_date_stripped", { bad: (wm.bad || []).join(",").slice(0, 120), breaking: true });
+    text = stripped.body;
+    const re = checkWriterMeaning("", text, item);
+    if (!re.ok) return re;
+  }
+  const pd = checkPointsDeduction("", text, item);
   if (!pd.ok) return { ok: false, reason: "fact-check", bad: pd.bad };
-  const tt = checkTechnicalTermGrounding("", body, item);
+  const tt = checkTechnicalTermGrounding("", text, item);
   if (!tt.ok) return { ok: false, reason: "fact-check", bad: tt.bad };
-  return { ok: true };
+  return text === body ? { ok: true } : { ok: true, body: text };
 }
 
 // F2 repair prompt: rewrite the failed draft in pure simple Arabic,
@@ -5094,8 +5457,20 @@ async function slotLadder(env, page, date, picked, seen, base, attempt, extraMat
       // staleness gates. Grade C (re-pick, never repair) — same
       // doctrine as fact/gender: the repair preserves wording literally.
       const wm = checkWriterMeaning(diag.headline, diag.body, cur);
-      if (!wm.ok) {
-        log(wm.reason === "stale-framing" || wm.reason === "stale-current-scores" ? "slot_stale_fail" : wm.reason === "headline-body-current" ? "slot_current_fail" : "slot_restoration_fail", { ...base, pick: p + 1, bad: wm.bad.join(",").slice(0, 120) });
+      if (!wm.ok && wm.reason === "fact-date-unsupported") {
+        // 2026-11-29 (audit Pass C N1): unsupported background month —
+        // delete the marker deterministically and re-run the gate; the
+        // post ships stripped, it is never dropped for this.
+        const stripped = stripFactDateUnsupported(diag.headline, diag.body, cur);
+        if (stripped) {
+          log("fact_date_stripped", { ...base, pick: p + 1, bad: (wm.bad || []).join(",").slice(0, 120) });
+          diag = { ...diag, headline: stripped.headline, body: stripped.body };
+        } else {
+          log("slot_fact_date_fail", { ...base, pick: p + 1, bad: (wm.bad || []).join(",").slice(0, 120) });
+          diag = { ...diag, ok: false, reason: wm.reason };
+        }
+      } else if (!wm.ok) {
+        log(wm.reason === "stale-framing" || wm.reason === "stale-current-scores" ? "slot_stale_fail" : wm.reason === "headline-body-current" ? "slot_current_fail" : wm.reason === "fact-date" ? "slot_fact_date_fail" : "slot_restoration_fail", { ...base, pick: p + 1, bad: wm.bad.join(",").slice(0, 120) });
         diag = { ...diag, ok: false, reason: wm.reason };
       }
     }
@@ -5200,8 +5575,20 @@ async function slotLadder(env, page, date, picked, seen, base, attempt, extraMat
         // so a reversed verb or missing why in the draft survives it).
         if (rdiag.ok) {
           const rwm = checkWriterMeaning(rdiag.headline, rdiag.body, cur);
-          if (!rwm.ok) {
-            log(rwm.reason === "stale-framing" || rwm.reason === "stale-current-scores" ? "slot_stale_fail" : rwm.reason === "headline-body-current" ? "slot_current_fail" : "slot_restoration_fail", { ...base, pick: p + 1, bad: rwm.bad.join(",").slice(0, 120), repaired: true });
+          if (!rwm.ok && rwm.reason === "fact-date-unsupported") {
+            // 2026-11-29 (audit Pass C N1): same deterministic strip on
+            // the repaired text — the LLM repair preserves wording
+            // literally, so an unsourced month survives it.
+            const rStripped = stripFactDateUnsupported(rdiag.headline, rdiag.body, cur);
+            if (rStripped) {
+              log("fact_date_stripped", { ...base, pick: p + 1, bad: (rwm.bad || []).join(",").slice(0, 120), repaired: true });
+              rdiag = { ...rdiag, headline: rStripped.headline, body: rStripped.body };
+            } else {
+              log("slot_fact_date_fail", { ...base, pick: p + 1, bad: (rwm.bad || []).join(",").slice(0, 120), repaired: true });
+              rdiag = { ...rdiag, ok: false, reason: rwm.reason };
+            }
+          } else if (!rwm.ok) {
+            log(rwm.reason === "stale-framing" || rwm.reason === "stale-current-scores" ? "slot_stale_fail" : rwm.reason === "headline-body-current" ? "slot_current_fail" : rwm.reason === "fact-date" ? "slot_fact_date_fail" : "slot_restoration_fail", { ...base, pick: p + 1, bad: rwm.bad.join(",").slice(0, 120), repaired: true });
             rdiag = { ...rdiag, ok: false, reason: rwm.reason };
           }
         }
@@ -7559,6 +7946,7 @@ async function postPickedItem(env, page, date, picked, seen, recordKey, base, at
         log("slot_failed", { ...base, reason: "breaking text failed: " + bt.reason, bad: (bt.bad || []).join(",").slice(0, 120) });
         return { ok: false, reason: bt.reason };
       }
+      if (bt.body) body = bt.body; // 2026-11-29 (Pass C N1): breaking text shipped stripped of an unsourced month marker
       // 2026-11-26 (Lille post): the breaking path never ran the
       // FotMob live-score gate, so a scoreless result would post.
       // Pure check, no fetch (breaking stays urgent): a result post
@@ -7630,8 +8018,19 @@ async function postPickedItem(env, page, date, picked, seen, recordKey, base, at
       // present headline all passed here while the Sports ladder
       // rejected them. Same call + log mapping as the ladder (~L3823).
       const wm = checkWriterMeaning(parsed.headline, parsed.body, picked);
-      if (!wm.ok) {
-        log(wm.reason === "stale-framing" || wm.reason === "stale-current-scores" ? "slot_stale_fail" : wm.reason === "headline-body-current" ? "slot_current_fail" : "slot_restoration_fail", { ...base, bad: (wm.bad || []).join(",").slice(0, 120) });
+      if (!wm.ok && wm.reason === "fact-date-unsupported") {
+        // 2026-11-29 (audit Pass C N1): same deterministic strip on the
+        // News/Haya single-call path — the post ships stripped.
+        const stripped = stripFactDateUnsupported(parsed.headline, parsed.body, picked);
+        if (stripped) {
+          log("fact_date_stripped", { ...base, bad: (wm.bad || []).join(",").slice(0, 120) });
+          parsed = { headline: stripped.headline, body: stripped.body };
+        } else {
+          log("slot_fact_date_fail", { ...base, bad: (wm.bad || []).join(",").slice(0, 120) });
+          return { ok: false, reason: wm.reason };
+        }
+      } else if (!wm.ok) {
+        log(wm.reason === "stale-framing" || wm.reason === "stale-current-scores" ? "slot_stale_fail" : wm.reason === "headline-body-current" ? "slot_current_fail" : wm.reason === "fact-date" ? "slot_fact_date_fail" : "slot_restoration_fail", { ...base, bad: (wm.bad || []).join(",").slice(0, 120) });
         return { ok: false, reason: wm.reason };
       }
       // MATCH-DEDUP post-time (2026-11-23): the same backstop as the
@@ -12010,6 +12409,13 @@ export { checkAwardNames, checkDuplicatedWords, checkDevelopingStoryFreshness, s
 // (test-f2-arabic-ladder.mjs) only. The Worker entrypoint is the default
 // export above; these add no runtime behaviour.
 export { diagnoseSlotLlm, gradeSlotDiag, parseSlotLlm, validArabicText, arabicRatio, repairLegs, repairSlotLlm, slotLadder, postPickedItem, runSlot, pickFreshItem, searchKeenable, searchSerper, parseSerperDate, searchYoucom, parseYoucomSSE, mapYoucomResults, callLLM, llmLegs, loadBreakers, LLM_SLOT_PROMPT, LLM_SLOT_PROMPT_HAYA, LLM_REPAIR_PROMPT, LLM_SYSTEM_PROMPT_SPORTS, SLOT_LADDER_DEADLINE_MS, scoreSlotItem, hasConcreteFact, fnv1a, guardianArticlePhotoFromHtml, fetchGuardianArticlePhoto, upgradeGuardianPhotos, isGuardianItem, checkSlotFacts, checkRestorationVerbs, checkRestorationContext, checkStaleFraming, checkWriterMeaning, isRestorationStory, isDecisionRestoration, normArTokens, slotSourceText, checkArabicTypos, extractMatchKey, extractMatchTeams, isMatchStory, loadPostedMatches, savePostedMatches, normArKey, normLatin, stripArTeamPrefix, arTeamTokens, canonicalizeArNames, checkGenderAgreement, finalizeSlotText, isWomensStory, AR_NAME_FIXES, extractScorerClaims, applyClaimVerdicts, crosscheckBreakingScorers, tokenOverlap, eventMatchesTitle, readBreakingEvents, readBreakingEventsWindow, recordBreakingEvent, claimBreakingEvent, prevAlgiersDate, breakingLatinTeams, fmFindMatch, fmScorerCounts, fmTeamKey, arNameSkeleton, latinNameSkeleton, scorerNamesMatch, foreignScriptLetters, checkScriptPurity, correctNearMissTeamNames, editDistIsOne, checkNationalTeamCountry, detectSourceCountries, checkWomensQualifier, checkYouthLabel, checkGoallessContradiction, checkPointsDeduction, checkBreakingText, checkLiveMatchFacts, extractScoreClaims, wordedScoreIn, liveGoalsCount, goalCountClaimIn, fmFindMatchEntry, fmHalfTimeScore, checkBareMonths, checkResultDirection, checkEventDate, checkTransferWindow, checkCurrentScoresFreshness, checkCurrentSituationCoverage, checkTechnicalTermGrounding, checkResultHasScore, checkAppointmentRecency, scoreFraming, writerUserMessage, arToLatinTeamMap, isRoundupDraft, extractStoryIdentity, storyClasses, storyEntity, extractStoryTeams, storySubject, latinTeamTokens, storyEventMatches, isLiveStoryEvent, storyEventAgeMs, readStoryEvents, readStoryEventsStrict, readStoryEventsWindow, readStoryEventsWindowStrict, readStoryEventsForPick, recordStoryEvent, claimStoryEvent, storyEventsKey, STORY_EVENT_MAX_AGE_MS, STORY_EVENTS_MAX };
+
+// N1 fact-date gate (PR #91)
+export {
+  checkFactDate, stripFactDateMarkers, stripFactDateUnsupported,
+  clauseKindAr, enDateClaim, enSeasonsIn, bgNounsIn, factDateMarkersIn,
+  nameSkeletonLinks, BG_FACT_NOUNS, FACT_DATE_COUNTERS,
+};
 
 // Man City result-claims gate (2026-11-29): test-only named exports
 // for test-result-claims-2026-11-29.mjs. No runtime behaviour.
