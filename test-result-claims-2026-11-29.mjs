@@ -12,7 +12,7 @@
 import {
   checkResultClaims, extractFormClaims, extractManagerClaims,
   stripResultClaims, espnTeamKey, ESPN_TEAM_IDS, gradeSlotDiag,
-  arToLatinTeamMap,
+  arToLatinTeamMap, resultFactsBlock, resultRetryEligible,
 } from "./worker.js";
 
 let pass = 0, fail = 0;
@@ -387,6 +387,59 @@ const N1_B = "انضم المهاجم النرويجي يورغن ستراند �
   check("extractFormClaims ManCity caption: wins=1/7", f.length === 1 && f[0].outcome === "wins" && f[0].count === 1 && f[0].window === 7, JSON.stringify(f));
   const m = extractManagerClaims(CITY_H, CITY_B);
   check("extractManagerClaims ManCity caption: Maresca+City", m.length === 1 && m[0].manager === "إنزو ماريسكا" && m[0].teamId === "مانشستر سيتي", JSON.stringify(m));
+}
+
+// ---------- 27. v2 structured facts (TQ1) ----------
+// Score facts are the subject-perspective fixture: City were AWAY
+// at Liverpool, 11 Oct 2026, won 3-0, ESPN event 401879264.
+// Form facts ride on the SAME array espnFormOf counted
+// (allComp || leagueOnly): last 7 before PUB across PL+UCL are
+// Napoli D, Fulham D, Forest L, Leipzig W, Brighton L, Villa L,
+// Ipswich W -> 2W/2D/3L, sequence "DDLWLLW", as_of 2026-11-24.
+{
+  resetCfg();
+  const r = await gate("", "فاز مانشستر سيتي على ليفربول بهدفين دون رد في أكتوبر الماضي.");
+  check("v2 score mismatch carries facts", r.ok === false && r.reason === "result_score_mismatch" && r.facts && r.facts.kind === "score", JSON.stringify(r));
+  check("v2 score facts values", r.facts && r.facts.team === "مانشستر سيتي" && r.facts.opponent === "ليفربول" && r.facts.fixture_date === "2026-10-11" && r.facts.venue === "away" && r.facts.score_for === 3 && r.facts.score_against === 0 && r.facts.winner === "مانشستر سيتي" && r.facts.source === "espn" && r.facts.source_event_id === "401879264" && typeof r.facts.claimed_raw === "string" && r.facts.claimed_raw.length > 0, JSON.stringify(r.facts));
+  check("v2 score mismatch is retry-eligible", resultRetryEligible(r) === true, JSON.stringify(r));
+  const block = resultFactsBlock(r.facts);
+  check("v2 score facts block text", typeof block === "string" && block.includes("فاز مانشستر سيتي على ليفربول بنتيجة 3-0") && block.includes("11 أكتوبر 2026") && block.includes("استخدم هذه الحقائق لتصحيح الخبر"), block);
+}
+{
+  resetCfg();
+  // Form-only draft: the full CITY_B caption also carries an inverted
+  // score clause, which the gate rejects (with score facts) before it
+  // ever reaches the form loop.
+  const r = await gate(CITY_H, "حقق فريق مانشستر سيتي فوزاً واحداً فقط في سبع مباريات.");
+  check("v2 form mismatch carries facts", r.ok === false && r.reason === "form_count_mismatch" && r.facts && r.facts.kind === "form", JSON.stringify(r));
+  check("v2 form facts values", r.facts && r.facts.team === "مانشستر سيتي" && r.facts.window === 7 && r.facts.wins === 2 && r.facts.draws === 2 && r.facts.losses === 3 && r.facts.sequence === "DDLWLLW" && r.facts.as_of === "2026-11-24" && r.facts.source === "espn", JSON.stringify(r.facts));
+  check("v2 form mismatch is retry-eligible", resultRetryEligible(r) === true, JSON.stringify(r));
+  const block = resultFactsBlock(r.facts);
+  check("v2 form facts block text", typeof block === "string" && block.includes("في آخر 7 مباريات") && block.includes("انتصاران") && block.includes("استخدم هذه الحقائق لتصحيح الخبر"), block);
+}
+{
+  resetCfg();
+  const r = await gate("", "فاز مانشستر سيتي على بورنموث بهدفين لهدف في أغسطس.");
+  check("v2 unresolved carries facts null + not eligible", r.ok === false && r.reason === "result_unresolved" && r.facts === null && resultRetryEligible(r) === false, JSON.stringify(r));
+}
+{
+  resetCfg();
+  stubCfg.failAll = true; installStub();
+  const r = await gate("", "فاز مانشستر سيتي على ليفربول بثلاثة أهداف دون رد.");
+  check("v2 nodata carries facts null + not eligible", r.ok === false && r.reason === "result_nodata" && r.facts === null && resultRetryEligible(r) === false, JSON.stringify(r));
+}
+{
+  resetCfg();
+  const r = await gate("", "إنزو ماريسكا يقود ليفربول هذا الموسم.");
+  check("v2 manager_unverified carries facts", r.ok === false && r.reason === "manager_unverified" && r.facts && r.facts.kind === "manager" && r.facts.manager === "إنزو ماريسكا" && r.facts.team === "مانشستر سيتي" && r.facts.claimed_team === "ليفربول" && r.facts.source === "verified-table", JSON.stringify(r));
+  check("v2 manager_unverified is retry-eligible", resultRetryEligible(r) === true, JSON.stringify(r));
+  const block = resultFactsBlock(r.facts);
+  check("v2 manager facts block text", typeof block === "string" && block.includes("إنزو ماريسكا هو مدرب مانشستر سيتي، وليس مدرب ليفربول"), block);
+}
+{
+  resetCfg();
+  const r = await gate("", "فاز مانشستر سيتي على ليفربول بثلاثة أهداف وربع.");
+  check("v2 unparsed claim carries score facts (TQ3)", r.ok === false && r.reason === "unparsed_result_claim" && r.facts && r.facts.kind === "score" && r.facts.score_for === 3 && resultRetryEligible(r) === true, JSON.stringify(r));
 }
 
 restoreFetch();

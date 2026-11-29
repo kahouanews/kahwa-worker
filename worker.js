@@ -5404,11 +5404,234 @@ async function repairSlotLlm(env, picked, draftText) {
 // pickFreshItem. Returns {ok:true, picked, seen, message, llmText} or
 // {ok:false, reason:"arabic gate", grade, bestRatio, leg, story} where
 // story is the last pick tried (for the §2e(ii) failed record).
+// Man City gate v2 (2026-11-29, trio TQ1–TQ5): retry-with-facts.
+// When a slot draft fails checkResultClaims AND stripping leaves
+// nothing (or the post-strip re-run still fails), the ladder spends
+// its ONE per-slot retry (TQ2: shared by all picks and both legs)
+// on a fresh callLLM draft with the verified ESPN facts injected
+// into the slot prompt. The retry draft runs the FULL gate chain as
+// a fresh pick (TQ4); if it fails any gate, the pick is done —
+// Grade C, re-pick or missed slot — never a second retry, never a
+// repair of the retry draft. Eligibility (TQ1/TQ3): the reason must
+// be a mismatch/manager/unparsed claim AND facts must be non-null;
+// facts:null is the single check — unresolved/nodata never retry
+// because there is nothing true to inject.
+const RESULT_RETRY_REASONS = new Set(["result_inverted", "result_score_mismatch", "result_month_mismatch", "form_count_mismatch", "manager_unverified", "unparsed_result_claim"]);
+function resultRetryEligible(rc) {
+  return !!rc && rc.facts != null && RESULT_RETRY_REASONS.has(rc.reason);
+}
+const AR_MONTH_NAMES = ["يناير", "فبراير", "مارس", "أبريل", "مايو", "يونيو", "يوليو", "أغسطس", "سبتمبر", "أكتوبر", "نوفمبر", "ديسمبر"];
+function arDateStr(dateMs) {
+  const d = new Date(dateMs);
+  if (Number.isNaN(d.getTime())) return "";
+  return d.getUTCDate() + " " + AR_MONTH_NAMES[d.getUTCMonth()] + " " + d.getUTCFullYear();
+}
+function arCount(n, one, two, many) {
+  if (n === 0) return "بلا " + many;
+  if (n === 1) return one;
+  if (n === 2) return two;
+  return n + " " + many;
+}
+// The facts block injected into the slot prompt on a retry: the
+// verified truth only, plus one instruction line. The facts object
+// carries the machine fields (TQ1); this block is the Arabic text
+// the model reads. Nothing is invented: a missing field is omitted,
+// never guessed.
+function resultFactsBlock(facts) {
+  if (!facts) return "";
+  const src = facts.source === "fotmob" ? "فوت موب" : facts.source === "verified-table" ? "القائمة الموثقة" : "ESPN";
+  const tail = "استخدم هذه الحقائق لتصحيح الخبر، ولا تذكر أي رقم أو تاريخ غير موجود في الخبر أو في هذه الحقائق.";
+  if (facts.kind === "score") {
+    const win = facts.winner, lose = win === facts.team ? facts.opponent : facts.team;
+    const wg = win === facts.team ? facts.score_for : facts.score_against;
+    const lg = win === facts.team ? facts.score_against : facts.score_for;
+    const dateTxt = facts.fixture_date ? " في " + arDateStr(new Date(facts.fixture_date + "T12:00:00Z").getTime()) : "";
+    const line = win === "draw"
+      ? "تعادل " + facts.team + " و" + facts.opponent + " بنتيجة " + facts.score_for + "-" + facts.score_against + dateTxt
+      : "فاز " + win + " على " + lose + " بنتيجة " + wg + "-" + lg + dateTxt;
+    return "الحقائق المؤكدة من " + src + ": " + line + ". " + tail;
+  }
+  if (facts.kind === "form") {
+    return "الحقائق المؤكدة من " + src + ": " + facts.team + " في آخر " + facts.window + " مباريات: " +
+      arCount(facts.wins, "انتصار واحد", "انتصاران", "انتصارات") + "، " +
+      arCount(facts.draws, "تعادل واحد", "تعادلان", "تعادلات") + "، " +
+      arCount(facts.losses, "هزيمة واحدة", "هزيمتان", "هزائم") + ". " + tail;
+  }
+  if (facts.kind === "manager") {
+    return "الحقائق المؤكدة من " + src + ": " + facts.manager + " هو مدرب " + facts.team + "، وليس مدرب " + facts.claimed_team + ". " + tail;
+  }
+  return "";
+}
+
+// Man City gate v2 (2026-11-29): the FULL per-draft gate chain
+// as one function, shared by the main leg, the repair leg and the
+// retry draft — diagnose -> gender/canonicalize -> writer-meaning
+// -> result-claims (+strip) -> slot-facts -> live-score ->
+// match-dedup. Moved verbatim out of slotLadder so a retry draft
+// runs the identical chain as a fresh pick (TQ4) instead of a
+// second copy that could drift. matchState carries the shared
+// registry ({matchKeySet, rejectedMatchKeys}); repaired marks
+// repaired-draft log rows. Returns {ok:true, headline, body,
+// matchKey, headlineRatio, bodyRatio} on accept, or {ok:false,
+// reason, rc, failedAt, matchDup, liveReason, factBad, headline,
+// body, headlineRatio, bodyRatio} — rc is the last
+// checkResultClaims result (the retry hook reads its facts);
+// failedAt is one of "diagnose"|"gender"|"writer"|"rc"|"facts"|
+// "live"|"match-dup". The slot_fact_fail log is NOT emitted here:
+// the main leg logs it inline (v1 shape) and the repair leg logs
+// it in its bookkeeping — the helper returns factBad for the
+// caller to log, so it is never double-logged.
+async function runSlotPickChain(env, cur, base, pickNo, text, repaired, matchState) {
+  const { matchKeySet, rejectedMatchKeys } = matchState;
+  const tag = repaired ? { repaired: true } : {};
+  let acceptedMatchKey = null;
+  let rc = null, failedAt = null, matchDup = false, liveReason = "", factBad = null;
+  let diag = diagnoseSlotLlm(text, { strictFiller: true });
+  if (!diag.ok) failedAt = "diagnose";
+  // 2026-11-23 (posts 122113745997518080 + 122113770801518080):
+  // canonicalize names + gender-agreement gate FIRST, so the fact
+  // check, the match-dup check and the posted message all see the
+  // fixed text. A gender fail is Grade C (re-pick, never repair).
+  if (diag.ok) {
+    const fin = finalizeSlotText(diag.headline, diag.body, cur);
+    if (!fin.gender.ok) {
+      log("slot_gender_fail", { ...base, pick: pickNo, bad: fin.gender.bad.join(",").slice(0, 120), ...tag });
+      diag = { ...diag, ok: false, reason: "gender-check" };
+      failedAt = "gender";
+    } else {
+      if (fin.fixed.length) log("slot_name_fix", { ...base, pick: pickNo, fixed: fin.fixed.join(","), ...tag });
+      diag = { ...diag, headline: fin.headline, body: fin.body };
+    }
+  }
+  if (diag.ok) {
+    // 2026-11-24 (Senegal/CAS): restoration-verb + why-context +
+    // staleness gates. Grade C (re-pick, never repair) — same
+    // doctrine as fact/gender: the repair preserves wording literally.
+    const wm = checkWriterMeaning(diag.headline, diag.body, cur);
+    if (!wm.ok && wm.reason === "fact-date-unsupported") {
+      // 2026-11-29 (audit Pass C N1): unsupported background month —
+      // delete the marker deterministically and re-run the gate; the
+      // post ships stripped, it is never dropped for this.
+      const stripped = stripFactDateUnsupported(diag.headline, diag.body, cur);
+      if (stripped) {
+        log("fact_date_stripped", { ...base, pick: pickNo, bad: (wm.bad || []).join(",").slice(0, 120), ...tag });
+        diag = { ...diag, headline: stripped.headline, body: stripped.body };
+      } else {
+        log("slot_fact_date_fail", { ...base, pick: pickNo, bad: (wm.bad || []).join(",").slice(0, 120), ...tag });
+        diag = { ...diag, ok: false, reason: wm.reason };
+        failedAt = "writer";
+      }
+    } else if (!wm.ok) {
+      log(wm.reason === "stale-framing" || wm.reason === "stale-current-scores" ? "slot_stale_fail" : wm.reason === "headline-body-current" ? "slot_current_fail" : wm.reason === "fact-date" ? "slot_fact_date_fail" : "slot_restoration_fail", { ...base, pick: pickNo, bad: wm.bad.join(",").slice(0, 120), ...tag });
+      diag = { ...diag, ok: false, reason: wm.reason };
+      failedAt = "writer";
+    }
+  }
+  if (diag.ok) {
+    // 2026-11-29 (Man City audit): result-claims gate — verify a
+    // finished scoreline / form count / manager pairing against the
+    // live schedule (ESPN first, FotMob fallback) before the slot
+    // is accepted. A fail is Grade C (re-pick, never repair), like
+    // every other invented-fact gate. A strippable fail removes the
+    // offending clause(s) and re-runs the writer + result gates
+    // once on the stripped text (Opus strip-and-rerun).
+    rc = await checkResultClaims(env, diag.headline, diag.body, cur, Date.now(), base);
+    if (!rc.ok && rc.stripped) {
+      log("slot_result_stripped", { ...base, pick: pickNo, reason: rc.reason, stripped: (rc.bad || []).join(",").slice(0, 120), ...tag });
+      diag = { ...diag, headline: rc.stripped.headline, body: rc.stripped.body };
+      const wm2 = checkWriterMeaning(diag.headline, diag.body, cur);
+      if (!wm2.ok) {
+        diag = { ...diag, ok: false, reason: wm2.reason };
+        failedAt = "writer";
+      } else {
+        rc = await checkResultClaims(env, diag.headline, diag.body, cur, Date.now(), base);
+      }
+    }
+    if (diag.ok && !rc.ok) {
+      log("slot_result_claims_fail", { ...base, pick: pickNo, reason: rc.reason, bad: (rc.bad || []).join(",").slice(0, 120), ...tag });
+      diag = { ...diag, ok: false, reason: rc.reason };
+      failedAt = "rc";
+    }
+  }
+  if (diag.ok) {
+    const fc = checkSlotFacts(diag.headline, diag.body, cur);
+    if (!fc.ok) {
+      factBad = fc.bad;
+      diag = { ...diag, ok: false, reason: "fact-check" };
+      failedAt = "facts";
+    } else {
+      // 2026-11-25 (Gordon live-score incident): verify any score /
+      // fixture claim against FotMob live data BEFORE the match-dedup
+      // accept. A stale 1-0 presented as "current", or an unfinished
+      // match presented as a finished result, is Grade C (re-pick,
+      // never repair). Fetch failure fails OPEN (post as-is, logged).
+      const live = await checkLiveMatchFacts(env, diag.headline, diag.body, cur, Date.now(), base);
+      if (!live.ok) {
+        log(live.reason === "fixture-pairing" ? "slot_fixture_fail" : "slot_live_score_fail", { ...base, pick: pickNo, bad: (live.bad || []).join(",").slice(0, 120), ...tag });
+        diag = { ...diag, ok: false, reason: live.reason };
+        failedAt = "live";
+        liveReason = live.reason;
+      } else {
+        // MATCH-DEDUP post-time check (2026-11-23): the Arabic text's
+        // pair. Catches the roundup case (feed item was a multi-match
+        // article, so the pick-time check saw no pair) and any
+        // pick-time miss. A hit is Grade C -> re-pick below.
+        const mk = extractMatchKey(diag.headline + "\n" + diag.body, "ar");
+        // F-WAVE F-18 (27 Nov 2026): check the KNOWN item key too.
+        // The LLM text can use a team alias extractMatchKey misses
+        // (null), so a text-only check let a posted match through
+        // while cur.matchKey — stashed at pick time — was never
+        // compared against the registry.
+        const knownMk = cur.matchKey || null;
+        if (knownMk && (matchKeySet.has(knownMk) || rejectedMatchKeys.has(knownMk))) {
+          log("slot_match_dup", { ...base, pick: pickNo, key: knownMk, known: true, ...tag });
+          rejectedMatchKeys.add(knownMk);
+          diag = { ...diag, ok: false, reason: "match-dup" };
+          failedAt = "match-dup";
+          matchDup = true;
+        } else if (mk) {
+          acceptedMatchKey = mk;
+          if (matchKeySet.has(mk) || rejectedMatchKeys.has(mk)) {
+            log("slot_match_dup", { ...base, pick: pickNo, key: mk, ...tag });
+            rejectedMatchKeys.add(mk);
+            acceptedMatchKey = null;
+            diag = { ...diag, ok: false, reason: "match-dup" };
+            failedAt = "match-dup";
+            matchDup = true;
+          }
+        }
+      }
+    }
+  }
+  if (diag.ok) return { ok: true, headline: diag.headline, body: diag.body, matchKey: acceptedMatchKey, headlineRatio: diag.headlineRatio, bodyRatio: diag.bodyRatio };
+  return { ok: false, reason: diag.reason, rc, failedAt, matchDup, liveReason, factBad, headline: diag.headline, body: diag.body, headlineRatio: diag.headlineRatio, bodyRatio: diag.bodyRatio };
+}
+
+// Maps a failed runSlotPickChain result onto the repair leg's
+// bookkeeping (rFactFailed/rMatchDup/rLiveFailed/rLiveReason) and
+// emits the slot_fact_fail log the chain deliberately withholds
+// (the main leg logs it inline instead — see runSlotPickChain).
+function repairFailState(g, base, pickNo) {
+  const st = { rdiag: { ok: false, reason: g.reason, headline: g.headline, body: g.body, headlineRatio: g.headlineRatio, bodyRatio: g.bodyRatio }, rFactFailed: false, rMatchDup: false, rLiveFailed: false, rLiveReason: "" };
+  if (g.failedAt === "facts") {
+    log("slot_fact_fail", { ...base, pick: pickNo, bad: (g.factBad || []).join(",").slice(0, 120), repaired: true });
+    st.rFactFailed = true;
+  } else if (g.failedAt === "live") {
+    st.rLiveFailed = true; st.rLiveReason = g.liveReason; st.rFactFailed = true;
+  } else if (g.failedAt === "match-dup") {
+    st.rMatchDup = true; st.rFactFailed = true;
+  }
+  return st;
+}
+
 async function slotLadder(env, page, date, picked, seen, base, attempt, extraMatches = new Set(), newerItems = []) {
   const deadline = Date.now() + SLOT_LADDER_DEADLINE_MS;
   let cur = picked, curSeen = seen;
   const excluded = new Set();
   let repairs = 0;
+  // Man City gate v2 (TQ2): ONE retry per slot in total, shared by
+  // all picks and both legs.
+  let resultRetryUsed = false;
   let best = null;
   // MATCH-DEDUP (2026-11-23): the registry of team pairs posted in
   // the last 72 h, plus pairs posted by THIS burst call (in-memory),
@@ -5421,7 +5644,6 @@ async function slotLadder(env, page, date, picked, seen, base, attempt, extraMat
   const matchKeySet = new Set(matches.map((e) => e.m));
   for (const k of extraMatches) matchKeySet.add(k);
   const rejectedMatchKeys = new Set();
-  let acceptedMatchKey = null;
   // Audit E6 (27 Nov 2026): the developing-story pool rides along —
   // the initial pick's pool arrives in newerItems, each re-pick
   // refreshes it from its own pickFreshItem call, so the publish-time
@@ -5431,225 +5653,75 @@ async function slotLadder(env, page, date, picked, seen, base, attempt, extraMat
     if (Date.now() > deadline) { log("slot_failed", { ...base, reason: "slot deadline (60s), ladder stopped", picks: p, repairs }); break; }
     // returnBest: the ladder grades the best failed draft itself (Grade B
     // -> repair, Grade C -> re-pick) instead of receiving a bare null.
-    const llmText = await callLLM(env, cur, { systemPrompt: LLM_SLOT_PROMPT, arabicOnly: true, returnBest: true });
-    let diag = diagnoseSlotLlm(llmText, { strictFiller: true });
-    // 2026-11-23 (sports audit): a draft that passes the Arabic gate
-    // can still invent facts — run the deterministic fact check before
-    // accepting it. A fact fail is Grade C (re-pick, never repair: the
-    // repair prompt keeps numbers literally, so it would preserve the
-    // invention).
-    // 2026-11-23 (posts 122113745997518080 + 122113770801518080):
-    // canonicalize names + gender-agreement gate FIRST, so the fact
-    // check, the match-dup check and the posted message all see the
-    // fixed text. A gender fail is Grade C (re-pick, never repair).
-    if (diag.ok) {
-      const fin = finalizeSlotText(diag.headline, diag.body, cur);
-      if (!fin.gender.ok) {
-        log("slot_gender_fail", { ...base, pick: p + 1, bad: fin.gender.bad.join(",").slice(0, 120) });
-        diag = { ...diag, ok: false, reason: "gender-check" };
+    let llmText = await callLLM(env, cur, { systemPrompt: LLM_SLOT_PROMPT, arabicOnly: true, returnBest: true });
+    let g = await runSlotPickChain(env, cur, base, p + 1, llmText, false, { matchKeySet, rejectedMatchKeys });
+    if (g.ok) {
+      return { ok: true, picked: cur, seen: curSeen, message: buildMessage("sports", g.headline, g.body, cur.sourceName), llmText, matchKey: g.matchKey || cur.matchKey || null, newerItems: ladNewer };
+    }
+    if (g.failedAt === "facts") log("slot_fact_fail", { ...base, pick: p + 1, bad: (g.factBad || []).join(",").slice(0, 120) });
+    let diag = { ok: false, reason: g.reason, headline: g.headline, body: g.body, headlineRatio: g.headlineRatio, bodyRatio: g.bodyRatio };
+    let retryFailedThisPick = false;
+    // 2026-11-29 (Man City gate v2, trio TQ2/TQ4): ONE retry per
+    // slot, shared by all picks and both legs. Fires only on an
+    // RC fail with facts (strip left nothing or the re-run still
+    // failed) while the 60 s deadline still holds. The retry draft
+    // runs the FULL chain as a fresh pick; if it fails any gate
+    // the pick is done (Grade C -> re-pick), never a second retry
+    // and never a repair of the retry draft.
+    if (g.failedAt === "rc" && resultRetryEligible(g.rc) && !resultRetryUsed && Date.now() < deadline) {
+      resultRetryUsed = true;
+      log("slot_result_retry", { ...base, pick: p + 1, reason: g.rc.reason, source: g.rc.facts.source, leg: "main" });
+      const retryText = await callLLM(env, cur, { systemPrompt: LLM_SLOT_PROMPT + "\n\n" + resultFactsBlock(g.rc.facts), arabicOnly: true, returnBest: true });
+      if (retryText) {
+        llmText = retryText;
+        const g2 = await runSlotPickChain(env, cur, base, p + 1, retryText, false, { matchKeySet, rejectedMatchKeys });
+        if (g2.ok) {
+          return { ok: true, picked: cur, seen: curSeen, message: buildMessage("sports", g2.headline, g2.body, cur.sourceName), llmText: retryText, matchKey: g2.matchKey || cur.matchKey || null, newerItems: ladNewer };
+        }
+        if (g2.failedAt === "facts") log("slot_fact_fail", { ...base, pick: p + 1, bad: (g2.factBad || []).join(",").slice(0, 120) });
+        diag = { ok: false, reason: g2.reason, headline: g2.headline, body: g2.body, headlineRatio: g2.headlineRatio, bodyRatio: g2.bodyRatio };
+        retryFailedThisPick = true;
+        log("slot_result_retry_fail", { ...base, pick: p + 1, reason: g2.reason, source: g.rc.facts.source, leg: "main" });
       } else {
-        if (fin.fixed.length) log("slot_name_fix", { ...base, pick: p + 1, fixed: fin.fixed.join(",") });
-        diag = { ...diag, headline: fin.headline, body: fin.body };
+        log("slot_result_retry_fail", { ...base, pick: p + 1, reason: g.rc.reason, source: g.rc.facts.source, leg: "main" });
       }
-    }
-    if (diag.ok) {
-      // 2026-11-24 (Senegal/CAS): restoration-verb + why-context +
-      // staleness gates. Grade C (re-pick, never repair) — same
-      // doctrine as fact/gender: the repair preserves wording literally.
-      const wm = checkWriterMeaning(diag.headline, diag.body, cur);
-      if (!wm.ok && wm.reason === "fact-date-unsupported") {
-        // 2026-11-29 (audit Pass C N1): unsupported background month —
-        // delete the marker deterministically and re-run the gate; the
-        // post ships stripped, it is never dropped for this.
-        const stripped = stripFactDateUnsupported(diag.headline, diag.body, cur);
-        if (stripped) {
-          log("fact_date_stripped", { ...base, pick: p + 1, bad: (wm.bad || []).join(",").slice(0, 120) });
-          diag = { ...diag, headline: stripped.headline, body: stripped.body };
-        } else {
-          log("slot_fact_date_fail", { ...base, pick: p + 1, bad: (wm.bad || []).join(",").slice(0, 120) });
-          diag = { ...diag, ok: false, reason: wm.reason };
-        }
-      } else if (!wm.ok) {
-        log(wm.reason === "stale-framing" || wm.reason === "stale-current-scores" ? "slot_stale_fail" : wm.reason === "headline-body-current" ? "slot_current_fail" : wm.reason === "fact-date" ? "slot_fact_date_fail" : "slot_restoration_fail", { ...base, pick: p + 1, bad: wm.bad.join(",").slice(0, 120) });
-        diag = { ...diag, ok: false, reason: wm.reason };
-      }
-    }
-    if (diag.ok) {
-      // 2026-11-29 (Man City audit): result-claims gate — verify a
-      // finished scoreline / form count / manager pairing against the
-      // live schedule (ESPN first, FotMob fallback) before the slot
-      // is accepted. A fail is Grade C (re-pick, never repair), like
-      // every other invented-fact gate. A strippable fail removes the
-      // offending clause(s) and re-runs the writer + result gates
-      // once on the stripped text (Opus strip-and-rerun).
-      let rc = await checkResultClaims(env, diag.headline, diag.body, cur, Date.now(), base);
-      if (!rc.ok && rc.stripped) {
-        log("slot_result_stripped", { ...base, pick: p + 1, reason: rc.reason, stripped: (rc.bad || []).join(",").slice(0, 120) });
-        diag = { ...diag, headline: rc.stripped.headline, body: rc.stripped.body };
-        const wm2 = checkWriterMeaning(diag.headline, diag.body, cur);
-        if (!wm2.ok) {
-          diag = { ...diag, ok: false, reason: wm2.reason };
-        } else {
-          rc = await checkResultClaims(env, diag.headline, diag.body, cur, Date.now(), base);
-        }
-      }
-      if (diag.ok && !rc.ok) {
-        log("slot_result_claims_fail", { ...base, pick: p + 1, reason: rc.reason, bad: (rc.bad || []).join(",").slice(0, 120) });
-        diag = { ...diag, ok: false, reason: rc.reason };
-      }
-    }
-    if (diag.ok) {
-      const fc = checkSlotFacts(diag.headline, diag.body, cur);
-      if (!fc.ok) {
-        log("slot_fact_fail", { ...base, pick: p + 1, bad: fc.bad.join(",").slice(0, 120) });
-        diag = { ...diag, ok: false, reason: "fact-check" };
-      } else {
-        // 2026-11-25 (Gordon live-score incident): verify any score /
-        // fixture claim against FotMob live data BEFORE the match-dedup
-        // accept. A stale 1-0 presented as "current", or an unfinished
-        // match presented as a finished result, is Grade C (re-pick,
-        // never repair). Fetch failure fails OPEN (post as-is, logged).
-        const live = await checkLiveMatchFacts(env, diag.headline, diag.body, cur, Date.now(), base);
-        if (!live.ok) {
-          log(live.reason === "fixture-pairing" ? "slot_fixture_fail" : "slot_live_score_fail", { ...base, pick: p + 1, bad: (live.bad || []).join(",").slice(0, 120) });
-          diag = { ...diag, ok: false, reason: live.reason };
-        } else {
-          // MATCH-DEDUP post-time check (2026-11-23): the Arabic text's
-          // pair. Catches the roundup case (feed item was a multi-match
-          // article, so the pick-time check saw no pair) and any
-          // pick-time miss. A hit is Grade C -> re-pick below.
-          const mk = extractMatchKey(diag.headline + "\n" + diag.body, "ar");
-          // F-WAVE F-18 (27 Nov 2026): check the KNOWN item key too.
-          // The LLM text can use a team alias extractMatchKey misses
-          // (null), so a text-only check let a posted match through
-          // while cur.matchKey — stashed at pick time — was never
-          // compared against the registry.
-          const knownMk = cur.matchKey || null;
-          if (knownMk && (matchKeySet.has(knownMk) || rejectedMatchKeys.has(knownMk))) {
-            log("slot_match_dup", { ...base, pick: p + 1, key: knownMk, known: true });
-            rejectedMatchKeys.add(knownMk);
-            diag = { ...diag, ok: false, reason: "match-dup" };
-          } else if (mk) {
-            acceptedMatchKey = mk;
-            if (matchKeySet.has(mk) || rejectedMatchKeys.has(mk)) {
-              log("slot_match_dup", { ...base, pick: p + 1, key: mk });
-              rejectedMatchKeys.add(mk);
-              acceptedMatchKey = null;
-              diag = { ...diag, ok: false, reason: "match-dup" };
-            }
-          }
-        }
-      }
-    }
-    if (diag.ok) {
-      return { ok: true, picked: cur, seen: curSeen, message: buildMessage("sports", diag.headline, diag.body, cur.sourceName), llmText, matchKey: acceptedMatchKey || cur.matchKey || null, newerItems: ladNewer };
     }
     const grade = gradeSlotDiag(diag);
     const ratio = Math.max(diag.headlineRatio || 0, diag.bodyRatio || 0);
     if (!best || ratio > best.ratio) best = { grade, ratio, leg: "main", reason: diag.reason };
     log("slot_grade", { ...base, pick: p + 1, grade, reason: diag.reason, ratio: +ratio.toFixed(2) });
-    if (grade === "B" && llmText && repairs < SLOT_LADDER_MAX_REPAIRS && Date.now() < deadline) {
+    if (grade === "B" && llmText && repairs < SLOT_LADDER_MAX_REPAIRS && Date.now() < deadline && !retryFailedThisPick) {
       repairs++;
       const rep = await repairSlotLlm(env, cur, llmText);
       if (rep && rep.text) {
-        let rdiag = diagnoseSlotLlm(rep.text, { strictFiller: true });
-        let rFactFailed = false;
-        let rMatchDup = false;
-        let rLiveFailed = false;
-        let rLiveReason = "";
-        // 2026-11-23: same name-canonicalization + gender gate on the
-        // repaired text (the repair preserves wording literally, so a
-        // gender error in the draft survives it — the gate must re-run).
-        if (rdiag.ok) {
-          const rfin = finalizeSlotText(rdiag.headline, rdiag.body, cur);
-          if (!rfin.gender.ok) {
-            log("slot_gender_fail", { ...base, pick: p + 1, bad: rfin.gender.bad.join(",").slice(0, 120), repaired: true });
-            rdiag = { ...rdiag, ok: false, reason: "gender-check" };
+        // Man City gate v2 (TQ4/TQ5): the repaired draft runs the
+        // same full chain as a fresh pick (repaired log tag), and
+        // the retry fires on this leg too under the shared
+        // one-per-slot budget.
+        let rg = await runSlotPickChain(env, cur, base, p + 1, rep.text, true, { matchKeySet, rejectedMatchKeys });
+        if (rg.ok) {
+          return { ok: true, picked: cur, seen: curSeen, message: buildMessage("sports", rg.headline, rg.body, cur.sourceName), llmText: rep.text, matchKey: rg.matchKey || cur.matchKey || null, newerItems: ladNewer };
+        }
+        let rfs = repairFailState(rg, base, p + 1);
+        let rdiag = rfs.rdiag;
+        let rFactFailed = rfs.rFactFailed;
+        let rMatchDup = rfs.rMatchDup;
+        let rLiveFailed = rfs.rLiveFailed;
+        let rLiveReason = rfs.rLiveReason;
+        if (rg.failedAt === "rc" && resultRetryEligible(rg.rc) && !resultRetryUsed && Date.now() < deadline) {
+          resultRetryUsed = true;
+          log("slot_result_retry", { ...base, pick: p + 1, reason: rg.rc.reason, source: rg.rc.facts.source, leg: "repair" });
+          const retryText2 = await callLLM(env, cur, { systemPrompt: LLM_SLOT_PROMPT + "\n\n" + resultFactsBlock(rg.rc.facts), arabicOnly: true, returnBest: true });
+          if (retryText2) {
+            const rg2 = await runSlotPickChain(env, cur, base, p + 1, retryText2, false, { matchKeySet, rejectedMatchKeys });
+            if (rg2.ok) {
+              return { ok: true, picked: cur, seen: curSeen, message: buildMessage("sports", rg2.headline, rg2.body, cur.sourceName), llmText: retryText2, matchKey: rg2.matchKey || cur.matchKey || null, newerItems: ladNewer };
+            }
+            rfs = repairFailState(rg2, base, p + 1);
+            rdiag = rfs.rdiag; rFactFailed = rfs.rFactFailed; rMatchDup = rfs.rMatchDup; rLiveFailed = rfs.rLiveFailed; rLiveReason = rfs.rLiveReason;
+            log("slot_result_retry_fail", { ...base, pick: p + 1, reason: rg2.reason, source: rg.rc.facts.source, leg: "repair" });
           } else {
-            if (rfin.fixed.length) log("slot_name_fix", { ...base, pick: p + 1, fixed: rfin.fixed.join(","), repaired: true });
-            rdiag = { ...rdiag, headline: rfin.headline, body: rfin.body };
-          }
-        }
-        // 2026-11-24 (Senegal/CAS): same restoration/staleness gates
-        // on the repaired text (the repair preserves wording literally,
-        // so a reversed verb or missing why in the draft survives it).
-        if (rdiag.ok) {
-          const rwm = checkWriterMeaning(rdiag.headline, rdiag.body, cur);
-          if (!rwm.ok && rwm.reason === "fact-date-unsupported") {
-            // 2026-11-29 (audit Pass C N1): same deterministic strip on
-            // the repaired text — the LLM repair preserves wording
-            // literally, so an unsourced month survives it.
-            const rStripped = stripFactDateUnsupported(rdiag.headline, rdiag.body, cur);
-            if (rStripped) {
-              log("fact_date_stripped", { ...base, pick: p + 1, bad: (rwm.bad || []).join(",").slice(0, 120), repaired: true });
-              rdiag = { ...rdiag, headline: rStripped.headline, body: rStripped.body };
-            } else {
-              log("slot_fact_date_fail", { ...base, pick: p + 1, bad: (rwm.bad || []).join(",").slice(0, 120), repaired: true });
-              rdiag = { ...rdiag, ok: false, reason: rwm.reason };
-            }
-          } else if (!rwm.ok) {
-            log(rwm.reason === "stale-framing" || rwm.reason === "stale-current-scores" ? "slot_stale_fail" : rwm.reason === "headline-body-current" ? "slot_current_fail" : rwm.reason === "fact-date" ? "slot_fact_date_fail" : "slot_restoration_fail", { ...base, pick: p + 1, bad: rwm.bad.join(",").slice(0, 120), repaired: true });
-            rdiag = { ...rdiag, ok: false, reason: rwm.reason };
-          }
-        }
-        if (rdiag.ok) {
-          // 2026-11-29 (Man City audit): same result-claims gate on
-          // the repaired text (the repair preserves numbers literally,
-          // so a wrong scoreline in the draft survives it).
-          let rrc = await checkResultClaims(env, rdiag.headline, rdiag.body, cur, Date.now(), base);
-          if (!rrc.ok && rrc.stripped) {
-            log("slot_result_stripped", { ...base, pick: p + 1, reason: rrc.reason, stripped: (rrc.bad || []).join(",").slice(0, 120), repaired: true });
-            rdiag = { ...rdiag, headline: rrc.stripped.headline, body: rrc.stripped.body };
-            const rwm2 = checkWriterMeaning(rdiag.headline, rdiag.body, cur);
-            if (!rwm2.ok) {
-              rdiag = { ...rdiag, ok: false, reason: rwm2.reason };
-            } else {
-              rrc = await checkResultClaims(env, rdiag.headline, rdiag.body, cur, Date.now(), base);
-            }
-          }
-          if (rdiag.ok && !rrc.ok) {
-            log("slot_result_claims_fail", { ...base, pick: p + 1, reason: rrc.reason, bad: (rrc.bad || []).join(",").slice(0, 120), repaired: true });
-            rdiag = { ...rdiag, ok: false, reason: rrc.reason };
-          }
-        }
-        if (rdiag.ok) {
-          const rfc = checkSlotFacts(rdiag.headline, rdiag.body, cur);
-          if (rfc.ok) {
-            // 2026-11-25 (Gordon): same live-score / result-finality
-            // gate on the repaired text (the repair preserves numbers
-            // literally, so a stale score in the draft survives it).
-            const rlive = await checkLiveMatchFacts(env, rdiag.headline, rdiag.body, cur, Date.now(), base);
-            if (!rlive.ok) {
-              log(rlive.reason === "fixture-pairing" ? "slot_fixture_fail" : "slot_live_score_fail", { ...base, pick: p + 1, bad: (rlive.bad || []).join(",").slice(0, 120), repaired: true });
-              rLiveFailed = true;
-              rLiveReason = rlive.reason;
-              rFactFailed = true;
-            } else {
-              // MATCH-DEDUP on the repaired text (same backstop as the
-              // main path). A hit is Grade C -> re-pick, never a second
-              // repair (the repair prompt preserves the match).
-              const rmk = extractMatchKey(rdiag.headline + "\n" + rdiag.body, "ar");
-              // F-WAVE F-18 (27 Nov 2026): known-key check, as in the
-              // main ladder path above.
-              const rKnownMk = cur.matchKey || null;
-              if (rKnownMk && (matchKeySet.has(rKnownMk) || rejectedMatchKeys.has(rKnownMk))) {
-                log("slot_match_dup", { ...base, pick: p + 1, key: rKnownMk, repaired: true, known: true });
-                rejectedMatchKeys.add(rKnownMk);
-                rMatchDup = true;
-              } else if (rmk && (matchKeySet.has(rmk) || rejectedMatchKeys.has(rmk))) {
-                log("slot_match_dup", { ...base, pick: p + 1, key: rmk, repaired: true });
-                rejectedMatchKeys.add(rmk);
-                rMatchDup = true;
-              } else {
-                return { ok: true, picked: cur, seen: curSeen, message: buildMessage("sports", rdiag.headline, rdiag.body, cur.sourceName), llmText: rep.text, matchKey: rmk || cur.matchKey || null, newerItems: ladNewer };
-              }
-            }
-          }
-          if (!rMatchDup && !rLiveFailed) {
-            log("slot_fact_fail", { ...base, pick: p + 1, bad: rfc.bad.join(",").slice(0, 120), repaired: true });
-            rFactFailed = true;
-          } else {
-            rFactFailed = true; // match-dup is Grade C (re-pick) like a fact fail
+            log("slot_result_retry_fail", { ...base, pick: p + 1, reason: rg.rc.reason, source: rg.rc.facts.source, leg: "repair" });
           }
         }
         const rgrade = rFactFailed ? "C" : gradeSlotDiag(rdiag);
@@ -11326,7 +11398,10 @@ async function espnTeamSchedules(env, latin) {
 // All FT fixtures vs the opponent within 90 days before pubTs,
 // newest first. The opponent is matched by normalized display name
 // (espnTeamKey) — it may be unmapped in ESPN_TEAM_IDS. Each entry:
-// {dateMs, subjGoals, oppGoals} from the SUBJECT team's perspective.
+// {dateMs, subjGoals, oppGoals, id, venue} from the SUBJECT team's
+// perspective — id is the ESPN event id, venue is "home"/"away" for
+// the subject. (2026-11-29, Man City gate v2: id + venue ride along
+// so verifyScoreClaim can build the structured facts object.)
 function espnFixturesVs(events, subjectId, oppKey, pubTs) {
   const out = [];
   const floor = pubTs - 90 * 86400000;
@@ -11337,7 +11412,7 @@ function espnFixturesVs(events, subjectId, oppKey, pubTs) {
     if (!subjHome && !subjAway) continue;
     const oppName = subjHome ? e.awayName : e.homeName;
     if (espnTeamKey(oppName) !== oppKey) continue;
-    out.push({ dateMs: e.dateMs, subjGoals: subjHome ? e.homeGoals : e.awayGoals, oppGoals: subjHome ? e.awayGoals : e.homeGoals });
+    out.push({ dateMs: e.dateMs, subjGoals: subjHome ? e.homeGoals : e.awayGoals, oppGoals: subjHome ? e.awayGoals : e.homeGoals, id: e.id || null, venue: subjHome ? "home" : "away" });
   }
   return out;
 }
@@ -11426,14 +11501,38 @@ function claimWinner(c) {
   }
   return undefined;
 }
+// Man City gate v2 (2026-11-29, trio TQ1): the structured score
+// facts for ONE fixture, from the claim's first-team perspective.
+// ref is an oriented fixture {dateMs, firstGoals, otherGoals, id,
+// venue} — id/venue may be null on the FotMob leg (no event id,
+// no venue in the day-bundle route); a missing field is null, never
+// invented. winner is the first team's Arabic id, the opponent's id,
+// or the literal "draw".
+function scoreFactsFor(c, ref, source) {
+  if (!ref) return null;
+  const other = c.pair.find((id) => id !== c.firstId) || c.pair[0];
+  const winner = ref.firstGoals > ref.otherGoals ? c.firstId : ref.otherGoals > ref.firstGoals ? other : "draw";
+  return {
+    kind: "score", team: c.firstId, opponent: other,
+    fixture_date: new Date(ref.dateMs).toISOString().slice(0, 10),
+    venue: ref.venue || null,
+    score_for: ref.firstGoals, score_against: ref.otherGoals,
+    winner, claimed_raw: c.clause || "",
+    source, source_event_id: ref.id || null,
+    fetched_at: new Date().toISOString(),
+  };
+}
 // Pure verification of a claim against candidate fixtures (newest
 // first, each {dateMs, firstGoals, otherGoals} from the firstId
 // team's perspective). Direction first, then score multiset, then
 // month — the month is checked against a SCORE-MATCHING fixture when
-// one exists (Opus #6), not blindly against the newest. Returns null
-// (pass) or {reason, bad}.
-function checkClaimVsFixtures(c, fixtures, claimMonth, shootout) {
-  if (!fixtures || !fixtures.length) return { reason: "result_unresolved", bad: ["no-fixture:" + c.pair.join("|")] };
+// one exists (Opus #6), not blindly against the newest. Returns
+// {ok:true, facts, shootout?} on pass or {reason, bad, facts} on
+// fail (2026-11-29, Man City gate v2: facts ride on BOTH paths so
+// the ladder's retry can use them; source is the leg that resolved
+// the fixture, "espn" or "fotmob").
+function checkClaimVsFixtures(c, fixtures, claimMonth, shootout, source) {
+  if (!fixtures || !fixtures.length) return { reason: "result_unresolved", bad: ["no-fixture:" + c.pair.join("|")], facts: null };
   if (shootout) {
     // The shootout TALLY is not an FT score and the shootout winner
     // is not decidable from the schedule (no shootout detail in the
@@ -11443,12 +11542,12 @@ function checkClaimVsFixtures(c, fixtures, claimMonth, shootout) {
     // caller logs shootout_tally_unverified).
     const ref = fixtures[0];
     if (ref.firstGoals !== ref.otherGoals) {
-      return { reason: "result_score_mismatch", bad: ["shootout:" + c.pair.join("|") + " ft " + ref.firstGoals + "-" + ref.otherGoals + " not a draw"] };
+      return { reason: "result_score_mismatch", bad: ["shootout:" + c.pair.join("|") + " ft " + ref.firstGoals + "-" + ref.otherGoals + " not a draw"], facts: scoreFactsFor(c, ref, source) };
     }
     if (claimMonth && !monthMatches(ref.dateMs, claimMonth)) {
-      return { reason: "result_month_mismatch", bad: ["month:" + c.pair.join("|") + " claimed " + claimMonth.month + (claimMonth.day ? "/" + claimMonth.day : "") + " fixture " + new Date(ref.dateMs).toISOString().slice(0, 10)] };
+      return { reason: "result_month_mismatch", bad: ["month:" + c.pair.join("|") + " claimed " + claimMonth.month + (claimMonth.day ? "/" + claimMonth.day : "") + " fixture " + new Date(ref.dateMs).toISOString().slice(0, 10)], facts: scoreFactsFor(c, ref, source) };
     }
-    return null;
+    return { ok: true, facts: scoreFactsFor(c, ref, source), shootout: true };
   }
   const scoreMatch = (f) => {
     if (c.score) {
@@ -11466,7 +11565,7 @@ function checkClaimVsFixtures(c, fixtures, claimMonth, shootout) {
   const hasScore = !!(c.score || (c.teamGoals !== null && c.teamGoals !== undefined));
   if (hasScore && !matching.length) {
     const latest = fixtures[0];
-    return { reason: "result_score_mismatch", bad: ["score:" + c.pair.join("|") + " claimed " + (c.score ? c.score.a + "-" + c.score.b : c.teamGoals + " goals") + " latest " + latest.firstGoals + "-" + latest.otherGoals] };
+    return { reason: "result_score_mismatch", bad: ["score:" + c.pair.join("|") + " claimed " + (c.score ? c.score.a + "-" + c.score.b : c.teamGoals + " goals") + " latest " + latest.firstGoals + "-" + latest.otherGoals], facts: scoreFactsFor(c, latest, source) };
   }
   const ref = matching.length ? matching[0] : fixtures[0];
   const claimedWinner = claimWinner(c);
@@ -11474,7 +11573,7 @@ function checkClaimVsFixtures(c, fixtures, claimMonth, shootout) {
     const other = c.pair.find((id) => id !== c.firstId);
     const realWinner = ref.firstGoals > ref.otherGoals ? c.firstId : ref.otherGoals > ref.firstGoals ? other : null;
     if (claimedWinner !== realWinner) {
-      return { reason: "result_inverted", bad: ["winner:" + c.pair.join("|") + " claimed " + (claimedWinner || "draw") + " real " + (realWinner || "draw")] };
+      return { reason: "result_inverted", bad: ["winner:" + c.pair.join("|") + " claimed " + (claimedWinner || "draw") + " real " + (realWinner || "draw")], facts: scoreFactsFor(c, ref, source) };
     }
   }
   if (claimMonth) {
@@ -11482,21 +11581,23 @@ function checkClaimVsFixtures(c, fixtures, claimMonth, shootout) {
       ? matching.some((f) => monthMatches(f.dateMs, claimMonth))
       : monthMatches(ref.dateMs, claimMonth);
     if (!okMonth) {
-      return { reason: "result_month_mismatch", bad: ["month:" + c.pair.join("|") + " claimed " + claimMonth.month + (claimMonth.day ? "/" + claimMonth.day : "") + " fixture " + new Date(ref.dateMs).toISOString().slice(0, 10)] };
+      return { reason: "result_month_mismatch", bad: ["month:" + c.pair.join("|") + " claimed " + claimMonth.month + (claimMonth.day ? "/" + claimMonth.day : "") + " fixture " + new Date(ref.dateMs).toISOString().slice(0, 10)], facts: scoreFactsFor(c, ref, source) };
     }
   }
-  return null;
+  return { ok: true, facts: scoreFactsFor(c, ref, source) };
 }
-// Verify ONE pair-2 scoreline claim. Returns null (pass),
-// {reason, bad, source} on fail, or {reason:"result_nodata", ...}
-// when both legs are down. Fixture search: ESPN schedules for the
+// Verify ONE pair-2 scoreline claim. Returns {ok:true, source,
+// shootout, facts} on pass, {reason, bad, source, facts} on fail,
+// or {reason:"result_nodata"/"result_unresolved", facts:null} when
+// no fixture can be resolved. Fixture search: ESPN schedules for the
 // firstId team (or the other team when the first is unmapped),
 // latest FT vs the opponent within 90 days; FotMob fallback when
-// ESPN cannot resolve.
+// ESPN cannot resolve. facts is null exactly when no fixture was
+// resolved (2026-11-29, Man City gate v2, trio TQ1).
 async function verifyScoreClaim(env, c, pubTs) {
   const firstId = c.firstId, otherId = c.pair.find((id) => id !== firstId) || c.pair[0];
   const latFirst = arToLatinTeamMap().get(firstId), latOther = arToLatinTeamMap().get(otherId);
-  if (!latFirst || !latOther) return { reason: "result_unresolved", bad: ["unmapped-team:" + (latFirst ? otherId : firstId)] };
+  if (!latFirst || !latOther) return { reason: "result_unresolved", bad: ["unmapped-team:" + (latFirst ? otherId : firstId)], facts: null };
   const claimMonth = claimMonthIn(c.clause);
   const shootout = /ركلات الترجيح|ركلات الجزاء|بركلات/.test(c.clause);
   let espnMapped = false, espnDown = false;
@@ -11509,18 +11610,20 @@ async function verifyScoreClaim(env, c, pubTs) {
     if (!fixtures.length) continue;
     const oriented = fixtures.map((f) => {
       const subjIsFirst = subjId === firstId;
-      return { dateMs: f.dateMs, firstGoals: subjIsFirst ? f.subjGoals : f.oppGoals, otherGoals: subjIsFirst ? f.oppGoals : f.subjGoals };
+      return { dateMs: f.dateMs, firstGoals: subjIsFirst ? f.subjGoals : f.oppGoals, otherGoals: subjIsFirst ? f.oppGoals : f.subjGoals, id: f.id || null, venue: subjIsFirst ? (f.venue || null) : (f.venue === "home" ? "away" : f.venue === "away" ? "home" : null) };
     });
-    const r = checkClaimVsFixtures(c, oriented, claimMonth, shootout);
-    return r ? { ...r, source: "espn" } : { ok: true, source: "espn", shootout };
+    const r = checkClaimVsFixtures(c, oriented, claimMonth, shootout, "espn");
+    if (r.ok) return { ok: true, source: "espn", shootout: !!r.shootout, facts: r.facts };
+    return { ...r, source: "espn" };
   }
   const fm = await fmFixtureFor(env, latFirst, latOther, pubTs, claimMonth?.day || null, claimMonth?.month || null);
   if (fm.found) {
-    const r = checkClaimVsFixtures(c, [{ dateMs: fm.dateMs, firstGoals: fm.firstGoals, otherGoals: fm.otherGoals }], claimMonth, shootout);
-    return r ? { ...r, source: "fotmob" } : { ok: true, source: "fotmob", shootout };
+    const r = checkClaimVsFixtures(c, [{ dateMs: fm.dateMs, firstGoals: fm.firstGoals, otherGoals: fm.otherGoals, id: null, venue: null }], claimMonth, shootout, "fotmob");
+    if (r.ok) return { ok: true, source: "fotmob", shootout: !!r.shootout, facts: r.facts };
+    return { ...r, source: "fotmob" };
   }
-  if (fm.fetchFailed || espnDown) return { reason: "result_nodata", bad: ["both-down"] };
-  return { reason: "result_unresolved", bad: ["no-fixture:" + c.pair.join("|")] };
+  if (fm.fetchFailed || espnDown) return { reason: "result_nodata", bad: ["both-down"], facts: null };
+  return { reason: "result_unresolved", bad: ["no-fixture:" + c.pair.join("|")], facts: null };
 }
 // A number token near a result verb that no parser resolved
 // (Opus-2 (a)): digits or number words, excluding form windows
@@ -11604,26 +11707,48 @@ function extractFormClaims(headline, body) {
   }
   return out;
 }
+// Man City gate v2 (2026-11-29, trio TQ1): the structured form
+// facts for ONE window — the TRUE counts from the same matches
+// array espnFormOf counted, most recent first. sequence is e.g.
+// "WWDLW" (W/D/L per fixture, most recent first); as_of is the ISO
+// date of the latest fixture counted.
+function formFactsFor(f, matches, espnTeamId, got) {
+  if (!matches || !matches.length) return null;
+  const seq = matches.map((e) => {
+    const g = e.homeId === espnTeamId ? e.homeGoals : e.awayGoals;
+    const o = e.homeId === espnTeamId ? e.awayGoals : e.homeGoals;
+    return g > o ? "W" : g === o ? "D" : "L";
+  }).join("");
+  return {
+    kind: "form", team: f.teamId, window: f.window,
+    wins: got.wins, draws: got.draws, losses: got.losses,
+    sequence: seq, as_of: new Date(matches[0].dateMs).toISOString().slice(0, 10),
+    claimed_raw: f.clause || "", source: "espn",
+    fetched_at: new Date().toISOString(),
+  };
+}
 // Verify ONE form claim against the ESPN schedules (FotMob has no
 // schedule endpoint, so an unmapped team's form is unverifiable).
 // Pass when EITHER the all-competitions window OR the league-only
 // window matches exactly (Opus's either/or). Returns null (pass) or
-// {reason, bad, source}.
+// {reason, bad, source, facts} — facts is the TRUE form (TQ1) on a
+// count mismatch, null when nothing was resolved.
 async function verifyFormClaim(env, f, pubTs) {
-  if (f.count === null || f.count === undefined) return { reason: "result_unresolved", bad: ["unparsed-form:" + f.outcome + "/" + f.window] };
-  if (!f.teamId) return { reason: "result_unresolved", bad: ["form-no-team"] };
+  if (f.count === null || f.count === undefined) return { reason: "result_unresolved", bad: ["unparsed-form:" + f.outcome + "/" + f.window], facts: null };
+  if (!f.teamId) return { reason: "result_unresolved", bad: ["form-no-team"], facts: null };
   const latin = arToLatinTeamMap().get(f.teamId);
-  if (!latin) return { reason: "result_unresolved", bad: ["unmapped-team:" + f.teamId] };
+  if (!latin) return { reason: "result_unresolved", bad: ["unmapped-team:" + f.teamId], facts: null };
   const sched = await espnTeamSchedules(env, latin);
-  if (!sched.mapped) return { reason: "result_unresolved", bad: ["form-unmapped:" + f.teamId] };
-  if (sched.down) return { reason: "result_nodata", bad: ["both-down"] };
+  if (!sched.mapped) return { reason: "result_unresolved", bad: ["form-unmapped:" + f.teamId], facts: null };
+  if (sched.down) return { reason: "result_nodata", bad: ["both-down"], facts: null };
   const allComp = espnLastN(sched.events, pubTs, f.window);
   const leagueOnly = espnLastN(sched.domesticEvents, pubTs, f.window);
-  if (!allComp && !leagueOnly) return { reason: "result_unresolved", bad: ["incomplete-window:" + f.window] };
+  if (!allComp && !leagueOnly) return { reason: "result_unresolved", bad: ["incomplete-window:" + f.window], facts: null };
   const match = (matches) => matches && espnFormOf(matches, sched.id)[f.outcome] === f.count;
   if (match(allComp) || match(leagueOnly)) return { ok: true, source: "espn" };
-  const got = espnFormOf(allComp || leagueOnly, sched.id);
-  return { reason: "form_count_mismatch", bad: ["form:" + f.teamId + " " + f.outcome + "=" + f.count + "/" + f.window + " got " + JSON.stringify(got)] };
+  const used = allComp || leagueOnly;
+  const got = espnFormOf(used, sched.id);
+  return { reason: "form_count_mismatch", bad: ["form:" + f.teamId + " " + f.outcome + "=" + f.count + "/" + f.window + " got " + JSON.stringify(got)], facts: formFactsFor(f, used, sched.id, got) };
 }
 // R5 manager+club pairs (v1): only managers VERIFIED live are
 // checkable. Enzo Maresca = Manchester City manager since 29 Jun
@@ -11696,10 +11821,13 @@ function claimLocation(headline, clause) {
   return hClauses.includes(String(clause || "").trim()) ? "headline" : "body";
 }
 // The gate. -> {ok:true, checked, claims, source} or
-// {ok:false, reason, bad, stripped}. checked=false means zero
-// result/form/manager claims (fail-open only when there is nothing
-// to verify — Fable's rule). Every verdict is logged to the guard
-// log with the slot id (base) — Opus's trace requirement.
+// {ok:false, reason, bad, stripped, facts}. facts is the structured
+// truth (TQ1) on a mismatch — null when nothing was resolved
+// (unresolved/nodata), which is the single retry-eligibility check.
+// checked=false means zero result/form/manager claims (fail-open
+// only when there is nothing to verify — Fable's rule). Every verdict
+// is logged to the guard log with the slot id (base) — Opus's trace
+// requirement.
 async function checkResultClaims(env, headline, body, item, pubTs, base = {}) {
   const text = (headline || "") + "\n" + (body || "");
   const draftTeams = arTeamPositions(text);
@@ -11710,18 +11838,18 @@ async function checkResultClaims(env, headline, body, item, pubTs, base = {}) {
   const sources = new Set();
   let checked = 0;
   let shootoutUnverified = false;
-  const fail = (reason, bad, clause, manager) => {
+  const fail = (reason, bad, clause, manager, facts) => {
     const location = claimLocation(headline, clause);
     let stripped = null;
     if (location === "body" && clause) stripped = stripResultClaims(headline, body, [clause]);
     else if (manager) stripped = stripManagerName(headline, body, manager);
     log("slot_result_claims", { ...base, ok: false, reason, bad: (bad || []).join(",").slice(0, 200), checked, source: [...sources].join("+") || "none" });
-    return { ok: false, reason, bad, stripped };
+    return { ok: false, reason, bad, stripped, facts: facts || null };
   };
   for (const m of mgrClaims) {
     checked++;
     if (m.teamId !== m.verifiedTeamId) {
-      return fail("manager_unverified", ["manager:" + m.manager + " with " + m.teamId + " verified:" + m.verifiedTeamId], m.clause, m.manager);
+      return fail("manager_unverified", ["manager:" + m.manager + " with " + m.teamId + " verified:" + m.verifiedTeamId], m.clause, m.manager, { kind: "manager", manager: m.manager, team: m.verifiedTeamId, claimed_team: m.teamId, source: "verified-table", fetched_at: new Date().toISOString() });
     }
   }
   for (const c of claims) {
@@ -11731,7 +11859,15 @@ async function checkResultClaims(env, headline, body, item, pubTs, base = {}) {
     if ((c.score === null || c.score === undefined) && (c.teamGoals === null || c.teamGoals === undefined)) {
       if (AR_WIN_VERB_RE.test(c.clause) || AR_LOSE_VERB_RE.test(c.clause)) {
         const num = unparsedNumberIn(c.clause);
-        if (num) return fail("unparsed_result_claim", ["unparsed:" + num + " in " + c.clause.slice(0, 60)], c.clause);
+        if (num) {
+          // 2026-11-29 (Man City gate v2, trio TQ3): the fixture IS
+          // known here, only the wording failed to parse — resolve
+          // it so the ladder can retry with the true facts. facts
+          // null (unresolvable) means no retry, same as unresolved.
+          const vr = await verifyScoreClaim(env, c, pubTs);
+          if (vr.source) sources.add(vr.source);
+          return fail("unparsed_result_claim", ["unparsed:" + num + " in " + c.clause.slice(0, 60)], c.clause, undefined, vr.facts || null);
+        }
         // Scoreless result claim ("فاز سيتي على ليفربول", no score):
         // direction is still verifiable below; the missing score is
         // checkResultHasScore's territory, not this gate's.
@@ -11740,7 +11876,7 @@ async function checkResultClaims(env, headline, body, item, pubTs, base = {}) {
     const r = await verifyScoreClaim(env, c, pubTs);
     if (r.source) sources.add(r.source);
     if (r.ok) { checked++; if (r.shootout) shootoutUnverified = true; continue; }
-    return fail(r.reason, r.bad, c.clause);
+    return fail(r.reason, r.bad, c.clause, undefined, r.facts || null);
   }
   const covered = new Set(claims.map((c) => c.clause));
   const allClauses = text.split(/[.!؟؛،\n]+/).map((s) => s.trim()).filter(Boolean);
@@ -11759,7 +11895,7 @@ async function checkResultClaims(env, headline, body, item, pubTs, base = {}) {
       const r = await verifyScoreClaim(env, c1, pubTs);
       if (r.source) sources.add(r.source);
       if (r.ok) { checked++; if (r.shootout) shootoutUnverified = true; continue; }
-      return fail(r.reason, r.bad, cl);
+      return fail(r.reason, r.bad, cl, undefined, r.facts || null);
     }
     return fail("result_unresolved", ["unknown-team:" + pos[0].id], cl);
   }
@@ -11767,7 +11903,7 @@ async function checkResultClaims(env, headline, body, item, pubTs, base = {}) {
     const r = await verifyFormClaim(env, f, pubTs);
     if (r.source) sources.add(r.source);
     if (r.ok) { checked++; continue; }
-    return fail(r.reason, r.bad, f.clause);
+    return fail(r.reason, r.bad, f.clause, undefined, r.facts || null);
   }
   if (checked === 0) {
     log("slot_result_claims", { ...base, ok: true, checked: false, claims: 0, source: "no-claims" });
@@ -12419,4 +12555,4 @@ export {
 
 // Man City result-claims gate (2026-11-29): test-only named exports
 // for test-result-claims-2026-11-29.mjs. No runtime behaviour.
-export { checkResultClaims, extractFormClaims, extractManagerClaims, stripResultClaims, stripManagerName, espnTeamKey, espnParseEvent, espnFixturesVs, espnLastN, espnFormOf, checkClaimVsFixtures, claimWinner, claimMonthIn, unparsedNumberIn, ESPN_TEAM_IDS, MANAGER_CLUB_VERIFIED };
+export { checkResultClaims, extractFormClaims, extractManagerClaims, stripResultClaims, stripManagerName, espnTeamKey, espnParseEvent, espnFixturesVs, espnLastN, espnFormOf, checkClaimVsFixtures, claimWinner, claimMonthIn, unparsedNumberIn, ESPN_TEAM_IDS, MANAGER_CLUB_VERIFIED, resultFactsBlock, resultRetryEligible };
