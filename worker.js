@@ -2576,6 +2576,14 @@ function gradeSlotDiag(diag) {
   if (r === "womens-qualifier") return "C"; // 2026-11-25: women's story without "للسيدات" — re-pick, never repair
   if (r === "stale-current-scores") return "C"; // 2026-11-25: "current results" from a >15-min-old source — re-pick, never repair
   if (r === "headline-body-current") return "C"; // 2026-11-25: headline promises the present, body is history only — re-pick, never repair
+  if (r === "result_inverted") return "C"; // 2026-11-29 (Man City audit): claimed winner != real winner — re-pick, never repair
+  if (r === "result_score_mismatch") return "C"; // 2026-11-29 (Man City audit): claimed scoreline != the fixture's scoreline — re-pick, never repair
+  if (r === "result_month_mismatch") return "C"; // 2026-11-29 (Man City audit): claimed month/day != the fixture's date — re-pick, never repair
+  if (r === "form_count_mismatch") return "C"; // 2026-11-29 (Man City audit): claimed W/D/L count != the last N — re-pick, never repair
+  if (r === "manager_unverified") return "C"; // 2026-11-29 (Man City audit): verified manager paired with the wrong club — re-pick, never repair
+  if (r === "result_unresolved") return "C"; // 2026-11-29 (Man City audit): result/form claim with no locatable fixture — re-pick, never repair
+  if (r === "result_nodata") return "C"; // 2026-11-29 (Man City audit): both schedule legs down, claim unverifiable — re-pick, never repair
+  if (r === "unparsed_result_claim") return "C"; // 2026-11-29 (Man City audit): result verb next to an unparseable number — re-pick, never repair
   return "C";
 }
 
@@ -5092,6 +5100,30 @@ async function slotLadder(env, page, date, picked, seen, base, attempt, extraMat
       }
     }
     if (diag.ok) {
+      // 2026-11-29 (Man City audit): result-claims gate — verify a
+      // finished scoreline / form count / manager pairing against the
+      // live schedule (ESPN first, FotMob fallback) before the slot
+      // is accepted. A fail is Grade C (re-pick, never repair), like
+      // every other invented-fact gate. A strippable fail removes the
+      // offending clause(s) and re-runs the writer + result gates
+      // once on the stripped text (Opus strip-and-rerun).
+      let rc = await checkResultClaims(env, diag.headline, diag.body, cur, Date.now(), base);
+      if (!rc.ok && rc.stripped) {
+        log("slot_result_stripped", { ...base, pick: p + 1, reason: rc.reason, stripped: (rc.bad || []).join(",").slice(0, 120) });
+        diag = { ...diag, headline: rc.stripped.headline, body: rc.stripped.body };
+        const wm2 = checkWriterMeaning(diag.headline, diag.body, cur);
+        if (!wm2.ok) {
+          diag = { ...diag, ok: false, reason: wm2.reason };
+        } else {
+          rc = await checkResultClaims(env, diag.headline, diag.body, cur, Date.now(), base);
+        }
+      }
+      if (diag.ok && !rc.ok) {
+        log("slot_result_claims_fail", { ...base, pick: p + 1, reason: rc.reason, bad: (rc.bad || []).join(",").slice(0, 120) });
+        diag = { ...diag, ok: false, reason: rc.reason };
+      }
+    }
+    if (diag.ok) {
       const fc = checkSlotFacts(diag.headline, diag.body, cur);
       if (!fc.ok) {
         log("slot_fact_fail", { ...base, pick: p + 1, bad: fc.bad.join(",").slice(0, 120) });
@@ -5171,6 +5203,26 @@ async function slotLadder(env, page, date, picked, seen, base, attempt, extraMat
           if (!rwm.ok) {
             log(rwm.reason === "stale-framing" || rwm.reason === "stale-current-scores" ? "slot_stale_fail" : rwm.reason === "headline-body-current" ? "slot_current_fail" : "slot_restoration_fail", { ...base, pick: p + 1, bad: rwm.bad.join(",").slice(0, 120), repaired: true });
             rdiag = { ...rdiag, ok: false, reason: rwm.reason };
+          }
+        }
+        if (rdiag.ok) {
+          // 2026-11-29 (Man City audit): same result-claims gate on
+          // the repaired text (the repair preserves numbers literally,
+          // so a wrong scoreline in the draft survives it).
+          let rrc = await checkResultClaims(env, rdiag.headline, rdiag.body, cur, Date.now(), base);
+          if (!rrc.ok && rrc.stripped) {
+            log("slot_result_stripped", { ...base, pick: p + 1, reason: rrc.reason, stripped: (rrc.bad || []).join(",").slice(0, 120), repaired: true });
+            rdiag = { ...rdiag, headline: rrc.stripped.headline, body: rrc.stripped.body };
+            const rwm2 = checkWriterMeaning(rdiag.headline, rdiag.body, cur);
+            if (!rwm2.ok) {
+              rdiag = { ...rdiag, ok: false, reason: rwm2.reason };
+            } else {
+              rrc = await checkResultClaims(env, rdiag.headline, rdiag.body, cur, Date.now(), base);
+            }
+          }
+          if (rdiag.ok && !rrc.ok) {
+            log("slot_result_claims_fail", { ...base, pick: p + 1, reason: rrc.reason, bad: (rrc.bad || []).join(",").slice(0, 120), repaired: true });
+            rdiag = { ...rdiag, ok: false, reason: rrc.reason };
           }
         }
         if (rdiag.ok) {
@@ -10602,6 +10654,730 @@ async function checkLiveMatchFacts(env, headline, body, item, nowMs, base = {}) 
   return { ok: true, checked: true, failopen: anyFailopen };
 }
 
+// ---------- Man City result-claims gate (2026-11-29) ----------
+// Trio design (mancity-comparison.md §5-§7 + §9 addendum): a finished
+// result claim in a slot draft (scoreline + direction, month, form
+// counts, manager+club) is verified against the live SCHEDULE —
+// ESPN first, FotMob fallback — before the slot is accepted. The
+// Man City post (27 Nov 2026, post 122115038163518080) inverted a
+// result (Liverpool 0-3 City, 11 Oct 2026, posted as a 3-0 City
+// defeat in November) and no gate saw it: checkFactDate (PR #91,
+// not live on 27 Nov) is BG-scoped and passes this caption ([verify]
+// 29 Nov: the real checkFactDate on the caption -> {ok:true}); the
+// live gate only checks scores framed current/final against
+// today/yesterday's FotMob bundles, and a 47-day-old fixture is
+// outside its window. This gate closes that hole.
+// Placement: slotLadder, right after the checkWriterMeaning block,
+// before checkSlotFacts — checkFactDate does not exist on main
+// (PR #91 unmerged), and checkWriterMeaning is sync so the async
+// gate cannot live inside it. Fail is Grade C (re-pick, never
+// repair), like every other invented-fact gate in this file.
+// Scope limits (v1, documented in the PR body): the FotMob fallback
+// is date-bounded (exact day, or today/yesterday — the day-bundle
+// route has no team schedule, so a 90-day bundle scan would eat the
+// subrequest budget); ESPN is the workhorse. Teams with no Latin
+// name in MATCH_TEAMS_EN cannot be resolved by either leg — a
+// result claim naming one fails closed (result_unresolved, Opus-2
+// (e)); extending MATCH_TEAMS_EN for bra.1/por.1/tur.1/sco.1/arg.1
+// clubs is the follow-up that shrinks that rate. R5 manager checks
+// cover verified pairs only (Maresca+City); no live manager source
+// exists (ESPN teams/382 returns coaches:null, FotMob /api/teams
+// 404s). A shootout tally and the shootout winner are NOT verifiable
+// (no shootout detail in the schedule payload) — the gate verifies
+// the FT-draw premise + the month instead, and logs
+// shootout_tally_unverified on a pass. Fable's retry-with-facts is NOT
+// implemented in v1 (it needs a prompt change): when stripping
+// leaves nothing, the ladder advances instead — the convergent
+// effect (no bad post publishes) is the same. Opus's hold timings
+// (15 min x2; Opus-2: 10 min x1) were considered and NOT adopted:
+// the §6 pick is Fable/GPT-6.2 drop-and-advance.
+// ESPN team ids, seeded 29 Nov 2026 from live site.api.espn.com
+// league team lists, matched against the worker's LONGEST Latin
+// name per Arabic id (arToLatinTeamMap returns the longest —
+// only its espnTeamKey is ever queried at runtime).
+// Key = espnTeamKey(longest Latin). Only CONFIDENT exact matches
+// are embedded; ambiguous or unmatched teams stay unmapped and
+// fall back to FotMob in checkResultClaims (fail-closed).
+// Egypt (egy.1) and Algeria (alg.1) have NO ESPN league on
+// site.api — those teams are unmapped by design.
+// Refresh yearly: promotion/relegation rots this table.
+const ESPN_TEAM_IDS = {
+  "abha": ["ksa.1", "21833"], // Abha <- abha (ابها)
+  "ajax": ["ned.1", "139"], // Ajax Amsterdam <- ajax (اياكس)
+  "al ahli jeddah": ["ksa.1", "8346"], // Al Ahli <- al ahli jeddah (الاهلي)
+  "al ettifaq": ["ksa.1", "8363"], // Al Ettifaq <- al ettifaq (الاتفاق)
+  "al faisaly": ["ksa.1", "21446"], // Al Faisaly <- al faisaly (الفيسلي)
+  "al fateh": ["ksa.1", "13033"], // Al Fateh <- al fateh fc (الفتح)
+  "al fayha": ["ksa.1", "21827"], // Al Fayha <- al fayha (الفيحاء)
+  "al hazem": ["ksa.1", "21964"], // Al Hazem <- al hazem (الحسم)
+  "al hilal saudi": ["ksa.1", "929"], // Al Hilal <- al hilal saudi fc (الهلال)
+  "al ittihad": ["ksa.1", "2276"], // Al Ittihad <- al ittihad fc (الاتحاد)
+  "al khaleej": ["ksa.1", "21829"], // Al Khaleej <- al khaleej (الخليج)
+  "al kholood": ["ksa.1", "22028"], // Al Kholood <- al kholood (الخلود)
+  "al nassr": ["ksa.1", "817"], // Al Nassr <- al nassr fc (النسر)
+  "al qadisiyah": ["ksa.1", "22022"], // Al Qadsiah <- al qadisiyah (القادسيه)
+  "al riyadh": ["ksa.1", "21965"], // Al Riyadh <- al riyadh (الرياض)
+  "al shabab": ["ksa.1", "793"], // Al Shabab <- al shabab (الشباب)
+  "al taawoun": ["ksa.1", "18459"], // Al Taawoun <- al taawoun (التعاون)
+  "angers": ["fra.1", "7868"], // Angers <- angers (انجيه)
+  "arsenal": ["eng.1", "359"], // Arsenal <- arsenal (ارسنال)
+  "aston villa": ["eng.1", "362"], // Aston Villa <- aston villa (استون فيلا)
+  "atalanta bc": ["ita.1", "105"], // Atalanta <- atalanta bc (اتالانتا)
+  "athletic bilbao": ["esp.1", "93"], // Athletic Club <- athletic bilbao (اتلتيك بلباو)
+  "atletico boca juniors": ["arg.1", "5"], // Boca Juniors <- club atletico boca juniors (بوكا جونيورس)
+  "atletico independiente": ["arg.1", "11"], // Independiente <- club atletico independiente (انديبندينتي)
+  "atletico madrid": ["esp.1", "1068"], // Atlético Madrid <- atletico de madrid (اتلتيكو مدريد)
+  "atletico river plate": ["arg.1", "16"], // River Plate <- club atletico river plate (ريفر بليت)
+  "augsburg": ["ger.1", "3841"], // FC Augsburg <- fc augsburg (اوغسبورغ)
+  "auxerre": ["fra.1", "172"], // AJ Auxerre <- auxerre (اوكسير)
+  "az alkmaar": ["ned.1", "140"], // AZ Alkmaar <- az alkmaar (الكمار)
+  "barcelona": ["esp.1", "83"], // Barcelona <- fc barcelona (برشلونه)
+  "bayer leverkusen": ["ger.1", "131"], // Bayer Leverkusen <- bayer leverkusen (باير ليفركوسن)
+  "bayern munich": ["ger.1", "132"], // Bayern Munich <- bayern munich (بايرن ميونخ)
+  "besiktas": ["tur.1", "1895"], // Besiktas <- besiktas (بشكتاش)
+  "betis": ["esp.1", "244"], // Real Betis <- real betis (ريال بيتيس)
+  "bologna": ["ita.1", "107"], // Bologna <- bologna (بولونيا)
+  "borussia dortmund": ["ger.1", "124"], // Borussia Dortmund <- borussia dortmund (بوروسيا دورتموند)
+  "borussia monchengladbach": ["ger.1", "268"], // Borussia Mönchengladbach <- borussia monchengladbach (بوروسيا مونشنغلادباخ)
+  "bournemouth": ["eng.1", "349"], // AFC Bournemouth <- bournemouth (بورنموس)
+  "brentford": ["eng.1", "337"], // Brentford <- brentford (برينتفورد)
+  "brighton hove albion": ["eng.1", "331"], // Brighton & Hove Albion <- brighton and hove albion (برايتون)
+  "cagliari": ["ita.1", "2925"], // Cagliari <- cagliari (كالياري)
+  "celta vigo": ["esp.1", "85"], // Celta Vigo <- celta de vigo (سيلتا فيغو)
+  "celtic": ["sco.1", "256"], // Celtic <- celtic (سلتيك)
+  "chelsea": ["eng.1", "363"], // Chelsea <- chelsea (تشيلسي)
+  "cologne": ["ger.1", "122"], // FC Cologne <- fc cologne (كولن)
+  "como 1907": ["ita.1", "2572"], // Como <- como 1907 (كومو)
+  "corinthians": ["bra.1", "874"], // Corinthians <- corinthians (كورينسيانس)
+  "coventry city": ["eng.1", "388"], // Coventry City <- coventry city (كوفنتري سيتي)
+  "crystal palace": ["eng.1", "384"], // Crystal Palace <- crystal palace (كريستال بالاس)
+  "deportivo alaves": ["esp.1", "96"], // Alavés <- deportivo alaves (الافيس)
+  "diriyah": ["ksa.1", "131746"], // Al Diriyah <- diriyah club (الدرعيه)
+  "eintracht frankfurt": ["ger.1", "125"], // Eintracht Frankfurt <- eintracht frankfurt (اينتراخت فرانكفورت)
+  "elche": ["esp.1", "3751"], // Elche <- elche (التشي)
+  "espanyol": ["esp.1", "88"], // Espanyol <- espanyol (اسبانيول)
+  "estudiantes": ["arg.1", "19685"], // Estudiantes de Río Cuarto <- estudiantes rc (استوديانتس ريو كوارتو)
+  "estudiantes la plata": ["arg.1", "8"], // Estudiantes de La Plata <- estudiantes de la plata (استوديانتس)
+  "everton": ["eng.1", "368"], // Everton <- everton (ايفرتون)
+  "fenerbahce": ["tur.1", "436"], // Fenerbahce <- fenerbahce sk (فنربخشه)
+  "feyenoord rotterdam": ["ned.1", "142"], // Feyenoord Rotterdam <- feyenoord rotterdam (فاينورد)
+  "fiorentina": ["ita.1", "109"], // Fiorentina <- fiorentina (فيورنتينا)
+  "freiburg": ["ger.1", "126"], // SC Freiburg <- freiburg (فرايبورغ)
+  "frosinone": ["ita.1", "4057"], // Frosinone <- frosinone (فروسينوني)
+  "fsv mainz 05": ["ger.1", "2950"], // Mainz <- fsv mainz 05 (ماينس)
+  "fulham": ["eng.1", "370"], // Fulham <- fulham (فولهام)
+  "galatasaray": ["tur.1", "432"], // Galatasaray <- galatasaray sk (غلطه سراي)
+  "genoa": ["ita.1", "3263"], // Genoa <- genoa (جنوي)
+  "getafe": ["esp.1", "2922"], // Getafe <- getafe (خيتافي)
+  "gremio": ["bra.1", "6273"], // Grêmio <- gremio (غريميو)
+  "hamburger sv": ["ger.1", "127"], // Hamburg SV <- hamburger sv (هامبورغ)
+  "hoffenheim": ["ger.1", "7911"], // TSG Hoffenheim <- hoffenheim (هوفنهايم)
+  "hull city": ["eng.1", "306"], // Hull City <- hull city (هال سيتي)
+  "independiente rivadavia": ["arg.1", "9744"], // Independiente Rivadavia <- independiente rivadavia (انديبندينتي ريفادافيا)
+  "internazionale milano": ["ita.1", "110"], // Internazionale <- fc internazionale milano (انتر ميلان)
+  "ipswich town": ["eng.1", "373"], // Ipswich Town <- ipswich town (ايبسويتش تاون)
+  "juventus": ["ita.1", "111"], // Juventus <- juventus fc (يوفنتوس)
+  "lazio": ["ita.1", "112"], // Lazio <- lazio (لاتسيو)
+  "le havre": ["fra.1", "3236"], // Le Havre AC <- le havre (لوهافر)
+  "lecce": ["ita.1", "113"], // Lecce <- us lecce (ليتشي)
+  "leeds united": ["eng.1", "357"], // Leeds United <- leeds united (ليدس يونايتد)
+  "lens": ["fra.1", "175"], // Lens <- rc lens (لانس)
+  "levante": ["esp.1", "1538"], // Levante <- levante (ليفانتي)
+  "lille": ["fra.1", "166"], // Lille <- losc lille (ليل)
+  "liverpool": ["eng.1", "364"], // Liverpool <- liverpool (ليفربول)
+  "lorient": ["fra.1", "273"], // Lorient <- lorient (لوريان)
+  "madrid": ["esp.1", "86"], // Real Madrid <- real madrid cf (ريال مدريد)
+  "manchester city": ["eng.1", "382"], // Manchester City <- manchester city (مانشستر سيتي)
+  "manchester united": ["eng.1", "360"], // Manchester United <- manchester united (مانشستر يونايتد)
+  "milan": ["ita.1", "103"], // AC Milan <- ac milan (ميلان)
+  "monaco": ["fra.1", "174"], // AS Monaco <- monaco (موناكو)
+  "monza": ["ita.1", "4007"], // Monza <- monza (مونسا)
+  "napoli": ["ita.1", "114"], // Napoli <- ssc napoli (نابولي)
+  "neom": ["ksa.1", "130899"], // Neom SC <- neom sc (نيوم)
+  "newcastle united": ["eng.1", "361"], // Newcastle United <- newcastle united (نيوكاسل يونايتد)
+  "nottingham forest": ["eng.1", "393"], // Nottingham Forest <- nottingham forest (نوتنغهام فورست)
+  "ogc nice": ["fra.1", "2502"], // Nice <- ogc nice (نيس)
+  "olympique lyonnais": ["fra.1", "167"], // Lyon <- olympique lyonnais (ليون)
+  "olympique marseille": ["fra.1", "176"], // Marseille <- olympique de marseille (مارسيليا)
+  "osasuna": ["esp.1", "97"], // Osasuna <- osasuna (اوساسونا)
+  "paris": ["fra.1", "6851"], // Paris FC <- paris fc (باريس اف سي)
+  "paris saint germain": ["fra.1", "160"], // Paris Saint-Germain <- paris saint germain f c (باريس سان جيرمان)
+  "parma": ["ita.1", "115"], // Parma <- parma (بارما)
+  "porto": ["por.1", "437"], // FC Porto <- fc porto (بورتو)
+  "psv eindhoven": ["ned.1", "148"], // PSV Eindhoven <- psv eindhoven (بي اس في ايندهوفن)
+  "racing avellaneda": ["arg.1", "15"], // Racing Club <- racing club de avellaneda (راسينغ كلوب)
+  "racing santander": ["esp.1", "87"], // Racing Santander <- racing santander (راسينغ سانتاندير)
+  "rayo vallecano": ["esp.1", "101"], // Rayo Vallecano <- rayo vallecano (رايو فاليكانو)
+  "rb leipzig": ["ger.1", "11420"], // RB Leipzig <- rb leipzig (لايبسيغ)
+  "roma": ["ita.1", "104"], // AS Roma <- as roma (روما)
+  "san lorenzo almagro": ["arg.1", "18"], // San Lorenzo <- san lorenzo de almagro (سان لورينسو)
+  "santos": ["bra.1", "2674"], // Santos <- santos (سانتوس)
+  "sao paulo": ["bra.1", "2026"], // São Paulo <- sao paulo (ساو باولو)
+  "sassuolo": ["ita.1", "3997"], // Sassuolo <- sassuolo (ساسولو)
+  "sevilla": ["esp.1", "243"], // Sevilla <- sevilla (اشبيليه)
+  "sl benfica": ["por.1", "1929"], // Benfica <- sl benfica (بنفيكا)
+  "sociedad": ["esp.1", "89"], // Real Sociedad <- real sociedad (ريال سوسيداد)
+  "sporting lisbon": ["por.1", "2250"], // Sporting CP <- sporting lisbon (سبورتينغ لشبونه)
+  "stade rennais": ["fra.1", "169"], // Stade Rennais <- stade rennais (رين)
+  "strasbourg": ["fra.1", "180"], // Strasbourg <- rc strasbourg (ستراسبورغ)
+  "sunderland": ["eng.1", "366"], // Sunderland <- sunderland (سندرلاند)
+  "torino": ["ita.1", "239"], // Torino <- torino (تورينو)
+  "tottenham hotspur": ["eng.1", "367"], // Tottenham Hotspur <- tottenham hotspur (توتنهام)
+  "toulouse": ["fra.1", "179"], // Toulouse <- toulouse (تولوس)
+  "udinese": ["ita.1", "118"], // Udinese <- udinese (اودينيسي)
+  "union berlin": ["ger.1", "598"], // 1. FC Union Berlin <- 1 fc union berlin (يونيون برلين)
+  "valencia": ["esp.1", "94"], // Valencia <- valencia (فالنسيا)
+  "vasco da gama": ["bra.1", "3454"], // Vasco da Gama <- vasco da gama (فاسكو دا غاما)
+  "venezia": ["ita.1", "17530"], // Venezia <- venezia (فينيسيا)
+  "vfb stuttgart": ["ger.1", "134"], // VfB Stuttgart <- vfb stuttgart (شتوتغارت)
+  "villarreal": ["esp.1", "102"], // Villarreal <- villarreal (فياريال)
+  "werder bremen": ["ger.1", "137"], // Werder Bremen <- werder bremen (فيردر بريمن)
+};
+
+// Key for ESPN_TEAM_IDS: lowercase, accents stripped, punctuation
+// dropped, filler tokens (fc, club, ...) removed, "st" -> "saint".
+// Mirrors build-espn-table.py's norm() — the test file round-trips
+// every table key through this function.
+const ESPN_NM_DROP = new Set(["fc", "cf", "afc", "sc", "ac", "as", "ssc", "cd", "ud", "club", "de", "del", "calcio", "football", "futbol", "the", "and", "fk", "sk", "bk", "ec", "cr", "se", "ss", "us", "rc", "real", "losc"]);
+function espnTeamKey(s) {
+  const base = String(s || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase().replace(/&/g, " and ").replace(/ø/g, "o").replace(/æ/g, "ae")
+    .replace(/ß/g, "ss").replace(/ł/g, "l").replace(/đ/g, "d")
+    .replace(/[-.']/g, " ").replace(/[^a-z0-9 ]/g, " ");
+  let toks = base.split(/\s+/).filter(Boolean).map((t) => (t === "st" || t === "ste" ? "saint" : t));
+  toks = toks.filter((t) => !ESPN_NM_DROP.has(t));
+  toks = toks.filter((t) => t.length > 1); // "f.c." / "a.c." fragments
+  if (toks.length > 1 && /^1/.test(toks[0])) toks = toks.slice(1);
+  return toks.join(" ");
+}
+
+const ESPN_UA = { headers: { "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36", "accept": "application/json" } };
+async function espnFetchJson(url) {
+  try {
+    const r = await fetchWithTimeout(url, ESPN_UA);
+    if (!r || !r.ok) return null;
+    return await r.json();
+  } catch { return null; }
+}
+// One league schedule for one team, cached per tick in env (same
+// pattern as fmDayBundle). Returns the events array or null.
+async function espnSchedule(env, league, teamId) {
+  if (!env) return null;
+  if (!env.__espnSched) env.__espnSched = new Map();
+  const k = league + ":" + teamId;
+  if (env.__espnSched.has(k)) return env.__espnSched.get(k);
+  const j = await espnFetchJson(`https://site.api.espn.com/apis/site/v2/sports/soccer/${league}/teams/${teamId}/schedule`);
+  const evs = Array.isArray(j?.events) ? j.events : null;
+  env.__espnSched.set(k, evs);
+  return evs;
+}
+// Parse one ESPN schedule event into {id, dateMs, homeId, awayId,
+// homeGoals, awayGoals, homeName, awayName, finished} or null when
+// the shape is unusable. Scores are floats in the payload (1.0);
+// team ids are strings.
+function espnParseEvent(e) {
+  if (!e || !e.date) return null;
+  const comp = (e.competitions || [])[0];
+  if (!comp) return null;
+  const status = comp.status?.type?.name || "";
+  const finished = status === "STATUS_FULL_TIME";
+  let home = null, away = null;
+  for (const c of (comp.competitors || [])) {
+    const id = String(c?.team?.id || "");
+    const sc = c?.score?.value;
+    if (!id || typeof sc !== "number") continue;
+    const side = { id, goals: sc, name: c.team?.displayName || "" };
+    if (c.homeAway === "home") home = side; else if (c.homeAway === "away") away = side;
+  }
+  if (!home || !away) return null;
+  return { id: String(e.id || ""), dateMs: Date.parse(e.date), homeId: home.id, awayId: away.id, homeGoals: home.goals, awayGoals: away.goals, homeName: home.name, awayName: away.name, finished };
+}
+// European domestic leagues whose clubs also play UCL/UEL. Non-Euro
+// leagues (ksa.1/arg.1/bra.1) fetch domestic only — their continental
+// competitions have no site.api schedule under the domestic team id.
+const ESPN_EURO_LEAGUES = new Set(["eng.1", "esp.1", "ita.1", "ger.1", "fra.1", "ned.1", "por.1", "sco.1", "tur.1"]);
+// -> {mapped, id, events, domesticEvents, down}: events merged
+// across the domestic league + UCL + UEL (deduped by event id),
+// newest first; domesticEvents is the domestic league alone.
+// mapped=false when the Latin name has no ESPN entry (unmapped team);
+// down=true when every schedule fetch failed.
+async function espnTeamSchedules(env, latin) {
+  const ent = ESPN_TEAM_IDS[espnTeamKey(latin)];
+  if (!ent) return { mapped: false, id: null, events: [], domesticEvents: [], down: false };
+  const [league, id] = ent;
+  const leagues = [league];
+  if (ESPN_EURO_LEAGUES.has(league)) leagues.push("uefa.champions", "uefa.europa");
+  const seen = new Set(), events = [], domesticEvents = [];
+  let down = true;
+  for (const lg of leagues) {
+    const evs = await espnSchedule(env, lg, id);
+    if (!evs) continue;
+    down = false;
+    for (const e of evs) {
+      const p = espnParseEvent(e);
+      if (!p || seen.has(p.id)) continue;
+      seen.add(p.id); events.push(p);
+      if (lg === league) domesticEvents.push(p);
+    }
+  }
+  events.sort((a, b) => b.dateMs - a.dateMs);
+  domesticEvents.sort((a, b) => b.dateMs - a.dateMs);
+  return { mapped: true, id: String(id), events, domesticEvents, down: down && events.length === 0 };
+}
+// All FT fixtures vs the opponent within 90 days before pubTs,
+// newest first. The opponent is matched by normalized display name
+// (espnTeamKey) — it may be unmapped in ESPN_TEAM_IDS. Each entry:
+// {dateMs, subjGoals, oppGoals} from the SUBJECT team's perspective.
+function espnFixturesVs(events, subjectId, oppKey, pubTs) {
+  const out = [];
+  const floor = pubTs - 90 * 86400000;
+  for (const e of events) {
+    if (!e.finished || e.dateMs > pubTs || e.dateMs < floor) continue;
+    const subjHome = e.homeId === subjectId;
+    const subjAway = e.awayId === subjectId;
+    if (!subjHome && !subjAway) continue;
+    const oppName = subjHome ? e.awayName : e.homeName;
+    if (espnTeamKey(oppName) !== oppKey) continue;
+    out.push({ dateMs: e.dateMs, subjGoals: subjHome ? e.homeGoals : e.awayGoals, oppGoals: subjHome ? e.awayGoals : e.homeGoals });
+  }
+  return out;
+}
+// Last N FT matches before pubTs (most recent first). Returns null
+// when fewer than N exist (incomplete window — GPT-6.2's test).
+function espnLastN(events, pubTs, n) {
+  const out = [];
+  for (const e of events) {
+    if (!e.finished || e.dateMs > pubTs) continue;
+    out.push(e);
+    if (out.length >= n) break;
+  }
+  return out.length >= n ? out : null;
+}
+function espnFormOf(matches, teamId) {
+  let w = 0, d = 0, l = 0;
+  for (const e of matches) {
+    const g = e.homeId === teamId ? e.homeGoals : e.awayGoals;
+    const o = e.homeId === teamId ? e.awayGoals : e.homeGoals;
+    if (g > o) w++; else if (g === o) d++; else l++;
+  }
+  return { wins: w, draws: d, losses: l, played: matches.length };
+}
+// FotMob fallback for ONE fixture: the day-bundle route has no team
+// schedule, so the fixture is findable only when the draft gives an
+// exact day (dateMentionsIn) or it is within today/yesterday
+// (fmSearchDates). Returns {found, fetchFailed, dateMs, firstGoals,
+// otherGoals} — goals from the FIRST team's perspective.
+async function fmFixtureFor(env, firstLatin, otherLatin, pubTs, claimDay, claimMonth) {
+  let dates;
+  if (claimDay && claimMonth) {
+    let y = new Date(pubTs).getUTCFullYear();
+    let d = new Date(Date.UTC(y, claimMonth - 1, claimDay));
+    if (d.getTime() > pubTs + 86400000) d = new Date(Date.UTC(y - 1, claimMonth - 1, claimDay));
+    dates = [fmDateStr(d), fmDateStr(new Date(d.getTime() - 86400000)), fmDateStr(new Date(d.getTime() + 86400000))];
+  } else {
+    dates = fmSearchDates(pubTs);
+  }
+  const r = await fmFindMatchEntry(env, firstLatin, otherLatin, dates);
+  if (!r.entry) return { found: false, fetchFailed: r.fetchFailed };
+  const e = r.entry;
+  if (e.status?.finished !== true) return { found: false, fetchFailed: false };
+  const hs = e.home?.score, as = e.away?.score;
+  if (typeof hs !== "number" || typeof as !== "number") return { found: false, fetchFailed: false };
+  const fk = fmTeamKey(firstLatin).k, ok = fmTeamKey(otherLatin).k;
+  const eh = fmTeamKey(e.home?.name || "").k, ea = fmTeamKey(e.away?.name || "").k;
+  const pref = (a, b) => a && b && (a === b || a.startsWith(b + " ") || b.startsWith(a + " "));
+  let firstGoals, otherGoals;
+  if (pref(eh, fk) && pref(ea, ok)) { firstGoals = hs; otherGoals = as; }
+  else if (pref(eh, ok) && pref(ea, fk)) { firstGoals = as; otherGoals = hs; }
+  else return { found: false, fetchFailed: false };
+  const ds = String(r.entryDate || "");
+  const dm = ds.length === 8 ? Date.UTC(+ds.slice(0, 4), +ds.slice(4, 6) - 1, +ds.slice(6, 8), 12) : pubTs;
+  return { found: true, fetchFailed: false, dateMs: dm, firstGoals, otherGoals };
+}
+// The month (and day, when given) a claim asserts, from a bare
+// marker-carrying month or a day+month mention. -> {month, day} | null.
+function claimMonthIn(clause) {
+  const dm = dateMentionsIn(clause || "");
+  for (const d of dm) if (d.month) return { month: d.month, day: d.day };
+  const bm = bareMonthsIn(clause || "");
+  if (bm.length) return { month: bm[0].month, day: null };
+  return null;
+}
+function monthMatches(dateMs, claimMonth) {
+  const d = new Date(dateMs);
+  if (d.getUTCMonth() + 1 !== claimMonth.month) return false;
+  if (claimMonth.day && d.getUTCDate() !== claimMonth.day) return false;
+  return true;
+}
+// The winner a claim asserts: Arabic id, null for a claimed draw,
+// undefined when the claim asserts no winner (no verb, no score
+// orientation). Oriented cross-clause claims carry firstId = winner.
+function claimWinner(c) {
+  const cl = c.clause || "";
+  if (c.oriented) return c.firstId;
+  const win = AR_WIN_VERB_RE.test(cl), lose = AR_LOSE_VERB_RE.test(cl);
+  const other = c.pair.find((id) => id !== c.firstId);
+  if (win && !lose) return c.firstId;
+  if (lose && !win) return other;
+  if (/تعادل/.test(cl)) return null;
+  if (c.score) {
+    if (c.score.a > c.score.b) return c.firstId;
+    if (c.score.b > c.score.a) return other;
+    return null;
+  }
+  return undefined;
+}
+// Pure verification of a claim against candidate fixtures (newest
+// first, each {dateMs, firstGoals, otherGoals} from the firstId
+// team's perspective). Direction first, then score multiset, then
+// month — the month is checked against a SCORE-MATCHING fixture when
+// one exists (Opus #6), not blindly against the newest. Returns null
+// (pass) or {reason, bad}.
+function checkClaimVsFixtures(c, fixtures, claimMonth, shootout) {
+  if (!fixtures || !fixtures.length) return { reason: "result_unresolved", bad: ["no-fixture:" + c.pair.join("|")] };
+  if (shootout) {
+    // The shootout TALLY is not an FT score and the shootout winner
+    // is not decidable from the schedule (no shootout detail in the
+    // payload): verify the premise instead — the match must have been
+    // level at FT for penalties to happen — plus the month when given.
+    // The tally and the shootout winner are unverified in v1 (the
+    // caller logs shootout_tally_unverified).
+    const ref = fixtures[0];
+    if (ref.firstGoals !== ref.otherGoals) {
+      return { reason: "result_score_mismatch", bad: ["shootout:" + c.pair.join("|") + " ft " + ref.firstGoals + "-" + ref.otherGoals + " not a draw"] };
+    }
+    if (claimMonth && !monthMatches(ref.dateMs, claimMonth)) {
+      return { reason: "result_month_mismatch", bad: ["month:" + c.pair.join("|") + " claimed " + claimMonth.month + (claimMonth.day ? "/" + claimMonth.day : "") + " fixture " + new Date(ref.dateMs).toISOString().slice(0, 10)] };
+    }
+    return null;
+  }
+  const scoreMatch = (f) => {
+    if (c.score) {
+      const a = [c.score.a, c.score.b].sort((x, y) => x - y);
+      const b = [f.firstGoals, f.otherGoals].sort((x, y) => x - y);
+      return a[0] === b[0] && a[1] === b[1];
+    }
+    if (c.teamGoals !== null && c.teamGoals !== undefined) {
+      const g = c.goalsId === c.firstId ? f.firstGoals : f.otherGoals;
+      return g === c.teamGoals;
+    }
+    return false;
+  };
+  const matching = fixtures.filter(scoreMatch);
+  const hasScore = !!(c.score || (c.teamGoals !== null && c.teamGoals !== undefined));
+  if (hasScore && !matching.length) {
+    const latest = fixtures[0];
+    return { reason: "result_score_mismatch", bad: ["score:" + c.pair.join("|") + " claimed " + (c.score ? c.score.a + "-" + c.score.b : c.teamGoals + " goals") + " latest " + latest.firstGoals + "-" + latest.otherGoals] };
+  }
+  const ref = matching.length ? matching[0] : fixtures[0];
+  const claimedWinner = claimWinner(c);
+  if (claimedWinner !== undefined) {
+    const other = c.pair.find((id) => id !== c.firstId);
+    const realWinner = ref.firstGoals > ref.otherGoals ? c.firstId : ref.otherGoals > ref.firstGoals ? other : null;
+    if (claimedWinner !== realWinner) {
+      return { reason: "result_inverted", bad: ["winner:" + c.pair.join("|") + " claimed " + (claimedWinner || "draw") + " real " + (realWinner || "draw")] };
+    }
+  }
+  if (claimMonth) {
+    const okMonth = matching.length
+      ? matching.some((f) => monthMatches(f.dateMs, claimMonth))
+      : monthMatches(ref.dateMs, claimMonth);
+    if (!okMonth) {
+      return { reason: "result_month_mismatch", bad: ["month:" + c.pair.join("|") + " claimed " + claimMonth.month + (claimMonth.day ? "/" + claimMonth.day : "") + " fixture " + new Date(ref.dateMs).toISOString().slice(0, 10)] };
+    }
+  }
+  return null;
+}
+// Verify ONE pair-2 scoreline claim. Returns null (pass),
+// {reason, bad, source} on fail, or {reason:"result_nodata", ...}
+// when both legs are down. Fixture search: ESPN schedules for the
+// firstId team (or the other team when the first is unmapped),
+// latest FT vs the opponent within 90 days; FotMob fallback when
+// ESPN cannot resolve.
+async function verifyScoreClaim(env, c, pubTs) {
+  const firstId = c.firstId, otherId = c.pair.find((id) => id !== firstId) || c.pair[0];
+  const latFirst = arToLatinTeamMap().get(firstId), latOther = arToLatinTeamMap().get(otherId);
+  if (!latFirst || !latOther) return { reason: "result_unresolved", bad: ["unmapped-team:" + (latFirst ? otherId : firstId)] };
+  const claimMonth = claimMonthIn(c.clause);
+  const shootout = /ركلات الترجيح|ركلات الجزاء|بركلات/.test(c.clause);
+  let espnMapped = false, espnDown = false;
+  for (const [subjId, subjLatin, oppLatin] of [[firstId, latFirst, latOther], [otherId, latOther, latFirst]]) {
+    const sched = await espnTeamSchedules(env, subjLatin);
+    if (!sched.mapped) continue;
+    espnMapped = true;
+    if (sched.down) { espnDown = true; continue; }
+    const fixtures = espnFixturesVs(sched.events, sched.id, espnTeamKey(oppLatin), pubTs);
+    if (!fixtures.length) continue;
+    const oriented = fixtures.map((f) => {
+      const subjIsFirst = subjId === firstId;
+      return { dateMs: f.dateMs, firstGoals: subjIsFirst ? f.subjGoals : f.oppGoals, otherGoals: subjIsFirst ? f.oppGoals : f.subjGoals };
+    });
+    const r = checkClaimVsFixtures(c, oriented, claimMonth, shootout);
+    return r ? { ...r, source: "espn" } : { ok: true, source: "espn", shootout };
+  }
+  const fm = await fmFixtureFor(env, latFirst, latOther, pubTs, claimMonth?.day || null, claimMonth?.month || null);
+  if (fm.found) {
+    const r = checkClaimVsFixtures(c, [{ dateMs: fm.dateMs, firstGoals: fm.firstGoals, otherGoals: fm.otherGoals }], claimMonth, shootout);
+    return r ? { ...r, source: "fotmob" } : { ok: true, source: "fotmob", shootout };
+  }
+  if (fm.fetchFailed || espnDown) return { reason: "result_nodata", bad: ["both-down"] };
+  return { reason: "result_unresolved", bad: ["no-fixture:" + c.pair.join("|")] };
+}
+// A number token near a result verb that no parser resolved
+// (Opus-2 (a)): digits or number words, excluding form windows
+// ("N مباريات") and date mentions. Returns the token or null.
+function unparsedNumberIn(clause) {
+  let s = normDigitsStr(clause || "");
+  s = s.replace(/في\s+(?:آخر|أخر)\s+\S+\s+مبار(?:يات|اة)|(?:آخر|أخر)\s+\S+\s+مبار(?:يات|اة)/g, " ");
+  s = s.replace(/\d{1,2}\s+(?:من\s+)?(?:يناير|فبراير|مارس|أبريل|إبريل|مايو|يونيو|يوليو|أغسطس|سبتمبر|أكتوبر|نوفمبر|ديسمبر)/g, " ");
+  const toks = [...s.matchAll(/[\p{L}0-9]+/gu)].map((m) => m[0]);
+  for (const t of toks) if (/^\d+$/.test(t)) return t;
+  const words = Object.keys(AR_WORD_NUMS).filter((w) => !LIVE_ORDINAL_WORDS.has(w));
+  // Number words arrive with the ب prefix ("بثلاثة") and the و
+  // conjunction ("وربع") — strip both before the lookup, exactly as
+  // the scorer does. A fraction word ("ربع"/"نصف"/"ثلث") after a goal
+  // count is unparseable as a scoreline by definition.
+  const bare = (t) => t.replace(/^[وب]+/, "");
+  for (const t of toks) if (words.includes(bare(t))) return t;
+  for (const t of toks) if (["ربع", "نصف", "ثلث"].includes(bare(t))) return t;
+  return null;
+}
+// Form/streak claims (R3/R4): "فوزاً واحداً فقط في سبع مباريات",
+// "ثلاثة انتصارات في آخر سبع مباريات", "دون فوز في آخر N مباريات",
+// "بلا هزيمة في N مباريات متتالية", "فاز في N مباريات متتالية".
+// Returns [{clause, teamId, outcome, count, window, location}].
+// outcome: "wins" | "losses" | "draws"; count null = unparseable
+// (the gate fails it closed). A window + scoring words but no
+// outcome noun ("سجل في آخر سبع مباريات") is NOT a form claim.
+const FORM_OUTCOME_NOUNS = [
+  { re: /فوزين|انتصارين|فوز|انتصار/, outcome: "wins" },
+  { re: /هزيمتين|خسارتين|هزيمة|خسارة/, outcome: "losses" },
+  { re: /تعادلين|تعادل/, outcome: "draws" },
+];
+function extractFormClaims(headline, body) {
+  const out = [];
+  const text = (headline || "") + "\n" + (body || "");
+  const draftFirst = (arTeamPositions(text)[0] || {}).id || null;
+  const parts = [{ name: "headline", text: headline || "" }, { name: "body", text: body || "" }];
+  for (const { name, text: partText } of parts) {
+    const clauses = String(partText).split(/[.!؟؛،\n]+/).map((s) => s.trim()).filter(Boolean);
+    for (const cl of clauses) {
+      const wm = cl.match(/في\s+(?:آخر|أخر)\s+(\S+)\s+مبار(?:يات|اة)|(?:آخر|أخر)\s+(\S+)\s+مبار(?:يات|اة)|في\s+(\S+)\s+مبار(?:يات|اة)\s+الأخيرة|في\s+(\S+)\s+مبار(?:يات|اة)\s+متتالية|في\s+(\S+)\s+مبار(?:يات|اة)/);
+      if (!wm) continue;
+      const window = liveGoalsCount(wm[1] || wm[2] || wm[3] || wm[4] || wm[5]);
+      if (window === null || window <= 0) continue;
+      const noWindow = cl.replace(wm[0], " ");
+      const teams = arTeamPositions(cl);
+      const teamId = teams.length ? teams[0].id : draftFirst;
+      if (/متتالية/.test(cl)) {
+        if (/فاز|فازت|انتصر|انتصرت/.test(noWindow)) { out.push({ clause: cl, teamId, outcome: "wins", count: window, window, location: name }); continue; }
+        if (/لم\s+يخسر|لم\s+تخسر|لم\s+يخسروا/.test(noWindow)) { out.push({ clause: cl, teamId, outcome: "losses", count: 0, window, location: name }); continue; }
+      }
+      const zm = noWindow.match(/(?:دون|بلا|بدون|من دون)\s+(فوز|انتصار|هزيمة|خسارة|تعادل)/) || noWindow.match(/لم\s+يحقق\s+(?:\S+\s+){0,3}أي\s+(فوز|انتصار)/);
+      if (zm) {
+        const outcome = /فوز|انتصار/.test(zm[1]) ? "wins" : /هزيمة|خسارة/.test(zm[1]) ? "losses" : "draws";
+        out.push({ clause: cl, teamId, outcome, count: 0, window, location: name });
+        continue;
+      }
+      for (const { re, outcome } of FORM_OUTCOME_NOUNS) {
+        const m = noWindow.match(re);
+        if (!m) continue;
+        const idx = noWindow.indexOf(m[0]);
+        const before = noWindow.slice(Math.max(0, idx - 24), idx);
+        const after = noWindow.slice(idx + m[0].length, idx + m[0].length + 24);
+        let count = liveGoalsCount(before);
+        if (count === null) count = liveGoalsCount(after);
+        if (count === null) {
+          // liveGoalsCount cannot parse "one": stripArPrefix eats the
+          // leading و of "واحد/واحداً" (conjunction rule), and duals
+          // are not number words — handle both shapes here. Same for
+          // the count words مرتين/مرة ("twice"/"once"), which appear
+          // after the noun instead of inside it ("تعادل مرتين").
+          if (/(فوزين|انتصارين|هزيمتين|خسارتين|تعادلين)/.test(noWindow)) count = 2;
+          else if (/(?:^|\s)مرتين(?:\s|[،.!؟\n]|$)/.test(noWindow)) count = 2;
+          else if (/(?:^|\s)مرة(?:\s|[،.!؟\n]|$)/.test(noWindow)) count = 1;
+          else if (/(?:^|\s)(واحداً|واحدا|واحد|واحدة|وحيداً|وحيدا|وحيد|وحيدة)(?:\s|[،.!؟\n]|$)/.test(after) || /(?:^|\s)(واحداً|واحدا|واحد|واحدة|وحيداً|وحيدا|وحيد|وحيدة)(?:\s|[،.!؟\n]|$)/.test(before)) count = 1;
+        }
+        out.push({ clause: cl, teamId, outcome, count, window, location: name });
+        break;
+      }
+    }
+  }
+  return out;
+}
+// Verify ONE form claim against the ESPN schedules (FotMob has no
+// schedule endpoint, so an unmapped team's form is unverifiable).
+// Pass when EITHER the all-competitions window OR the league-only
+// window matches exactly (Opus's either/or). Returns null (pass) or
+// {reason, bad, source}.
+async function verifyFormClaim(env, f, pubTs) {
+  if (f.count === null || f.count === undefined) return { reason: "result_unresolved", bad: ["unparsed-form:" + f.outcome + "/" + f.window] };
+  if (!f.teamId) return { reason: "result_unresolved", bad: ["form-no-team"] };
+  const latin = arToLatinTeamMap().get(f.teamId);
+  if (!latin) return { reason: "result_unresolved", bad: ["unmapped-team:" + f.teamId] };
+  const sched = await espnTeamSchedules(env, latin);
+  if (!sched.mapped) return { reason: "result_unresolved", bad: ["form-unmapped:" + f.teamId] };
+  if (sched.down) return { reason: "result_nodata", bad: ["both-down"] };
+  const allComp = espnLastN(sched.events, pubTs, f.window);
+  const leagueOnly = espnLastN(sched.domesticEvents, pubTs, f.window);
+  if (!allComp && !leagueOnly) return { reason: "result_unresolved", bad: ["incomplete-window:" + f.window] };
+  const match = (matches) => matches && espnFormOf(matches, sched.id)[f.outcome] === f.count;
+  if (match(allComp) || match(leagueOnly)) return { ok: true, source: "espn" };
+  const got = espnFormOf(allComp || leagueOnly, sched.id);
+  return { reason: "form_count_mismatch", bad: ["form:" + f.teamId + " " + f.outcome + "=" + f.count + "/" + f.window + " got " + JSON.stringify(got)] };
+}
+// R5 manager+club pairs (v1): only managers VERIFIED live are
+// checkable. Enzo Maresca = Manchester City manager since 29 Jun
+// 2026 (Jenny, live: Al Jazeera + Reuters + Premier League official,
+// 29 Nov 2026). No live manager source exists in the worker: ESPN
+// teams/382 returns coaches:null, FotMob /api/teams 404s — so R5 is
+// a verified-pairs table, not a lookup. Any other manager is out of
+// scope (pass, logged manager_unmapped); a verified manager paired
+// with a DIFFERENT club fails closed.
+const MANAGER_CLUB_VERIFIED = { "إنزو ماريسكا": "مانشستر سيتي" };
+const MANAGER_SHORT = { "ماريسكا": "إنزو ماريسكا" };
+function extractManagerClaims(headline, body) {
+  const out = [];
+  const norm = (s) => String(s || "").replace(/[\u064B-\u0652\u0670\u0640]/g, "").replace(/[أإآٱ]/g, "ا").replace(/ى/g, "ي");
+  const text = (headline || "") + "\n" + (body || "");
+  const clauses = String(text).split(/[.!؟؛،\n]+/).map((s) => s.trim()).filter(Boolean);
+  const seen = new Set();
+  for (const cl of clauses) {
+    const teams = arTeamPositions(cl);
+    if (teams.length !== 1) continue; // ambiguous pairing — out of scope
+    for (const [full, teamId] of Object.entries(MANAGER_CLUB_VERIFIED)) {
+      const names = [full, ...Object.keys(MANAGER_SHORT).filter((k) => MANAGER_SHORT[k] === full)];
+      if (!names.some((nm) => norm(cl).includes(norm(nm)))) continue;
+      const k = cl + "|" + full;
+      if (seen.has(k)) continue;
+      seen.add(k);
+      out.push({ clause: cl, manager: full, teamId: teams[0].id, verifiedTeamId: teamId, location: norm(headline || "").includes(norm(cl)) ? "headline" : "body" });
+    }
+  }
+  return out;
+}
+// Remove the failing clauses from headline/body (Opus strip-and-
+// rerun). Returns {headline, body} or null when stripping would
+// empty the headline or the body.
+function stripResultClaims(headline, body, clauses) {
+  // Compare clauses punctuation-insensitively: callers may pass a
+  // clause with its trailing period, the split parts never carry one.
+  const norm = (s) => String(s).trim().replace(/[.!؟،\n]+$/g, "");
+  const drop = new Set((clauses || []).map((c) => norm(c)));
+  if (!drop.size) return null;
+  const strip = (text) => String(text || "").split(/[.!؟؛،\n]+/).map((s) => s.trim()).filter(Boolean).filter((s) => !drop.has(norm(s))).join("، ");
+  const h = strip(headline), b = strip(body);
+  const headlineWas = String(headline || "").trim(), bodyWas = String(body || "").trim();
+  if (!h && !b) return null; // nothing left at all
+  if (headlineWas && !h) return null; // headline claim stripped -> reject slot (trio rule)
+  if (bodyWas && !b) return null; // body emptied -> nothing left to post
+  if (h === headlineWas && b === bodyWas) return null; // nothing removed
+  return { headline: h, body: b };
+}
+// Remove a "مع/بقيادة <manager>" attachment (Opus #12: the name is
+// stripped from the headline, the rest of the headline survives).
+// Returns {headline, body} or null when the name is not detachable.
+function stripManagerName(headline, body, manager) {
+  const short = Object.keys(MANAGER_SHORT).find((k) => MANAGER_SHORT[k] === manager);
+  const names = [manager, short].filter(Boolean).map((n) => n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  const pat = new RegExp("(?:مع|بقيادة)\\s+(?:" + names.join("|") + ")");
+  const stripOne = (text) => {
+    if (!pat.test(text || "")) return null;
+    const out = String(text).replace(pat, "").replace(/\s{2,}/g, " ").replace(/\s+،/g, "،").trim();
+    return out || null;
+  };
+  const h = stripOne(headline || "");
+  if (h !== null) return { headline: h, body: body || "" };
+  const b = stripOne(body || "");
+  if (b !== null) return { headline: headline || "", body: b };
+  return null;
+}
+function claimLocation(headline, clause) {
+  const hClauses = String(headline || "").split(/[.!؟؛،\n]+/).map((s) => s.trim()).filter(Boolean);
+  return hClauses.includes(String(clause || "").trim()) ? "headline" : "body";
+}
+// The gate. -> {ok:true, checked, claims, source} or
+// {ok:false, reason, bad, stripped}. checked=false means zero
+// result/form/manager claims (fail-open only when there is nothing
+// to verify — Fable's rule). Every verdict is logged to the guard
+// log with the slot id (base) — Opus's trace requirement.
+async function checkResultClaims(env, headline, body, item, pubTs, base = {}) {
+  const text = (headline || "") + "\n" + (body || "");
+  const draftTeams = arTeamPositions(text);
+  const draftIds = [...new Set(draftTeams.map((t) => t.id))];
+  const claims = extractScoreClaims(headline, body);
+  const formClaims = extractFormClaims(headline, body);
+  const mgrClaims = extractManagerClaims(headline, body);
+  const sources = new Set();
+  let checked = 0;
+  let shootoutUnverified = false;
+  const fail = (reason, bad, clause, manager) => {
+    const location = claimLocation(headline, clause);
+    let stripped = null;
+    if (location === "body" && clause) stripped = stripResultClaims(headline, body, [clause]);
+    else if (manager) stripped = stripManagerName(headline, body, manager);
+    log("slot_result_claims", { ...base, ok: false, reason, bad: (bad || []).join(",").slice(0, 200), checked, source: [...sources].join("+") || "none" });
+    return { ok: false, reason, bad, stripped };
+  };
+  for (const m of mgrClaims) {
+    checked++;
+    if (m.teamId !== m.verifiedTeamId) {
+      return fail("manager_unverified", ["manager:" + m.manager + " with " + m.teamId + " verified:" + m.verifiedTeamId], m.clause, m.manager);
+    }
+  }
+  for (const c of claims) {
+    if (c.framing === "half") continue;
+    if (c.framing !== "final" && c.framing !== "current" && c.framing !== "score") continue;
+    if (!c.pair || c.pair.length < 2) continue;
+    if ((c.score === null || c.score === undefined) && (c.teamGoals === null || c.teamGoals === undefined)) {
+      if (AR_WIN_VERB_RE.test(c.clause) || AR_LOSE_VERB_RE.test(c.clause)) {
+        const num = unparsedNumberIn(c.clause);
+        if (num) return fail("unparsed_result_claim", ["unparsed:" + num + " in " + c.clause.slice(0, 60)], c.clause);
+        // Scoreless result claim ("فاز سيتي على ليفربول", no score):
+        // direction is still verifiable below; the missing score is
+        // checkResultHasScore's territory, not this gate's.
+      }
+    }
+    const r = await verifyScoreClaim(env, c, pubTs);
+    if (r.source) sources.add(r.source);
+    if (r.ok) { checked++; if (r.shootout) shootoutUnverified = true; continue; }
+    return fail(r.reason, r.bad, c.clause);
+  }
+  const covered = new Set(claims.map((c) => c.clause));
+  const allClauses = text.split(/[.!؟؛،\n]+/).map((s) => s.trim()).filter(Boolean);
+  for (const cl of allClauses) {
+    if (covered.has(cl)) continue;
+    const pos = arTeamPositions(cl);
+    if (pos.length !== 1) continue;
+    if (!AR_WIN_VERB_RE.test(cl) && !AR_LOSE_VERB_RE.test(cl)) continue;
+    const digits = scorePairsIn(cl);
+    const worded = wordedScoreIn(cl);
+    if (!digits.length && !worded) continue;
+    if (draftIds.length === 2) {
+      const other = draftIds.find((id) => id !== pos[0].id);
+      const score = digits.length ? { a: digits[0].a, b: digits[0].b } : worded;
+      const c1 = { clause: cl, framing: "score", pair: [pos[0].id, other].sort(), firstId: pos[0].id, score, teamGoals: null, goalsId: null, oriented: false };
+      const r = await verifyScoreClaim(env, c1, pubTs);
+      if (r.source) sources.add(r.source);
+      if (r.ok) { checked++; if (r.shootout) shootoutUnverified = true; continue; }
+      return fail(r.reason, r.bad, cl);
+    }
+    return fail("result_unresolved", ["unknown-team:" + pos[0].id], cl);
+  }
+  for (const f of formClaims) {
+    const r = await verifyFormClaim(env, f, pubTs);
+    if (r.source) sources.add(r.source);
+    if (r.ok) { checked++; continue; }
+    return fail(r.reason, r.bad, f.clause);
+  }
+  if (checked === 0) {
+    log("slot_result_claims", { ...base, ok: true, checked: false, claims: 0, source: "no-claims" });
+    return { ok: true, checked: false, claims: 0, source: "no-claims" };
+  }
+  log("slot_result_claims", { ...base, ok: true, checked: true, claims: checked, source: [...sources].join("+") || "none", ...(shootoutUnverified ? { shootout_tally_unverified: true } : {}) });
+  return { ok: true, checked: true, claims: checked, source: [...sources].join("+") || "none", ...(shootoutUnverified ? { shootout_tally_unverified: true } : {}) };
+}
+
 // Pick the HIGHEST-SCORING fresh breaking item: published within
 // BREAKING_MAX_AGE_MIN, unseen today, sports-clean, score >=
 // BREAKING_MIN_SCORE, and not the same EVENT as a breaking post already
@@ -11234,3 +12010,7 @@ export { checkAwardNames, checkDuplicatedWords, checkDevelopingStoryFreshness, s
 // (test-f2-arabic-ladder.mjs) only. The Worker entrypoint is the default
 // export above; these add no runtime behaviour.
 export { diagnoseSlotLlm, gradeSlotDiag, parseSlotLlm, validArabicText, arabicRatio, repairLegs, repairSlotLlm, slotLadder, postPickedItem, runSlot, pickFreshItem, searchKeenable, searchSerper, parseSerperDate, searchYoucom, parseYoucomSSE, mapYoucomResults, callLLM, llmLegs, loadBreakers, LLM_SLOT_PROMPT, LLM_SLOT_PROMPT_HAYA, LLM_REPAIR_PROMPT, LLM_SYSTEM_PROMPT_SPORTS, SLOT_LADDER_DEADLINE_MS, scoreSlotItem, hasConcreteFact, fnv1a, guardianArticlePhotoFromHtml, fetchGuardianArticlePhoto, upgradeGuardianPhotos, isGuardianItem, checkSlotFacts, checkRestorationVerbs, checkRestorationContext, checkStaleFraming, checkWriterMeaning, isRestorationStory, isDecisionRestoration, normArTokens, slotSourceText, checkArabicTypos, extractMatchKey, extractMatchTeams, isMatchStory, loadPostedMatches, savePostedMatches, normArKey, normLatin, stripArTeamPrefix, arTeamTokens, canonicalizeArNames, checkGenderAgreement, finalizeSlotText, isWomensStory, AR_NAME_FIXES, extractScorerClaims, applyClaimVerdicts, crosscheckBreakingScorers, tokenOverlap, eventMatchesTitle, readBreakingEvents, readBreakingEventsWindow, recordBreakingEvent, claimBreakingEvent, prevAlgiersDate, breakingLatinTeams, fmFindMatch, fmScorerCounts, fmTeamKey, arNameSkeleton, latinNameSkeleton, scorerNamesMatch, foreignScriptLetters, checkScriptPurity, correctNearMissTeamNames, editDistIsOne, checkNationalTeamCountry, detectSourceCountries, checkWomensQualifier, checkYouthLabel, checkGoallessContradiction, checkPointsDeduction, checkBreakingText, checkLiveMatchFacts, extractScoreClaims, wordedScoreIn, liveGoalsCount, goalCountClaimIn, fmFindMatchEntry, fmHalfTimeScore, checkBareMonths, checkResultDirection, checkEventDate, checkTransferWindow, checkCurrentScoresFreshness, checkCurrentSituationCoverage, checkTechnicalTermGrounding, checkResultHasScore, checkAppointmentRecency, scoreFraming, writerUserMessage, arToLatinTeamMap, isRoundupDraft, extractStoryIdentity, storyClasses, storyEntity, extractStoryTeams, storySubject, latinTeamTokens, storyEventMatches, isLiveStoryEvent, storyEventAgeMs, readStoryEvents, readStoryEventsStrict, readStoryEventsWindow, readStoryEventsWindowStrict, readStoryEventsForPick, recordStoryEvent, claimStoryEvent, storyEventsKey, STORY_EVENT_MAX_AGE_MS, STORY_EVENTS_MAX };
+
+// Man City result-claims gate (2026-11-29): test-only named exports
+// for test-result-claims-2026-11-29.mjs. No runtime behaviour.
+export { checkResultClaims, extractFormClaims, extractManagerClaims, stripResultClaims, stripManagerName, espnTeamKey, espnParseEvent, espnFixturesVs, espnLastN, espnFormOf, checkClaimVsFixtures, claimWinner, claimMonthIn, unparsedNumberIn, ESPN_TEAM_IDS, MANAGER_CLUB_VERIFIED };
