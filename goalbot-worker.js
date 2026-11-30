@@ -1329,18 +1329,18 @@ function spDecide(st, b, now) {
   const prio = +b.prio || SP_PRIO[b.kind] || 5;
   if (prio >= 5) return { ok: false, why: "low_priority", prio };
   if (b.key && st.keys[b.key]) return { ok: false, why: "duplicate", prio };
-  if (b.big) st.big = true;
-  const cap = st.big ? SP.big : SP.normal, m = spMin(now), peak = m >= SP.peakFrom && m < SP.peakTo;
+  const bigDay = st.big || !!b.big; // the big-day cap applies to this check, but the latch persists only on acceptance (spTake)
+  const cap = bigDay ? SP.big : SP.normal, m = spMin(now), peak = m >= SP.peakFrom && m < SP.peakTo;
   if (st.n >= cap) return { ok: false, why: "day_cap", prio, cap };
   let lim = cap;
   if (prio === 3) lim = cap - 1; if (prio === 4) lim = cap - 2; // keep the last slots for goals/results/big news
-  if (!peak && prio >= 3) lim = Math.min(lim, cap - (st.big ? SP.reserveB : SP.reserveN));
+  if (!peak && prio >= 3) lim = Math.min(lim, cap - (bigDay ? SP.reserveB : SP.reserveN));
   if (st.n >= lim) return { ok: false, why: peak ? "prio_budget" : "peak_reserve", prio, cap, lim };
   const liveGoal = b.kind === "goal" && prio === 1;
   if (!liveGoal && st.last && now - st.last < SP.gap) return { ok: false, why: "spacing", prio, wait: SP.gap - (now - st.last) };
   return { ok: true, prio, cap, n: st.n + 1 };
 }
-function spTake(st, b, now) { st.n++; st.last = now; if (b.key) st.keys[b.key] = now; st.log.push({ t: now, k: b.kind, p: +b.prio || SP_PRIO[b.kind] || 5 }); if (st.log.length > 40) st.log.shift(); }
+function spTake(st, b, now) { st.n++; st.last = now; if (b.key) st.keys[b.key] = now; if (b.big) st.big = true; st.log.push({ t: now, k: b.kind, p: +b.prio || SP_PRIO[b.kind] || 5 }); if (st.log.length > 40) st.log.shift(); }
 async function spHandle(storage, b) {
   const now = b.now || Date.now();
   let st = spFresh(await storage.get("sp:plan"), now);
@@ -1370,8 +1370,12 @@ async function spHandle(storage, b) {
   return { ok: false, why: "op?" };
 }
 // story plan fail-open (#27): DO refused -> a minimal KV plan (daily cap SP.normal/SP.big + 20-min gap); no queue while degraded
+// A check tags its answer with the ledger that holds the slot (via "do"/"kv"); a release pinned with via goes to THAT ledger only —
+// a DO/KV flap between check and release must never silently credit the other ledger (leak on one side, phantom-free on the other).
 async function spDO(env, body) {
-  try { const r = await quotaDO(env, body); if (r && typeof r === "object" && ("ok" in r)) return r; throw new Error("bad DO answer"); }
+  if (body.via === "kv") return spKV(env, body);
+  if (body.via === "do") { try { const r = await quotaDO(env, body); if (r && typeof r === "object" && ("ok" in r)) { if (r.ok) r.via = "do"; return r; } } catch {} return { ok: false, why: "sp_ledger_down" }; }
+  try { const r = await quotaDO(env, body); if (r && typeof r === "object" && ("ok" in r)) { if (r.ok) r.via = "do"; return r; } throw new Error("bad DO answer"); }
   catch (e) { return spKV(env, body); }
 }
 async function spKV(env, b) {
@@ -1382,10 +1386,10 @@ async function spKV(env, b) {
     if (b.key && st.keys[b.key]) return { ok: false, why: "duplicate", fallback: "kv" };
     if (st.n >= cap) return { ok: false, why: "cap", fallback: "kv" };
     if (now - st.last < SP.gap) return { ok: false, why: "spacing", wait: SP.gap - (now - st.last), fallback: "kv" };
-    st.n++; st.last = now; if (b.key) st.keys[b.key] = now; if (b.big) st.big = true; await put(); return { ok: true, fallback: "kv" };
+    st.n++; st.last = now; if (b.key) st.keys[b.key] = now; if (b.big) st.big = true; await put(); return { ok: true, fallback: "kv", via: "kv" };
   }
-  if (b.op === "sp_release") { if (st.n > 0) st.n--; if (b.key && b.dropKey) delete st.keys[b.key]; await put(); return { ok: true, fallback: "kv" }; }
-  if (b.op === "sp_big") { st.big = true; await put(); return { ok: true, fallback: "kv" }; }
+  if (b.op === "sp_release") { if (st.n > 0) st.n--; if (b.key && b.dropKey) delete st.keys[b.key]; await put(); return { ok: true, fallback: "kv", via: "kv" }; }
+  if (b.op === "sp_big") { st.big = true; await put(); return { ok: true, fallback: "kv", via: "kv" }; }
   return { ok: false, why: "degraded", fallback: "kv" };
 }
 // Every story goes through here. sp = {kind, prio?, key?, until?, big?}; card = feed image (converted to 9:16 lazily), story = ready 9:16 url.
@@ -1396,21 +1400,21 @@ async function postStory(env, sp, text, card = "", story = "") {
   const item = { text: String(text || "").slice(0, 300), card, story };
   const r = await spDO(env, { op: "sp_check", kind: sp.kind, prio: sp.prio, key, until: sp.until, big: sp.big, item, noqueue: sp.noqueue });
   if (!r.ok) { await env.STATE.put("splast", JSON.stringify({ t: new Date().toISOString(), kind: sp.kind, why: r.why, queued: !!r.queued }), { expirationTtl: 604800 }).catch(() => {}); return r; }
-  return storyPublish(env, sp.kind, key, item);
+  return storyPublish(env, sp.kind, key, item, r.via);
 }
-async function storyPublish(env, kind, key, item) {
+async function storyPublish(env, kind, key, item, via) {
   let story = item.story || (item.card ? await cxStoryOf(item.card) : "");
-  if (!story) { await spDO(env, { op: "sp_release", key, dropKey: true }); return { ok: false, why: "no_story_image" }; }
+  if (!story) { await spDO(env, { op: "sp_release", key, dropKey: true, ...(via ? { via } : {}) }); return { ok: false, why: "no_story_image" }; }
   SP_TOKEN++; const tok = SP_TOKEN;
   let res = false; try { res = await bufferPost(env, tgRetag(item.text, "story"), story, "", "story", { planned: tok }); } catch { res = false; }
-  if (res !== true) await spDO(env, { op: "sp_release", key, dropKey: res === false }); // not published -> give the day slot back (quota_skip keeps the card marked)
+  if (res !== true) await spDO(env, { op: "sp_release", key, dropKey: res === false, ...(via ? { via } : {}) }); // not published -> give the day slot back (quota_skip keeps the card marked)
   return { ok: res === true, via: LAST_VIA, res };
 }
 async function storyDrain(env) { // minute cron: publish at most one queued story whose spacing is now satisfied
   if (env.STORY_PLAN === "false") return null;
   const r = await spDO(env, { op: "sp_next" });
   if (!r.ok || !r.item) return r;
-  return storyPublish(env, r.kind, r.key, r.item);
+  return storyPublish(env, r.kind, r.key, r.item, "do"); // sp_next only ever succeeds via the DO (spKV answers "degraded"), so the slot lives on the DO ledger
 }
 const spBig = (env) => spDO(env, { op: "sp_big" }).catch(() => null);
 
@@ -1489,7 +1493,8 @@ const KC_MIGRATE_TTL = 400 * 86400; // copy of a legacy KV value (unknown TTL): 
 // after it ~1.5k reads + ~40 writes/day. This layer adds, on top of the DO store (wrapState below):
 //  * isolate read cache for read-mostly flags (skip flags, pp:lib): 60 s normally, 15 min when throttled;
 //  * mirror of shared keys (Make counters count:/count2:/apcount:, bul: bulletin dedupe, force_pub) into the DO as kvm:<key>, so they stay readable
-//    when KV refuses (429 / daily limit) -> no duplicate bulletin, Make counter keeps counting;
+//    when KV refuses (429 / daily limit) -> no duplicate bulletin, Make counter keeps counting; the five skip flags are mirrored too,
+//    so a provider cooldown survives a level-2 KV drop (wg18-F01);
 //  * throttle levels kept per UTC day in the QuotaDO record kvc:<date> (resets with the KV quota at 00:00 UTC):
 //      0 normal · 1 (any KV op type >= 70 % of the free cap, own count + watchdog report + gateway reserve): non-critical KV writes dropped,
 //      flags cached 15 min, no list() · 2 (>= 90 %, or KV answered 429/limit): KV not touched at all for the rest of the day, DO mirror only;
@@ -1499,7 +1504,7 @@ const KC_MIGRATE_TTL = 400 * 86400; // copy of a legacy KV value (unknown TTL): 
 // Switches: KV_GUARD=false -> no cache/mirror/throttle (store fix of 27 Oct unchanged). STORE_DO=false -> plain KV (old behaviour).
 const KV_CACHE_RE = /^(bskip|zskip|wskip|sskip|hskip|pp:lib|aptest|aplast)/; // read-mostly; set by the watchdog / by hand
 const KV_NONCRIT_W = /^(force_log:|aptest|aplast)/; // diagnostics only: dropped at level >= 1
-const KV_MIRROR_RE = /^(count2?:|apcount:|bul:|force_pub)/; // shared with outside tools AND needed by goalbot itself
+const KV_MIRROR_RE = /^(count2?:|apcount:|bul:|force_pub|bskip$|zskip$|wskip$|sskip$|hskip$)/; // shared with outside tools AND needed by goalbot itself; skip flags are mirrored too so a level-2 KV drop cannot lose a provider cooldown (wg18-F01)
 const KV_LIMITS = { r: 100000, w: 1000, d: 1000, l: 1000, q: 100000 }; // Workers free plan, per UTC day (q = DO requests)
 const KV_GW_RESERVE = { r: 2000, w: 150, d: 20, l: 20 }; // kahwa-bulletin-gw (own KV namespace, not self-counted): measured max 27 Oct 481 r / 30 w -> 4x margin
 const KV_THR = [70, 90]; // % -> level 1, level 2
@@ -1520,7 +1525,7 @@ let KVB = { day: "", w: 0, rl: new Map() };
 function kvbDay() { const d = new Date().toISOString().slice(0, 10); if (KVB.day !== d) KVB = { day: d, w: 0, rl: new Map() }; return KVB; }
 function kvbAllow(k) { const b = kvbDay(); if (b.w >= KVB_HARD) return false; if (b.w >= KVB_SOFT && !KVB_CRIT.test(k)) return false; b.w++; return true; }
 function dmemGet(k) { const e = DMEM.get(k); if (!e) return undefined; if (e.x && e.x < Date.now()) { DMEM.delete(k); return undefined; } return e.v; }
-function dmemSet(k, v, ttl, down = true) { if (DMEM.size > 4000) DMEM.clear(); DMEM.set(k, { v, x: ttl ? Date.now() + ttl * 1000 : 0, down }); }
+function dmemSet(k, v, ttl, down = true) { if (DMEM.size > 4000) { const now = Date.now(); for (const [ek, e] of DMEM) if (e.x && e.x < now) DMEM.delete(ek); if (DMEM.size > 4000) { let n = DMEM.size - 3000; for (const ek of DMEM.keys()) { if (n-- <= 0) break; DMEM.delete(ek); } } } DMEM.set(k, { v, x: ttl ? Date.now() + ttl * 1000 : 0, down }); } // memory guard evicts expired first, then oldest down to 3000 — never wipes the whole live dedupe state at once (wg18-F03)
 function kvbReset() { DMEM.clear(); KVB = { day: "", w: 0, rl: new Map() }; }
 // ===== /KV BUDGET v3 =====
 function wrapState(env) {
@@ -1542,7 +1547,7 @@ function wrapState(env) {
   const mirrorGet = async (k) => { if (doDown) return null; try { const m = (await DO({ op: "kc_mget", keys: ["kvm:" + k] })).m || {}; const e = m["kvm:" + k]; return e && !e.tomb ? e.v : null; } catch { doDown = true; return null; } };
   const ttlOf = (o = {}) => (o.expiration ? Math.max(60, o.expiration - Math.floor(Date.now() / 1000)) : o.expirationTtl || 0);
   const kvGet = async (k) => {
-    if (guard && KV_CACHE_RE.test(k)) { const c = KVRC.get(k); const L = await lvl(); if (c && Date.now() - c.t < (L >= 1 ? 900e3 : 60e3)) return c.v; if (L >= 2) return c ? c.v : null; }
+    if (guard && KV_CACHE_RE.test(k)) { const c = KVRC.get(k); const L = await lvl(); if (c && Date.now() - c.t < (L >= 1 ? 900e3 : 60e3)) return c.v; if (L >= 2) { if (guard && KV_MIRROR_RE.test(k)) { const m = await mirrorGet(k); if (m != null) return m; if (!doDown) return null; } return c ? c.v : null; } }
     const L = await lvl();
     if (L >= 2) return guard && KV_MIRROR_RE.test(k) ? mirrorGet(k) : (KVRC.get(k) || {}).v ?? null;
     KV_STATS.r++;
@@ -1564,7 +1569,7 @@ function wrapState(env) {
     if (kvb && !kvbAllow(k)) return;
     KV_STATS.d++; try { await kv.delete(k); } catch (e) { kvErr(e); }
   };
-  const parse = (v, t) => (v == null ? null : t === "json" || (t && t.type === "json") ? JSON.parse(v) : v);
+  const parse = (v, t) => { if (v == null) return null; if (t === "json" || (t && t.type === "json")) { try { return JSON.parse(v); } catch { return null; } } return v; }; // corrupt cached JSON reads as a miss (refetch path), never throws out of S.get (wg18-F02 / wg19-F04)
   async function fill(keys) { // DO first, then legacy KV (+ copy into the DO)
     const todo = keys.filter((k) => !memo.has(k));
     if (!todo.length) return;
@@ -1651,16 +1656,18 @@ async function kcHandle(st, b) {
   }
   return { ok: false };
 }
-let KC_PUTS = 0;
+let KC_PUTS = 0, KC_PRUNE_AFTER = ""; // resume cursor: the kc: sweep advances across prune runs instead of re-listing the same first page
 async function kcPrune(st, now) { // drop expired cache rows/tombstones (rows read are cheap on SQLite DOs)
-  try { const L = await st.list({ prefix: "kc:", limit: 2000 }); const dead = []; for (const [k, e] of L) if (e && e.e && e.e < now) dead.push(k);
-    for (let i = 0; i < dead.length; i += 128) await st.delete(dead.slice(i, i + 128)); } catch {}
+  try { let pages = 0;
+    for (;;) { const L = await st.list({ prefix: "kc:", limit: 2000, ...(KC_PRUNE_AFTER ? { startAfter: KC_PRUNE_AFTER } : {}) }); const keys = [...L.keys()]; const dead = []; for (const [k, e] of L) if (e && e.e && e.e < now) dead.push(k);
+      for (let i = 0; i < dead.length; i += 128) await st.delete(dead.slice(i, i + 128));
+      if (keys.length < 2000) { KC_PRUNE_AFTER = ""; break; } KC_PRUNE_AFTER = keys[keys.length - 1]; if (++pages >= 5) break; } } catch {} // bounded work per run (<= 5 pages); the cursor resumes on the next prune (wg19-F03)
 }
 async function kvFlush(env) { // add this invocation's KV op counts (+ DO request count) to today's record (one DO call, no KV write); the DO raises the level itself
   const a = KV_STATS; KV_STATS = { r: 0, w: 0, d: 0, l: 0, err: 0, q: 0, lastErr: "" };
   if (!a.r && !a.w && !a.d && !a.l && !a.err && !a.q) return;
   a.q += 1; // this call
-  try { const s = await quotaDO(env, { op: "kc_stats", add: a }); if (s && s.lvl > KV_LVL) { KV_LVL = s.lvl; KV_LVL_AT = Date.now(); KV_LVL_DAY = s.day; } } catch {}
+  try { const s = await quotaDO(env, { op: "kc_stats", add: a }); if (s && s.lvl > KV_LVL) { KV_LVL = s.lvl; KV_LVL_AT = Date.now(); KV_LVL_DAY = s.day; } } catch { for (const k of ["r", "w", "d", "l", "err", "q"]) KV_STATS[k] += a[k] || 0; if (a.lastErr) KV_STATS.lastErr = a.lastErr; } // DO unreachable: keep the counts for the next flush instead of dropping them (wg19-F02)
 }
 async function kvUsage(env) { try { return await quotaDO(env, { op: "kc_stats" }); } catch (e) { return { err: String(e).slice(0, 80) }; } }
 
@@ -1710,7 +1717,9 @@ async function woopPost(env, text, image = "", video = "", fbType = "post") {
       if (r3 && r3.status === 204) why = "timeout " + st + ", cancelled"; else { ok = true; why = "assumed (still " + st + ")"; }
     }
   } catch (e) { why = why || String(e).slice(0, 300);
-    if (wSent && !pid && !/^(?:Error: )?\d{3} /.test(why)) { ok = true; why = "assumed (POST sent, no answer): " + why; } // never let the next publisher duplicate it
+    // "assumed published" only when the POST provably left the worker but the answer was lost (timeout abort after send):
+    // a pre-send failure (DNS / connect / TLS) means nothing could have published, so fail and let the next publisher try.
+    if (wSent && !pid && /abort|timeout/i.test(String((e && e.name) || "") + " " + why) && !/^(?:Error: )?\d{3} /.test(why)) { ok = true; why = "assumed (POST sent, no answer): " + why; } // never let the next publisher duplicate it
   }
   if (!ok) await env.STATE.put("werr", JSON.stringify({ t: new Date().toISOString(), why, pid, type: fbType, text: text.slice(0, 80) }), { expirationTtl: 1209600 });
   else await env.STATE.put("wok", JSON.stringify({ t: new Date().toISOString(), pid, type: fbType, note: why }), { expirationTtl: 1209600 });
@@ -4441,7 +4450,7 @@ const GOALBOT = {
       const b = await req.json().catch(() => ({}));
       if (op === "check") { if (env.STORY_PLAN === "false") return Response.json({ ok: true, plan: "off" }); const key = b.key || (b.item && (b.item.story || b.item.card) ? "c" + t2hash(b.item.story || b.item.card) : "");
         return Response.json({ ...(await spDO(env, { op: "sp_check", kind: b.kind || "bdor", prio: b.prio, key, until: b.until, big: b.big, item: b.item, noqueue: b.noqueue })), key }); }
-      if (op === "release") return Response.json(await spDO(env, { op: "sp_release", key: b.key, dropKey: !!b.dropKey }));
+      if (op === "release") return Response.json(await spDO(env, { op: "sp_release", key: b.key, dropKey: !!b.dropKey, ...(b.via ? { via: b.via } : {}) }));
       if (op === "big") return Response.json(await spDO(env, { op: "sp_big" }));
       if (op === "drain") return Response.json(await storyDrain(env));
       return Response.json({ ok: false, err: "op?" }, { status: 400 }); }
