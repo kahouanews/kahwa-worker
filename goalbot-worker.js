@@ -716,7 +716,7 @@ function statsCardUrl(type, c) {
 const FIFA_RANK_WIKI_API = "https://en.wikipedia.org/w/api.php?action=query&prop=revisions&titles=Module:SportsRankings/data/FIFA_World_Rankings&rvprop=content&rvslots=main&format=json&formatversion=2";
 const FIFA_MONTHS_EN = { January: 1, February: 2, March: 3, April: 4, May: 5, June: 6, July: 7, August: 8, September: 9, October: 10, November: 11, December: 12 };
 const FIFA_MONTHS_AR = ["", "يناير", "فبراير", "مارس", "أبريل", "مايو", "يونيو", "يوليو", "أغسطس", "سبتمبر", "أكتوبر", "نوفمبر", "ديسمبر"];
-const FIFA_ARAB_TEAMS = ["Morocco", "Egypt", "Tunisia", "Algeria", "Saudi Arabia", "Qatar", "Iraq", "Jordan", "United Arab Emirates", "Oman", "Bahrain", "Kuwait", "Lebanon", "Syria", "Palestine", "Libya"];
+const FIFA_ARAB_TEAMS = ["Morocco", "Egypt", "Tunisia", "Algeria", "Saudi Arabia", "Qatar", "Iraq", "Jordan", "Oman", "Bahrain", "Kuwait", "Lebanon", "Syria", "Palestine", "Libya"]; // owner rule: UAE never mentioned (wg11-F01) — "United Arab Emirates" removed; tr() still maps it but no ranking path may select it
 function fifaDateStr(d) { // {day, month, year} -> {iso:"2026-10-07", ar:"7 أكتوبر 2026"}
   const m = FIFA_MONTHS_EN[d.month] || 0;
   return { iso: `${d.year}-${String(m).padStart(2, "0")}-${String(d.day).padStart(2, "0")}`, ar: `${d.day} ${FIFA_MONTHS_AR[m] || d.month} ${d.year}` };
@@ -824,12 +824,15 @@ function rankingCaption(d) { // dynamic caption from the parsed data (works for 
   if (climber && !seen.has(climber.team)) { lines.push(`${flagOf(climber.team)}${tr(climber.team)} يقفز إلى المركز الـ${climber.rank} (+${climber.move})`); seen.add(climber.team); }
   if (faller && !seen.has(faller.team)) { lines.push(`${flagOf(faller.team)}${tr(faller.team)} يتراجع إلى المركز الـ${faller.rank} (${faller.move})`); seen.add(faller.team); }
   if (arab && !seen.has(arab.team)) { lines.push(`${flagOf(arab.team)}${tr(arab.team)} في المركز الـ${arab.rank} (${arab.pts.toFixed(2)} نقطة)`); seen.add(arab.team); }
-  if (d.alg) lines.push(`${flagOf(d.alg.team)}${tr(d.alg.team)} في المركز الـ${d.alg.rank} (${d.alg.pts.toFixed(2)} نقطة)`);
+  if (d.alg && !seen.has(d.alg.team)) { lines.push(`${flagOf(d.alg.team)}${tr(d.alg.team)} في المركز الـ${d.alg.rank} (${d.alg.pts.toFixed(2)} نقطة)`); seen.add(d.alg.team); } // wg12-F01: Algeria already listed as top1/climber/faller/first-Arab must not repeat
   lines.push(`📋 التصنيف الرسمي الصادر في ${d.updated.ar}`);
   if (d.next) lines.push(`📅 التصنيف القادم: ${d.next.ar}`);
   // PHOTO CREDIT (CC-BY, required): the combined card's hero band is the full Spain team photo (world #1) by Biso / Wikimedia Commons.
   // The credit is tied to the BASE photo — if #1 changes in a later release, the base needs a new photo and this line must change with it.
-  lines.push("📷 منتخب إسبانيا — Biso / Wikimedia Commons");
+  // wg-d-F09 (additional fix, 30 Nov 2026): the credit MUST be Arabic-script — the Latin "Biso / Wikimedia Commons" tripped guardText's
+  // latin-letters block, so bufferPost returned guard_block and NO ranking post could ever publish (rankingTick never reached the Make
+  // fallback or the ranking:last mark). Attribution preserved by transliteration (بيسو / ويكيميديا كومنز), same author + source.
+  lines.push("📷 منتخب إسبانيا — بيسو / ويكيميديا كومنز");
   lines.push("#كأس_العالم #الفيفا #تصنيف_الفيفا");
   return lines.join("\n");
 }
@@ -863,7 +866,12 @@ async function rankingTick(env, o = {}) { // -> {ok, dup?, posted?, updated, ...
     if (!r.ok) return { ok: false, err: "make_fail:" + r.status, updated: d.updated.iso };
     via = "make";
   }
-  await env.STATE.put("ranking:last", JSON.stringify({ updated: d.updated.iso, kind: "official", postedAt: new Date().toISOString(), top1: top20[0] ? top20[0].team : "", via, src: d.via }), { expirationTtl: 365 * 86400 });
+  // wg12-F02: the ranking:last mark must not take the post down with it — one retry, then report (posted:true) instead of throwing
+  const lastRec = { updated: d.updated.iso, kind: "official", postedAt: new Date().toISOString(), top1: top20[0] ? top20[0].team : "", via, src: d.via };
+  let rankSaved = true;
+  try { await env.STATE.put("ranking:last", JSON.stringify(lastRec), { expirationTtl: 365 * 86400 }); }
+  catch { try { await env.STATE.put("ranking:last", JSON.stringify(lastRec), { expirationTtl: 365 * 86400 }); } catch { rankSaved = false; } }
+  if (!rankSaved) { await guardLog(env, "ranking_last_failed", "ranking:last write failed for " + d.updated.iso, []); return { ok: false, err: "ranking_last_failed", posted: true, updated: d.updated.iso, next: d.next ? d.next.iso : null, via, card, src: d.via }; }
   return { ok: true, posted: true, updated: d.updated.iso, next: d.next ? d.next.iso : null, via, card, src: d.via };
 }
 // owner rule 2026-11-14 (strong viewership only): domestic-cup detection for the cup gate in toArabic. A "cup" name that is really a
@@ -929,23 +937,17 @@ function toArabic(raw, actor = "", allowUaeNt = false) {
     return `⚽ هدددف لـ${tr(m[2])} في الدقيقة ${m[1]}!\n\n${scoreLine(sc)}${tag}`;
   }
   if (/^🏁 FULLTIME/.test(text)) return `${ftLine(sc)}\n\n${scoreLine(sc)}${tag}`;
-  if (/^⏸️ HALFTIME/.test(text)) return `⏸️ نهاية الشوط الأول\n\n${scoreLine(sc)}${tag}`; // owner 2026-11-14: halftime card (was dead code after GOALS_ONLY)
+  if (/^⏸️ HALFTIME/.test(text)) return `⏸️ نهاية الشوط الأول\n\n${scoreLine(sc)}${tag}`; // owner 2026-11-14: halftime card (live branch: before the GOALS_ONLY gate)
   if (env_kickoff && /^⚽ KICKOFF/.test(text)) return `🔔 انطلاق المباراة: ${flagOf(sc.home)}${tr(sc.home)} ضد ${flagOf(sc.away)}${tr(sc.away)}${tag}`;
   if ((m = text.match(/^PENALTY MISSED!\s([\d+]+)'\s—\s(.+?)'s penalty is (?:missed|saved) for\s(.+?)\.\s/))) {
     CARD.sub = `${pl(m[2], m[3])} (${tr(m[3])}) في الدقيقة ${m[1]}`;
     return `❌ ضربة جزاء ضائعة! ${pl(m[2], m[3])} يضيّع ركلة جزاء لـ${tr(m[3])} في الدقيقة ${m[1]}\n\n${scoreLine(sc)}${tag}`;
   }
   if (/^PENALTY MISSED!/.test(text)) return `❌ ضربة جزاء ضائعة!\n\n${scoreLine(sc)}${tag}`;
-  if ((m = text.match(/^🟥\s(?:Red Card|Second Yellow \(off\))\s([\d+]+)'\s(?:—\s(.+?)\s)?\((.+?)\)/))) { // owner 2026-11-15: red card posts (was dead code after GOALS_ONLY)
+  if ((m = text.match(/^🟥\s(?:Red Card|Second Yellow \(off\))\s([\d+]+)'\s(?:—\s(.+?)\s)?\((.+?)\)/))) { // owner 2026-11-15: red card posts (live branch: before the GOALS_ONLY gate)
     return `🟥 بطاقة حمراء${m[2] ? " لـ" + pl(m[2], m[3]) : ""} (${tr(m[3])}) في الدقيقة ${m[1]}\n\n${scoreLine(sc)}${tag}`;
   }
-  if (GOALS_ONLY) return null;
-  if (/missed penalty|penalty missed|penalty saved/i.test(text)) {
-    return `❌ ضربة جزاء ضائعة!\n\n${scoreLine(sc)}${tag}`;
-  }
-  if (/^⏸️ HALFTIME/.test(text)) return `⏸️ نهاية الشوط الأول\n\n${scoreLine(sc)}${tag}`;
-  if (/^🏁 FULLTIME/.test(text)) return `${ftLine(sc)}\n\n${scoreLine(sc)}${tag}`;
-  if (env_kickoff && /^⚽ KICKOFF/.test(text)) return `🔔 انطلاق المباراة: ${flagOf(sc.home)}${tr(sc.home)} ضد ${flagOf(sc.away)}${tr(sc.away)}${tag}`;
+  if (GOALS_ONLY) return null; // wg13-F02: the FT/HT/KO/missed-penalty branches below this gate were unreachable (GOALS_ONLY is const true) — deleted; the live branches above stay
   return null; // skip substitutions, yellow cards, lineups, ratings, 2nd half
 }
 
@@ -954,7 +956,9 @@ function toArabic(raw, actor = "", allowUaeNt = false) {
 // no bare "Atlético" (every Atlético X matched), no country words (league names like "Coupe de France" matched), reserve/other-country namesakes excluded.
 const TOP_RE = /Real Madrid(?! Castilla| B\b)|\bBarcelona\b(?! SC| B\b| Atl)|Atl[eé]tico(?: de)? Madrid|Manchester City|Man City|Manchester United|Man United|\bLiverpool\b(?! Montevideo)|\bArsenal\b(?! Tula| de Sarand)|\bChelsea\b|\bBayern\b(?! II| Hof)|\bDortmund\b(?! II)|Paris S(?:aint|t\.?\b|G\b|-G\b)|\bPSG\b|\bInter\b(?! Miami| Turku| Club| Bratislava| Kashi| de )|Internazionale|AC Milan|Juventus(?! Next)|\bNapoli\b|MC Alger|USM Alger|CR Belouizdad|JS Kabylie|ES S[eé]tif/;
 async function dayCap(env, exempt = false) {
-  const k = "pday:" + new Date().toISOString().slice(0, 10), n = parseInt((await env.STATE.get(k)) || "0");
+  const k = "pday:" + new Date().toISOString().slice(0, 10), raw = await env.STATE.get(k);
+  let n = parseInt(raw || "0");
+  if (Number.isNaN(n)) { await guardLog(env, "day_cap_corrupt", "pday value corrupt: " + String(raw).slice(0, 80), []); n = 0; } // wg13-F01: a corrupt pday: value (e.g. "NaN") must count as 0, not poison every cap check
   if (!capAllowed(env, CAP_TIER, n, exempt)) { await guardLog(env, "day_cap", "tier " + (CAP_TIER || (exempt ? "exempt" : "C")) + " n=" + n, []); return false; }
   await env.STATE.put(k, String(n + 1), { expirationTtl: 172800 }); CAP_K = k; return true;
 }
@@ -1025,7 +1029,11 @@ async function foEvaluate(env, dry = false) { // evaluate pending events vs the 
   const shadow = env.FAILOVER_SHADOW !== "false"; // default ON (shadow = log only)
   const armed = !shadow, gatesOpen = env.ENABLED === "true";
   let list = [];
-  try { list = JSON.parse((await env.STATE.get("fo:pending")) || "[]"); } catch {}
+  try { // wg13-F03: a corrupt fo:pending value must self-heal (log + reset to "[]") instead of silently dropping every pending event each tick
+    const raw = (await env.STATE.get("fo:pending")) || "[]";
+    try { list = JSON.parse(raw); } catch { await guardLog(env, "fo_pending_corrupt", String(raw).slice(0, 200), []); try { await env.STATE.put("fo:pending", "[]"); } catch {} list = []; }
+    if (!Array.isArray(list)) { await guardLog(env, "fo_pending_corrupt", "fo:pending not an array: " + String(raw).slice(0, 200), []); try { await env.STATE.put("fo:pending", "[]"); } catch {} list = []; }
+  } catch {}
   const fresh = list.filter((x) => x && x.eventTime && now - Date.parse(x.eventTime) < MAX_AGE_MS); // prune past the 15-min window
   const check = await foCheck(env);
   const out = { shadow, livePostWired: FO_LIVE_POST_WIRED && armed && gatesOpen, checkedAt: check.checkedAt, liveOk: check.ok, liveLastOk: check.lastOk || null, liveErr: check.err || null, pending: fresh.length, wouldPost: [], alive: [], inconclusive: [], posted: [], postFailed: [] };
@@ -1036,7 +1044,7 @@ async function foEvaluate(env, dry = false) { // evaluate pending events vs the 
   } else {
     for (const ev of fresh) {
       const et = Date.parse(ev.eventTime);
-      if (check.lastOkMs >= et) { out.alive.push(ev.uri); continue; } // live worker posted at/after this event: alive (proxy — lastOk is its last post of any event)
+      // wg14-F01: NO alive proxy — a global lastOk (the live worker's last post of ANY event) is not proof THIS event posted; without it, a missed event goes to wouldPost (fail-safe: the publish chain dedupes per event via fo:claim: + pub:)
       if (now - et < FO_GRACE_MS) continue; // inside the 5-min grace: wait
       out.wouldPost.push(ev.uri); // grace expired and the live worker still hasn't posted at/after this event
       if (shadow || dry) { console.log("[failover] WOULD POST " + ev.kind + " " + ev.actor + " " + ev.eventTime + " :: " + String(ev.message || "").slice(0, 80) + " (live lastOk " + check.lastOk + ")"); continue; } // shadow mode, or a read-only dry run: log only, never post
@@ -1063,7 +1071,7 @@ async function run__0(env, dry = false) {
     const feed = (await r.json()).feed || [];
     const key = `last:${actor}`;
     const last = await env.STATE.get(key);
-    const items = feed.map((f) => f.post).filter((p) => !f_isRepost(p));
+    const items = feed.filter((f) => !f_isRepost(f)).map((f) => f.post).filter((p) => p && p.author?.handle !== undefined); // wg14-F02: repost-ness lives on the feed ITEM (reason), not the post — filter before mapping; the second filter keeps the old malformed-post drop
     if (!items.length) continue;
     if (!last) { // first run: remember newest, post nothing
       if (!dry) await env.STATE.put(key, items[0].indexedAt);
@@ -3202,7 +3210,7 @@ async function onThisDayRun(env, dry = false) {
   return out;
 }
 
-function f_isRepost(p) { return !p || p.author?.handle === undefined; }
+function f_isRepost(f) { return !!(f && f.reason && f.reason.$type === "app.bsky.feed.defs#reasonRepost"); } // wg14-F02: repost = the feed item carries a reasonRepost (pins are the actor's own posts and stay)
 
 // ===== Table card v2 (2026-10-27, DRY-RUN build, OFF unless env TABLE_V2 === "true") =====
 // TV-style standings card: Pillow-made static bases (work/table-v2/make_bases.py -> Cloudinary kahwa_br/t2_<key>) + per-cell Cloudinary
@@ -4469,8 +4477,8 @@ const GOALBOT = {
       if (env.ENABLED2 !== "true" && !b.dry) return Response.json({ via: "disabled" });
       { const r = await publishAlbum(env, b); try { await fpFlush(env); } catch {} return Response.json(r); } }
     if (new URL(req.url).pathname === "/cal") { const q = new URL(req.url).searchParams; // daily feed counter shared with the gateway
-      if (!env.QUOTA_KEY || req.headers.get("x-kahwa-key") !== env.QUOTA_KEY.trim()) return new Response("no", { status: 403 });
-      const k = "pday:" + new Date().toISOString().slice(0, 10), n = parseInt((await env.STATE.get(k)) || "0");
+      if (!env.QUOTA_KEY || req.headers.get("x-kahwa-key") !== env.QUOTA_KEY.trim()) return new Response("no", { status: 403 }); // wg46 (merged): ?k= query auth removed — header only
+      const k = "pday:" + new Date().toISOString().slice(0, 10); let n = parseInt((await env.STATE.get(k)) || "0"); if (Number.isNaN(n)) n = 0; // wg13-F01: corrupt pday: ("NaN") counts as 0 — the count op must not re-write "NaN"
       if (q.get("op") === "count" && req.method === "POST") { await env.STATE.put(k, String(n + 1), { expirationTtl: 172800 }); return Response.json({ ok: true, n: n + 1 }); }
       if (q.get("op") === "cap") return Response.json({ ok: capAllowed(env, q.get("tier") || "R", n, false), n });
       return Response.json({ n, albq: JSON.parse((await env.STATE.get("albq")) || "[]").map((x) => ({ key: x.key, due: x.due ? new Date(x.due).toISOString() : 0 })), alblast: JSON.parse((await env.STATE.get("alblast")) || "null") }); }
@@ -4792,7 +4800,7 @@ async function fpReport(env) {
 }
 
 export const setReach = (v) => { REACH_ON = !!v; };
-export { tgNorm, tgChoose, tgRetag, tgSplit, tgIndex, tagsValidate, tagsSelftest, tagsLoad, tagsRoute, tagsState, tagsReset, tagsSet, TAGS_SEED, TG_LATIN_ALLOW, kvbReset, hasBait, reachClean, kvFlush, kvCacheClear, KV_LIMITS, KV_GW_RESERVE, CAF_LG, CAF_LG_NAMES, CAF_LOGO_KEYS, CAF_OFFICIAL, cafEmbL, cafMarkL, cafLayerId, cxLogoL, xl, xurlBig, csz, isTopTeam, isTopMatch, isPopTeam, topLine, popular, leagueAr, capUndo, fpPlan, fpMegaFrom, fpFlush, fpNote, fpDaily, fpReport, fpQuiet, fpAlign, fpIsNU, FP, TOP_RE, send2, publishAlbum, albDrain, albQueue, holdUntil, capAllowed, dayCap, threeClockOk, luKey, t2RoundAlbum, scorersCapture, dzHM, asList, crestFor, crestMatch, crestList, crestTsdb, cardCrests, crestLayers, NAT_ISO, sha16, claimOnce, unclaim, evKey, zernioFind, ytRun, fixturesRun, lineupRun, standingsRun, onThisDayRun, spHandle, spDecide, spFresh, postStory, storyDrain, ftStar, playerPk, ppLayers, portraitFor, getLastSc, SP, spDO, isBanned, uaeOk, uaeLive, wrapState, kcHandle, kvUsage, KV_ONLY, _setBanUae, run, bufferPost, bufferPost0, zernioPost, woopPost, shapelessPost, hermosoPost, classifyFbErr, pubHealth, cxSetBudget, cxTsdbCrest, cupsTick, cxActive, cxGroupTick, cxRoundTick, cxFinalTick, cxFinalPost, cxRoundTies, cxMatchCard, cxMatchLayers, cxStandings, cxCards, cxGroupLayers, cxChain, cxNames, cxWikiBoxes, cxClinched, cxCrestPrep, cxPrep, cxComps, CX_GROUPS, CX_ROUNDS, CX_FINALS, CUPS_WIN, parseBracket, bracketRun, cupDay, cupRun, cupNote, cupSide, roundAr, table2Tick, t2Form, t2Standings, t2Layers, t2Render, t2Caption, T2_COMPS, teamKey, teamQual, playerKey, toArabic, resolve, resolveCheap, cardUrl, scorersBlock, espnScorersFallback, parseScore, tr, pl, teamLookup, playerLookup, guardText, guardImageUrl, translitName, phonOK, resolveNames, tagify, bigTeam, coachOf, groupedLines, POSRANK, POSGRP_AR, koDtLine, espnStatsFor, statsCardUrl, fifaRankingFetch, fifaRankingFetchFifa, fifaRankingFetchWiki, fifaIsoDate, fotmobReferee, refereeLine, rankingCardUrl, rankingCaption, rankingTick, rankingSeed, fifaRowAr, fifaDateStr, kickoffTick, koDecide, koGatePass, koCaption, koFetchDay, koKey, koPublish };
+export { tgNorm, tgChoose, tgRetag, tgSplit, tgIndex, tagsValidate, tagsSelftest, tagsLoad, tagsRoute, tagsState, tagsReset, tagsSet, TAGS_SEED, TG_LATIN_ALLOW, kvbReset, hasBait, reachClean, kvFlush, kvCacheClear, KV_LIMITS, KV_GW_RESERVE, CAF_LG, CAF_LG_NAMES, CAF_LOGO_KEYS, CAF_OFFICIAL, cafEmbL, cafMarkL, cafLayerId, cxLogoL, xl, xurlBig, csz, isTopTeam, isTopMatch, isPopTeam, topLine, popular, leagueAr, capUndo, fpPlan, fpMegaFrom, fpFlush, fpNote, fpDaily, fpReport, fpQuiet, fpAlign, fpIsNU, FP, TOP_RE, send2, publishAlbum, albDrain, albQueue, holdUntil, capAllowed, dayCap, threeClockOk, luKey, t2RoundAlbum, scorersCapture, dzHM, asList, crestFor, crestMatch, crestList, crestTsdb, cardCrests, crestLayers, NAT_ISO, sha16, claimOnce, unclaim, evKey, zernioFind, ytRun, fixturesRun, lineupRun, standingsRun, onThisDayRun, spHandle, spDecide, spFresh, postStory, storyDrain, ftStar, playerPk, ppLayers, portraitFor, getLastSc, SP, spDO, isBanned, uaeOk, uaeLive, wrapState, kcHandle, kvUsage, KV_ONLY, _setBanUae, run, bufferPost, bufferPost0, zernioPost, woopPost, shapelessPost, hermosoPost, classifyFbErr, pubHealth, cxSetBudget, cxTsdbCrest, cupsTick, cxActive, cxGroupTick, cxRoundTick, cxFinalTick, cxFinalPost, cxRoundTies, cxMatchCard, cxMatchLayers, cxStandings, cxCards, cxGroupLayers, cxChain, cxNames, cxWikiBoxes, cxClinched, cxCrestPrep, cxPrep, cxComps, CX_GROUPS, CX_ROUNDS, CX_FINALS, CUPS_WIN, parseBracket, bracketRun, cupDay, cupRun, cupNote, cupSide, roundAr, table2Tick, t2Form, t2Standings, t2Layers, t2Render, t2Caption, T2_COMPS, teamKey, teamQual, playerKey, toArabic, resolve, resolveCheap, cardUrl, scorersBlock, espnScorersFallback, parseScore, tr, pl, teamLookup, playerLookup, guardText, guardImageUrl, translitName, phonOK, resolveNames, tagify, bigTeam, coachOf, groupedLines, POSRANK, POSGRP_AR, koDtLine, espnStatsFor, statsCardUrl, fifaRankingFetch, fifaRankingFetchFifa, fifaRankingFetchWiki, fifaIsoDate, fotmobReferee, refereeLine, rankingCardUrl, rankingCaption, rankingTick, rankingSeed, fifaRowAr, fifaDateStr, kickoffTick, koDecide, koGatePass, koCaption, koFetchDay, koKey, koPublish, f_isRepost };
 export const getCard = () => CARD;
 export const setClaimCrit = (v) => { CLAIM_CRIT = !!v; };
 export const getKvLvl = () => KV_LVL;
