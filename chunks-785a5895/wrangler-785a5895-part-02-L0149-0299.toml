@@ -1,0 +1,151 @@
+# STATUS200_ENDPOINT / AMPLI_ENDPOINT — verified 2026-11-10 from
+# the live API docs (Status 200 OpenAPI spec, Ampli docs). The legs
+# are wired (see worker.js callStatus200/callAmpli + the page guards).
+VOHO_API_BASE = "https://studio.voholabs.com/api/public/v1"
+VOHO_CHANNEL_ID_HAYA = "cmw73lbhw054eroivq6270uw0"
+VOHO_CHANNEL_ID_NEWS = "cmwgp0p65073zlmaujcd2qopp"  # Voholabs channel for Kahwa News — set live 2026-11-19 (sweep #2 publishing-legs repair); plain var, not a secret.
+VOHO_CHANNEL_ID_SPORTS = "cmwgp6afx0743lmau7nud1ns7"  # Voholabs channel for Kahwa Sports — set live 2026-11-19 (sweep #2 publishing-legs repair); plain var, not a secret.
+WOOP_TEST_ENABLED = "true"
+WOOPSOCIAL_ACCOUNT_ID_SPORTS = "193159089465851904"
+WOOPSOCIAL_ACCOUNT_ID_NEWS = "193290403296837632"
+BUFFER_CHANNEL_ID_SPORTS = "6b083dab8541f09ecbb01000"  # Buffer channel for Kahwa sports — revives the rank-1 scheduler leg for Sports (key "Kahwa-workers" alive to 2027-11-11; all 3 channels verified live 2026-11-26; corrected — the first version pinned a wrong id that is not in this Buffer org); plain var, not a secret.
+BUFFER_CHANNEL_ID_NEWS = "6ae2134d2f1f5ed648fd6f66"  # Buffer channel for Kahwa news (pre-existing channel).
+BUFFER_CHANNEL_ID_HAYA = "6b083dab8541f09ecbb00ffe"  # Buffer channel for Haya tech (connected 2026-11-26).
+STATUS200_ENDPOINT = "https://status200uploads.com/api/v2/posts"
+AMPLI_ENDPOINT = "https://www.useampli.com/api/v1/posts"
+# Workers AI (rank 4): gpt-oss-120b "@cf/openai/gpt-oss-120b"
+# (~4,841 neurons/day of the 10,000/day free pool — fits).
+# Alternates (set the var, no code change):
+# "@cf/zai-org/glm-4.7-flash" or "@cf/google/gemma-4-26b-a4b-it"
+# (~1,700/day each). Qwen3.8-27B does NOT fit (~13,541/day) —
+# NEVER use it here.
+LLM_WORKERS_AI_MODEL = "@cf/openai/gpt-oss-120b"
+# Gemini (ranks 0–1, PRODUCTION PRIMARY): model ids are vars —
+# verify on the AI Studio console at deploy (Google renames models;
+# a 404 moves to the next leg). Limits VERIFIED in our own AI Studio
+# 2026-11-08 ~00:17 CET (Default Gemini Project, Free tier): Gemma 4
+# 30 RPM / 16K TPM / 14.4K RPD; Flash-Lite 15 / 250K / 500; Flash
+# 5 / 250K / 20 — per-project, console-only, NOT guaranteed. Live
+# smoke test PASSED 2026-11-08 ~00:19 CET (AI Studio Playground,
+# gemma-4-31b-it returned Arabic headlines, no rate-limit error —
+# the banner was a stale peak warning). Latency 24.9s for one
+# headline prompt (875 tokens — the prompt invited multiple
+# options); real post prompts ask for ONE short headline, and a
+# slow leg is moved past by the chain's 25s budget / breaker. Gemma
+# uses DIRECT AI Studio only — Gemma via OpenRouter is DEAD.
+# Gemini 3.8 Flash is NOT a leg (20 RPD — fails outright at 300/day).
+LLM_GEMINI_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models"
+LLM_GEMINI_FLASHLITE_MODEL = "gemini-3.5-flash-lite"
+# NVIDIA NIM — RE-POINTED 2026-11-22 (Momo's order — the account works):
+# rank-26 leg now points at moonshotai/kimi-k3.1-pro + an auto-failover
+# chain (minimax-m3.1-flash → muse-glimmer-30b → nemotron-3.5-lightning →
+# mistral-large-4-1t), all live-probed 22 Nov 2026. Old model
+# deepseek-ai/deepseek-v4.1-flash EOL'd 16 Nov 2026 (HTTP 410). Account
+# momomani1995 VERIFIED (org "kahwa-coding", API User Verified, 40 rpm);
+# key NIM_API_KEY stored in Infisical (Never Expire, minted 22 Nov 2026).
+# Eval-only (Trial Terms bar production use). LLM_NIM_ENDPOINT /
+# LLM_NIM_MODEL vars stay deleted (slots freed for KEENABLE_API_KEY /
+# FANAR_TEST_ENABLED); the code defaults carry the model ids.
+# IteraCompute (rank 6): REMOVED 2026-11-11 (hopeless-legs PR) —
+# 13-day bridge only, free promotion ends 2026-11-24 00:00 PT.
+# Its vars were removed with the leg. Do not re-add without
+# freeing a binding slot first.
+# Hetzner (rank 7): REMOVED 2026-11-11 (hopeless-legs PR) —
+# no new keys issued, experiment ends 8 Dec 2026. Its vars
+# were removed with the leg. Do not re-add without freeing
+# a binding slot first.
+# OLD legs (legacy last-resort — kept per the never-delete rule).
+# Mistral (rank 10): phone/SMS verification CONFIRMED mandatory for
+# NEW accounts (community check 2026-11-07); limits unpublished
+# since 7 Oct 2026; Large 3 deprecated 31 Oct. The old key expires
+# 2026-12-01 — renew ONLY if the owner wants this leg alive.
+# LLM7 (rank 11): 100k tokens/24h, 1 req/s, 60/min, 250/hour; key
+# expires 2026-12-01. NOTE 2026-11-17: LLM_LLM7_MODEL var removed
+# (binding slot freed); the leg uses its hardcoded empty model
+# default, so it is skipped.
+# OVH (rank 11, TEST-FIRST): keyless, 2 RPM anonymous. Model switched
+# 2026-11-10 (LLM revive): Qwen3.5-397B-A17B is a reasoning model that
+# returns no content within the 30 s per-leg timeout (verified live);
+# Qwen3.8-27B answers in ~1.7 s with real content (verified live).
+OVH_TEST_ENABLED = "true"
+LLM_OVH_MODEL = "Qwen3.8-27B"
+# Dahl (rank 12): 100M tokens ONCE per account, one-time trial.
+# InferX (rank 13): $0 models, cap unpublished. Zro (rank 14):
+# NEW 1 Nov 2026, free daily GLM-5.3 Flash, amount unpublished.
+# Endpoint/model are vars — set from the project's lane config at
+# deploy; empty = leg skipped.
+LLM_DAHL_ENDPOINT = "https://inference.dahl.global/v1/chat/completions"
+LLM_DAHL_MODEL = "zai-org/GLM-5.3-Flash"
+# Vars REMOVED 2026-11-10 (LLM revive) to free Workers Free binding
+# slots (64-var cap): InferX (rank 15) + Zro (rank 16) — both legacy
+# dead legs, no key, empty endpoint/model. Leg code untouched; v()
+# falls back to "" and the legs still skip. Do not re-add the vars
+# without freeing a slot.
+# OpenRouter (rank 15): :free, 50/day; CORRECTED DOWN — 12 free
+# models (was 16), only 5/16 answered reliably in a 10-day test.
+# 2026-11-11: WIRED — OPENROUTER_API_KEY set (key "kahwa-worker-6",
+# no limit/expiry) + model live (deployed v35). gemma-4-31b-it:free
+# 429'd on the shared pool in the 00:00 test (transient); the leg
+# falls through on failure. Model is a var; empty = skipped.
+LLM_OPENROUTER_ENDPOINT = "https://openrouter.ai/api/v1/chat/completions"
+LLM_OPENROUTER_MODEL = "baidu/ernie-5.5-flash-preview:free"
+# SambaNova (rank 16, DeepSeek-V3.1): REMOVED 2026-11-11
+# (cleanup PR) — known-dead for new accounts (console demands a
+# payment method; free tier dead since Aug/Sep 2026). Its vars were
+# already removed 2026-11-10; the leg entry is now gone too.
+# Do not re-add the leg without freeing a binding slot first.
+# Cohere (rank 17): 1,000 calls/month, EVAL-ONLY, barred from
+# production use; endpoint shape UNVERIFIED (OpenAI compatibility
+# endpoint — verify at deploy).
+# BeatAPI (rank 20): limited-time, 1 RPM. Endpoint/model are vars;
+# empty = skipped.
+# Vars REMOVED 2026-11-10 (LLM revive) to free Workers Free binding
+# slots (64-var cap): BeatAPI (rank 20) — legacy dead leg, no key,
+# empty endpoint/model, 1 RPM. Leg code untouched; v() falls back
+# to "" and the leg still skips. Do not re-add without freeing a slot.
+# IONET (rank 21): REMOVED 2026-11-11 (hopeless-legs PR) — no
+# verified free tier (official page publishes no free amount; do
+# NOT attach a payment method). Its vars were removed with the
+# leg. Do not re-add without freeing a binding slot first.
+# KNOWN-DEAD — REMOVED 2026-11-11 (cleanup PR): HF Inference
+# (free credit $0 since 7 Oct 2026); GitHub Models (retired
+# 30 Jul 2026). Their vars were already removed 2026-11-10;
+# the leg entries are now gone too. Do not re-add either leg
+# without freeing a binding slot first.
+
+# DeepSeek OWN API: NO free tier (prepaid + phone) — NOT a leg.
+# Only a possible PAID fallback (~$1.60/month at this volume) if
+# the owner ever decides to pay — he has not. Do not add a key.
+# NO thinking/reasoning models in the post legs (DeepSeek-R1 and
+# similar): ~1,500–3,000 thinking tokens/post, 50–90s latency —
+# non-thinking instruct models only.
+
+FB_API_VERSION = "v26.0"
+
+# Page IDs — REPLACE with the real numeric Page IDs before deploy.
+# (Public IDs, not secrets — but never guess them; copy from
+# facebook.com > Page > Settings, or GET /me/accounts.)
+
+# --- Secrets (set with `wrangler secret put <NAME>` — NEVER here) ----
+#   GROQ_API_KEY         Groq API key (free tier) — ranks 7–9, only if signup ever unblocks (rank 7 = gpt-oss-120b)
+#   ZAI_API_KEY          Z.ai API key (free tier) — rank 3, TEST-FIRST ONLY
+#                        (used only when ZAI_TEST_ENABLED="true")
+#   VOHO_API_KEY         Voholabs API key — scheduler rank 3, TEST-FIRST ONLY
+#                        (used only when VOHO_TEST_ENABLED="true")
+#   WOOPSOCIAL_API_KEY   WoopSocial API key — scheduler rank 2, TEST-FIRST ONLY
+#                        (used only when WOOP_TEST_ENABLED="true"; the Buffer
+#                        replacement — free, unlimited Facebook posts)
+#   BUFFER_API_KEY       Buffer personal API key — scheduler rank 1 (key "Kahwa-workers"
+#                        ends JcE4, expires 2027-11-11; set live 21 Nov 2026 via API PUT.
+#                        NOTE: no BUFFER_API_KEY binding existed live when checked 21 Nov
+#                        2026 — the kahwa-github W5ZB key in the morning reports is NOT in
+#                        the account's key list (creation emails exist, key itself absent).
+#                        Slot was freed 21 Nov by removing FANAR_TEST_ENABLED — NOTE 2026-11-22:
+#                        that "dead/0 refs" claim was WRONG, the flag gates the leg; it was
+#                        restored and the slot is now freed by deleting LLM_NIM_MODEL instead.)
+#   ACTIVEPIECES_WEBHOOK_URL  Activepieces flow webhook — scheduler rank 4
+#                        (1 flow + router covering all 3 Pages)
+#   MAKE_WEBHOOK_URL     Make scenario webhook — scheduler rank 5
+#   ZAPIER_WEBHOOK_URL   Zapier webhook — scheduler rank 8, micro-emergency
+#   STATUS200_API_KEY    Status 200 Uploads API key — scheduler rank 6, emergency
+#   AMPLI_API_KEY        Ampli API key — scheduler rank 7, emergency

@@ -1,0 +1,148 @@
+# Kahwa — Cloudflare Worker: TEXT-ONLY backup publishing leg.
+# Deployed via Git: connected to Cloudflare Workers Builds (repo kahouanews/kahwa-worker, branch main) — 2026-11-08.
+# Part 4 of the Kahwa FINAL CHAIN (2026-11-07).
+#
+# Deploy:  npx wrangler deploy
+# See README.md for the full deploy checklist (KV namespace, secrets).
+#
+# HARD RULES for this file:
+# - NO secret VALUES here. Tokens go in via `wrangler secret put`
+#   (see the SECRETS section below). Page IDs are public numeric IDs;
+#   they are vars, but still replace the placeholders before deploy.
+# - The three kill-switch values in [vars] MUST match live at all times:
+#   PUBLISHING_ENABLED="true", BREAKING_ENABLED="true", DRY_RUN="false"
+#   (owner RESUMED publishing + breaking 21 Nov 11:38 CET). `wrangler deploy`
+#   REPLACES the live value of every var listed here with the file's
+#   value — keep_vars only protects vars ABSENT from this file. A stale
+#   value here silently turns the robot off on the next deploy (happened
+#   twice: v116 20 Nov 11:31, v120 20 Nov 13:50 — both restored by hand).
+
+name = "kahwa-worker"
+main = "worker.js"
+compatibility_date = "2026-11-07"
+
+# SAFETY NET (incident 2026-11-14): `wrangler deploy` REPLACES plain vars
+# by default — Wrangler deletes every live var not found in this file
+# (Cloudflare docs). That is how VOHO_TEST_ENABLED was silently dropped
+# live (62 -> 61 bindings) by PR #14's Workers Builds auto-deploy. With
+# keep_vars, a future live var forgotten in this file SURVIVES the next
+# deploy instead of being silently deleted. NOTE: this protects vars
+# only — whether it also protects KV/AI bindings is unverified (docs
+# silent); the drift guard still flags any binding mismatch.
+keep_vars = true
+
+# --- Plain-text config (NOT secrets) -----------------------------------
+[vars]
+PUBLISHING_ENABLED = "true"    # master kill switch: owner RESUMED publishing 21 Nov 11:38 CET — keep in sync with live
+DRY_RUN = "false"              # "true" = log what would be posted, post nothing (even if publishing is on)
+BREAKING_ENABLED = "true"   # breaking sports robot (PR #34): owner RESUMED breaking 21 Nov 11:38 CET — keep in sync with live
+TEXT_ONLY = "true"           # owner 2026-11-20 / deploy 21 Nov 10:00 CET (PR #46): text-only news posts until Meta answers the photo question — no photo attached/fetched/rendered; flip back to "false" only on his order
+WORKER_ENABLED = "true"        # "false" = Worker does nothing at all (second kill switch)
+HAYA_POST_ENABLED = "true"    # "false" = Haya (tech) slots are CHECK-ONLY: the Worker never posts for Haya (GLUE.md §1.2 — no verified Haya publish step). Flip to "true" only when a Haya publish step is confirmed and the owner approves.
+NEWS_POST_ENABLED = "false"   # owner-ordered NEWS STOP 21 Nov 2026 19:37 CET: "false" = the Worker never posts for News (slots, /burst, /desk-post, /slot-check, sweep, /run). Sports + Haya keep publishing. Flip back to "true" ONLY on the owner's order.
+HAYA_HC_CHECK_UUID = "2f5c74cde011967010ad4824ea575c808ce69bf4"  # Hermes T2 (radical-2 2026-11-19): Healthchecks ping key for haya-0800 — NOT a secret; plain var so the Worker can ping it. Keep in sync with the literal fallback in hcPingHaya (worker.js).
+
+# CAPACITY (vs schedule — see worker.js CAPACITY note):
+# The scheduled rate is 12 slots/day per page (8 full posts via
+# CircleCI + 4 Worker-only text extras; 36 posts/day total). The
+# Worker text leg can post far beyond that via POST /burst — these
+# two vars bound it. Defaults = the scheduled rate; raise ONLY
+# deliberately, with measurement.
+DAILY_TEXT_CAP_PER_PAGE = "12"  # max Worker text posts per page per day (burst leg enforces it; slots are capped structurally at 12 by their KV keys)
+BURST_MAX_PER_CALL = "2"        # max posts per /burst call (CPU: ~2–4 ms per post of a 10 ms cap)
+
+# LLM legs — FIXED ordered chain in worker.js (llmLegs), BEST→WEAKEST,
+# new legs on top, old legs below as the safety net (owner rule
+# 2026-11-07: add on top, never delete). NO provider selector var:
+# the chain always walks top→bottom and falls over automatically.
+# Gemini Gemma 4 is the PRODUCTION PRIMARY and the default first
+# leg (revised order 2026-11-08 — Groq signup is blocked; Groq is
+# the aspirational #1 and retakes the top the day a signup
+# succeeds). Z.ai is #1 on paper only — PROTOTYPE-ONLY, test-first
+# behind ZAI_TEST_ENABLED="true".
+# NOTE 2026-11-17: LLM_START_LEG var removed (binding slot freed for
+# the new legs; the walk always starts at the top of the chain).
+# Groq (ranks 7–9, IF signup ever unblocks): 30 RPM, 1,000 req/day,
+# 200,000 tokens/day PER MODEL, no card — 300 posts/day = 30% of
+# RPD / ~45% of TPD on ONE model. Production default within Groq
+# is openai/gpt-oss-120b (rank 7), then qwen/qwen3.8-27b (rank 8 —
+# best Arabic, but PREVIEW: Groq says "evaluation purposes only,
+# should not be used in production", research 2026-11-08), then
+# openai/gpt-oss-20b (rank 9).
+# CORRECTION: the model is qwen3.8-27b — "qwen3-32b" does NOT exist
+# on Groq (retired; qwen3.6-27b was renamed qwen3.8-27b on 14 Sep
+# 2026). NOTE (2026-11-08): Groq signup is BLOCKED for the project
+# email (signup_blocked) — at deploy the chain skips ranks 7–9
+# (no key) and falls through; the order is unchanged. Only
+# documented route: support@groq.com / console.groq.com/support.
+# LLM_GROQ_MODEL REMOVED 21 Nov 2026 19:50 CET (was "qwen/qwen3.8-27b"):
+# freed one var slot at the 64-var Workers Free ceiling for
+# NEWS_POST_ENABLED. Behaviour-neutral: the Groq key is PARKED and
+# absent from live secrets (ranks 7–9 never fire), and worker.js
+# falls back to the identical "qwen/qwen3.8-27b" if the var is
+# missing (v()/m() helpers). Do NOT re-add without freeing a slot.
+# LLM_GROQ_ENDPOINT REMOVED 22 Nov 2026 (freed one var slot at the
+# 64-var Workers Free ceiling for SERPER_API_KEY): live value was
+# "https://api.groq.com/openai/v1/chat/completions", identical to the
+# code default at worker.js (v() in the groq-120b/groq-qwen/groq-20b
+# legs). Behaviour-neutral: the Groq key is PARKED and absent from live
+# secrets (ranks 8-10 never fire; signup BLOCKED), and the legs fall
+# back to the identical URL. Do NOT re-add without freeing a slot.
+# Z.ai (rank 3, TEST-FIRST): $0 on official pricing, no cap
+# published, UNPROVEN. Leave ZAI_TEST_ENABLED="false" until a live
+# test confirms signup works with no card/phone and a call succeeds.
+# Endpoint verified 2026-11-07: https://api.z.ai/api/paas/v4/
+# chat/completions, model "glm-4.7-flash". Third-party rate hints
+# (~1 QPS, ~1,000 calls/day) are UNOFFICIAL.
+ZAI_TEST_ENABLED = "true"  # UNGATED 2026-11-10 (LLM revive) — NOTE: ZAI_API_KEY is still NOT set as a Worker secret, so the leg still skips for "no key" until a Z.ai signup (browser task, parent) provides one. Z.ai account exists since 2026-11-08; key status unknown.
+LLM_ZAI_MODEL = "glm-4.7-flash"
+LLM_ZAI_ENDPOINT = "https://api.z.ai/api/paas/v4/chat/completions"
+# Fanar (rank 2, TEST-FIRST): Fanar-C-2-27B, 50 RPM; FANAR_API_KEY is set.
+# UNGATED 2026-11-10 (LLM revive). Key dies after 90 days idle — weekly ping needed.
+# CORRECTION 2026-11-22: the 21 Nov note claiming the flag was dead (0 refs)
+# was WRONG — worker.js:978 sets testFlag "FANAR_TEST_ENABLED" on the leg,
+# and the walk gates on it at :1323/:1834/:2097/:4474 (var absent = leg
+# skipped; proven in the tail 22 Nov 00:08 CET: llm_chat_skip fanar
+# "test-first flag off"). RE-ENABLED 2026-11-22: slot freed by deleting
+# LLM_NIM_MODEL (dead model id, code default identical). Do NOT delete
+# this flag again without re-checking the leg table — deleting it silently
+# kills the rank-2 Arabic leg.
+FANAR_TEST_ENABLED = "true"
+# --- Scheduler legs (REVISED 2026-11-08, Buffer-alternative research) ---
+# Order: 0 Graph API direct → 1 Buffer Free → 2 WoopSocial (TEST-FIRST)
+# → 3 Voholabs (TEST-FIRST) → 4 Activepieces → 5 Make → 6 Status 200
+# → 7 Ampli → 8 Zapier → 9 Metricool (manual-only) → 10 Manual
+# (Business Suite/Publer).
+# NOTE: ranks 9–10 are manual-only LAST-RESORT legs (no API on Free,
+# so they cannot be automated — owner decision 2026-11-08: keep them
+# manual). They are used only if all automated legs fail; if all
+# automated legs fail the slot is also retried automatically by the
+# T+90 sweep.
+# VOHO_TEST_ENABLED = "true" (live value, restored 2026-11-14): the
+# Worker-leg live proof passed and the leg is active. It MUST stay in
+# this file: PR #14's auto-deploy dropped it live (62 -> 61 bindings)
+# because this file had no such var — `wrangler deploy` deletes live
+# vars not listed here. See also keep_vars at the top of this file.
+VOHO_TEST_ENABLED = "true"
+# SHAPELESS_TEST_ENABLED / HERMOSO_TEST_ENABLED (added 2026-11-14,
+# legs Shapeless rank 5 + Hermoso rank 9, both TEST-FIRST ONLY):
+# "false" until the dry-run proof passes for that leg (far-future
+# 2027 post/draft created + read back + deleted — see
+# shapelessDryRunProbe / hermosoDryRunProbe in worker.js). The
+# connection/page IDs are NOT vars in this file on purpose: the
+# worker is at the 64-binding Free cap once these two flags land
+# (62 before them) — the verified IDs live in code
+# (SHAPELESS_CONN_BY_PAGE / HERMOSO_PAGE_BY_PAGE); env vars of
+# the same names override if an operator adds them later (which
+# needs a binding freed first).
+SHAPELESS_TEST_ENABLED = "false"
+HERMOSO_TEST_ENABLED = "false"
+# VOHO_API_BASE is the real base URL recorded by the live test
+# 2026-11-11. Channel IDs
+# are vars (public IDs, not secrets) — only Haya has one so far. Buffer channel
+# IDs are vars (public IDs, not secrets) — set them at deploy.
+# WOOP_TEST_ENABLED is "true" — the live API DRAFT test passed
+# 2026-11-09, so the leg is active. WoopSocial account IDs are vars
+# (public IDs, not secrets) — the pages connected in WoopSocial are
+# covered (Kahwa sports + Kahwa news; Haya tech is NOT connected —
+# the free plan allows 2 accounts).

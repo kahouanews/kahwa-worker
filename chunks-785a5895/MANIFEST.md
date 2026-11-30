@@ -1,293 +1,371 @@
-# kahwa-worker worker.js @ main 785a5895 — split into link-readable parts
+# kahwa-worker @ main 785a5895 — split into link-readable parts (<=10 KB)
 
-The full file (882,171 bytes, 12,558 lines) is too big for one fetch — it truncates at ~line 170. Each part below is <=15 KB and byte-identical to its line range (no headers added). Fetch any part via its raw URL:
+The full worker.js (882,171 bytes, 12,558 lines) is too big for one fetch. Each part below is <=10 KB and byte-identical to its line range (no headers added). Opus fetches truncate at ~11-12 KB, so 10 KB parts leave headroom — no line is lost.
+
+Fetch any part via its raw URL:
 
 https://raw.githubusercontent.com/kahouanews/kahwa-worker/chunks-785a5895/chunks-785a5895/<filename>
 
+Files <=10 KB are NOT split — read them directly from main:
+
+https://raw.githubusercontent.com/kahouanews/kahwa-worker/main/<path>
+
+## ./worker.js
+
 | part | lines | bytes | sha256-16 |
 |---|---|---|---|
-| worker-785a5895-part-01-L0001-0253.js | 1-253 | 14958 | f5764ea5089d1afb |
-| worker-785a5895-part-02-L0254-0317.js | 254-317 | 4126 | f78e735b2c0c5814 |
+| worker-785a5895-part-01-L0001-0165.js | 1-165 | 9934 | e12826203120cc7f |
+| worker-785a5895-part-02-L0166-0317.js | 166-317 | 9150 | 655a944a724f4462 |
 | worker-785a5895-part-03-L0318-0318.js | 318-318 | 68150 | 15a7c229582a77ba |
 | worker-785a5895-part-04-L0319-0319.js | 319-319 | 63263 | 120e02228b43d98f |
-| worker-785a5895-part-05-L0320-0638.js | 320-638 | 14944 | e699178a914d6a9a |
-| worker-785a5895-part-06-L0639-0948.js | 639-948 | 14998 | 14cffe017fc79eac |
-| worker-785a5895-part-07-L0949-1196.js | 949-1196 | 14965 | 33eab5adf4e3670d |
-| worker-785a5895-part-08-L1197-1322.js | 1197-1322 | 14949 | 8ec4d4f4dc1bc6a5 |
-| worker-785a5895-part-09-L1323-1534.js | 1323-1534 | 14982 | 278034362613f967 |
-| worker-785a5895-part-10-L1535-1812.js | 1535-1812 | 14918 | 9f59db380d9f9f02 |
-| worker-785a5895-part-11-L1813-2114.js | 1813-2114 | 14991 | a7b90196fb50f6b2 |
-| worker-785a5895-part-12-L2115-2406.js | 2115-2406 | 14974 | 0a1b26eed620741c |
-| worker-785a5895-part-13-L2407-2603.js | 2407-2603 | 14981 | 09d0da7d50eed071 |
-| worker-785a5895-part-14-L2604-2855.js | 2604-2855 | 14999 | a0d7643e838a5013 |
-| worker-785a5895-part-15-L2856-3116.js | 2856-3116 | 14993 | e55e23c77b368a0e |
-| worker-785a5895-part-16-L3117-3380.js | 3117-3380 | 14927 | 40b86b6f0bf87caf |
-| worker-785a5895-part-17-L3381-3691.js | 3381-3691 | 14964 | 9c1216d47544ca1e |
-| worker-785a5895-part-18-L3692-3929.js | 3692-3929 | 14945 | 920d4af2d6d19672 |
-| worker-785a5895-part-19-L3930-4168.js | 3930-4168 | 14935 | 765f147a034f3e30 |
-| worker-785a5895-part-20-L4169-4409.js | 4169-4409 | 14978 | 6c48ccef89cdd323 |
-| worker-785a5895-part-21-L4410-4620.js | 4410-4620 | 14972 | af6f1c62544231ee |
-| worker-785a5895-part-22-L4621-4887.js | 4621-4887 | 14957 | dcd068d450dcdf6c |
-| worker-785a5895-part-23-L4888-5109.js | 4888-5109 | 14978 | 89d633760c25cf60 |
-| worker-785a5895-part-24-L5110-5351.js | 5110-5351 | 14965 | a88f222fe0258b1a |
-| worker-785a5895-part-25-L5352-5605.js | 5352-5605 | 14863 | f9d4e66604e319bb |
-| worker-785a5895-part-26-L5606-5846.js | 5606-5846 | 14943 | 210260f8b85d974a |
-| worker-785a5895-part-27-L5847-6073.js | 5847-6073 | 14970 | fd47b003a05d7dcc |
-| worker-785a5895-part-28-L6074-6357.js | 6074-6357 | 14952 | 0776f148a3c1043e |
-| worker-785a5895-part-29-L6358-6658.js | 6358-6658 | 14994 | e2c6f2237878ec44 |
-| worker-785a5895-part-30-L6659-6955.js | 6659-6955 | 14998 | 861e5b42ce407d97 |
-| worker-785a5895-part-31-L6956-7220.js | 6956-7220 | 14654 | a41f7a2d7573ebdb |
-| worker-785a5895-part-32-L7221-7417.js | 7221-7417 | 14988 | 8106ff879ddb1989 |
-| worker-785a5895-part-33-L7418-7709.js | 7418-7709 | 14965 | aaa208fb46ca9d2f |
-| worker-785a5895-part-34-L7710-7957.js | 7710-7957 | 14954 | 9b4badb1781f8de9 |
-| worker-785a5895-part-35-L7958-8192.js | 7958-8192 | 14929 | 55011afb08e2e9ce |
-| worker-785a5895-part-36-L8193-8448.js | 8193-8448 | 14923 | 7646746ee3a0ab00 |
-| worker-785a5895-part-37-L8449-8701.js | 8449-8701 | 14942 | 792d9b215eda496c |
-| worker-785a5895-part-38-L8702-8979.js | 8702-8979 | 14931 | 043d6b62fde0aebc |
-| worker-785a5895-part-39-L8980-9217.js | 8980-9217 | 14963 | 28a34507975437ed |
-| worker-785a5895-part-40-L9218-9436.js | 9218-9436 | 14957 | bec4a19818d5ca9b |
-| worker-785a5895-part-41-L9437-9737.js | 9437-9737 | 14944 | da2faaa3cdc9d36f |
-| worker-785a5895-part-42-L9738-9887.js | 9738-9887 | 14941 | 94f6a5a2ce1328db |
-| worker-785a5895-part-43-L9888-10153.js | 9888-10153 | 14991 | 75f5de7bb034d15c |
-| worker-785a5895-part-44-L10154-10431.js | 10154-10431 | 14943 | e90e73bc6706ce86 |
-| worker-785a5895-part-45-L10432-10670.js | 10432-10670 | 14986 | 75605cb021060593 |
-| worker-785a5895-part-46-L10671-10942.js | 10671-10942 | 14947 | 050bd14c722bbcff |
-| worker-785a5895-part-47-L10943-11192.js | 10943-11192 | 14976 | 06f1c327cfe60fe0 |
-| worker-785a5895-part-48-L11193-11408.js | 11193-11408 | 14955 | 83de012acf1b0abd |
-| worker-785a5895-part-49-L11409-11666.js | 11409-11666 | 14710 | 5ef712cda982a0bf |
-| worker-785a5895-part-50-L11667-11912.js | 11667-11912 | 14951 | dcf80e90450ffb29 |
-| worker-785a5895-part-51-L11913-12164.js | 11913-12164 | 14920 | a601eaaff05eec21 |
-| worker-785a5895-part-52-L12165-12399.js | 12165-12399 | 14997 | e8e4d6ca09da8976 |
-| worker-785a5895-part-53-L12400-12559.js | 12400-12559 | 14120 | fc56c886d1496e19 |
+| worker-785a5895-part-05-L0320-0518.js | 320-518 | 9917 | 22213fe4f7dfbbc1 |
+| worker-785a5895-part-06-L0519-0742.js | 519-742 | 9976 | 96ffae867d31fafe |
+| worker-785a5895-part-07-L0743-0945.js | 743-945 | 9952 | 1501291d0e004655 |
+| worker-785a5895-part-08-L0946-1121.js | 946-1121 | 9995 | 3bc72cf33c1fe203 |
+| worker-785a5895-part-09-L1122-1231.js | 1122-1231 | 9637 | 558967208e865393 |
+| worker-785a5895-part-10-L1232-1316.js | 1232-1316 | 9981 | e5abe1f591865213 |
+| worker-785a5895-part-11-L1317-1455.js | 1317-1455 | 9939 | dbf9ac00ac277308 |
+| worker-785a5895-part-12-L1456-1597.js | 1456-1597 | 9971 | f9898caf04701b84 |
+| worker-785a5895-part-13-L1598-1805.js | 1598-1805 | 9993 | 18fac0789649665a |
+| worker-785a5895-part-14-L1806-2008.js | 1806-2008 | 9984 | e448add00479f496 |
+| worker-785a5895-part-15-L2009-2209.js | 2009-2209 | 9973 | fce49da3abc8629a |
+| worker-785a5895-part-16-L2210-2396.js | 2210-2396 | 9946 | f7e12445dd21020d |
+| worker-785a5895-part-17-L2397-2557.js | 2397-2557 | 9973 | eccdfe07a990f74c |
+| worker-785a5895-part-18-L2558-2678.js | 2558-2678 | 9960 | dd60b10d50772c03 |
+| worker-785a5895-part-19-L2679-2847.js | 2679-2847 | 9938 | da7a6b0b90ff92e1 |
+| worker-785a5895-part-20-L2848-3012.js | 2848-3012 | 9903 | aa192aae5a05c84a |
+| worker-785a5895-part-21-L3013-3206.js | 3013-3206 | 9978 | c92f8895e15d9a00 |
+| worker-785a5895-part-22-L3207-3367.js | 3207-3367 | 9972 | d9accabb7f4f0b3f |
+| worker-785a5895-part-23-L3368-3570.js | 3368-3570 | 9977 | 3603ed003b93c87f |
+| worker-785a5895-part-24-L3571-3773.js | 3571-3773 | 9990 | 549bfedffd8b86d2 |
+| worker-785a5895-part-25-L3774-3922.js | 3774-3922 | 9969 | f964a02e22b65847 |
+| worker-785a5895-part-26-L3923-4083.js | 3923-4083 | 9989 | 52ff7cdb51cac67d |
+| worker-785a5895-part-27-L4084-4234.js | 4084-4234 | 9993 | 32fe9a81f8b5b689 |
+| worker-785a5895-part-28-L4235-4402.js | 4235-4402 | 9991 | 98a90a8c5d93cc0f |
+| worker-785a5895-part-29-L4403-4553.js | 4403-4553 | 9190 | 5dd62ae7d0d7505c |
+| worker-785a5895-part-30-L4554-4689.js | 4554-4689 | 9994 | 167b0eff5bea93b5 |
+| worker-785a5895-part-31-L4690-4865.js | 4690-4865 | 9984 | db72b7211769eeea |
+| worker-785a5895-part-32-L4866-5010.js | 4866-5010 | 9999 | 8313786a4062960e |
+| worker-785a5895-part-33-L5011-5185.js | 5011-5185 | 9978 | 38aa286d5be92844 |
+| worker-785a5895-part-34-L5186-5339.js | 5186-5339 | 9935 | 7e654f581ec91de4 |
+| worker-785a5895-part-35-L5340-5489.js | 5340-5489 | 9999 | f6ecea02da1ca018 |
+| worker-785a5895-part-36-L5490-5663.js | 5490-5663 | 9935 | 8efd361be4a8ef55 |
+| worker-785a5895-part-37-L5664-5828.js | 5664-5828 | 9971 | 2f0d49a5cd5f6214 |
+| worker-785a5895-part-38-L5829-5981.js | 5829-5981 | 9997 | 29e5830ae9b8c6e6 |
+| worker-785a5895-part-39-L5982-6140.js | 5982-6140 | 9963 | 3782a4ffe347758d |
+| worker-785a5895-part-40-L6141-6338.js | 6141-6338 | 9952 | 9f4f737192d4b403 |
+| worker-785a5895-part-41-L6339-6536.js | 6339-6536 | 9994 | 3fa818667da97730 |
+| worker-785a5895-part-42-L6537-6730.js | 6537-6730 | 9954 | db16a84a64e904c9 |
+| worker-785a5895-part-43-L6731-6926.js | 6731-6926 | 9979 | 689434beae96ffb1 |
+| worker-785a5895-part-44-L6927-7111.js | 6927-7111 | 9994 | 54f2d0f47c91dc70 |
+| worker-785a5895-part-45-L7112-7260.js | 7112-7260 | 9950 | 12289e428f08f2c4 |
+| worker-785a5895-part-46-L7261-7398.js | 7261-7398 | 9978 | 404530d109e16054 |
+| worker-785a5895-part-47-L7399-7582.js | 7399-7582 | 9963 | bb8187c5ed4919e8 |
+| worker-785a5895-part-48-L7583-7770.js | 7583-7770 | 9985 | 6aeecd7d5db2048a |
+| worker-785a5895-part-49-L7771-7939.js | 7771-7939 | 9969 | f38778480e19360c |
+| worker-785a5895-part-50-L7940-8098.js | 7940-8098 | 9966 | 45d6cb93f7806e49 |
+| worker-785a5895-part-51-L8099-8264.js | 8099-8264 | 9979 | b3f3f97a978fa2a7 |
+| worker-785a5895-part-52-L8265-8433.js | 8265-8433 | 9966 | fb852a76989fd860 |
+| worker-785a5895-part-53-L8434-8602.js | 8434-8602 | 9983 | 18dbe9c2c568b44f |
+| worker-785a5895-part-54-L8603-8781.js | 8603-8781 | 9982 | ef61970600c32612 |
+| worker-785a5895-part-55-L8782-8966.js | 8782-8966 | 9987 | f905eae1b7b3bf61 |
+| worker-785a5895-part-56-L8967-9117.js | 8967-9117 | 9916 | 1549ac92ca9481b6 |
+| worker-785a5895-part-57-L9118-9290.js | 9118-9290 | 9994 | 4a274128eb6a1aa2 |
+| worker-785a5895-part-58-L9291-9416.js | 9291-9416 | 9961 | c1bd3ffc1eaf739c |
+| worker-785a5895-part-59-L9417-9624.js | 9417-9624 | 9992 | c70737096c9def4a |
+| worker-785a5895-part-60-L9625-9766.js | 9625-9766 | 9802 | 2358b1b0651c6886 |
+| worker-785a5895-part-61-L9767-9878.js | 9767-9878 | 9833 | d07370921e862315 |
+| worker-785a5895-part-62-L9879-10042.js | 9879-10042 | 9943 | 0927b1becf147d3f |
+| worker-785a5895-part-63-L10043-10237.js | 10043-10237 | 9967 | 2c3251f4a004e046 |
+| worker-785a5895-part-64-L10238-10409.js | 10238-10409 | 9990 | 3ccfb3c22e90f93c |
+| worker-785a5895-part-65-L10410-10566.js | 10410-10566 | 9999 | 9faf9a2c7633cdad |
+| worker-785a5895-part-66-L10567-10740.js | 10567-10740 | 9914 | f26f0291d62f072f |
+| worker-785a5895-part-67-L10741-10920.js | 10741-10920 | 9920 | 7b9d73e1e9db6763 |
+| worker-785a5895-part-68-L10921-11094.js | 10921-11094 | 9951 | 596891f54a7a131b |
+| worker-785a5895-part-69-L11095-11232.js | 11095-11232 | 9928 | 2726bdd2225bb757 |
+| worker-785a5895-part-70-L11233-11376.js | 11233-11376 | 9913 | c058be07baeefdcd |
+| worker-785a5895-part-71-L11377-11573.js | 11377-11573 | 9954 | 0e36d7e15eba1612 |
+| worker-785a5895-part-72-L11574-11724.js | 11574-11724 | 9986 | a0f5cede724f7c6e |
+| worker-785a5895-part-73-L11725-11892.js | 11725-11892 | 9965 | 8471c8517e688dc0 |
+| worker-785a5895-part-74-L11893-12055.js | 11893-12055 | 9942 | 132074eaf8f3aafb |
+| worker-785a5895-part-75-L12056-12224.js | 12056-12224 | 9927 | a8b7b3d9b08f5c0c |
+| worker-785a5895-part-76-L12225-12383.js | 12225-12383 | 9996 | 296dc14c5d216873 |
+| worker-785a5895-part-77-L12384-12511.js | 12384-12511 | 9862 | 8cb3fd7b9f68b949 |
+| worker-785a5895-part-78-L12512-12559.js | 12512-12559 | 5519 | b6d6b341e4361a4b |
 
-## goalbot-worker.js (same pin 785a5895)
-
-| part | lines | bytes | sha256-16 |
-|---|---|---|---|
-| goalbot-worker-785a5895-part-01-L0001-0060.js | 1-60 | 10380 | 97107062857dc6fd |
-| goalbot-worker-785a5895-part-02-L0061-0061.js | 61-61 | 42951 | 9350a4b017b76f74 |
-| goalbot-worker-785a5895-part-03-L0062-0119.js | 62-119 | 14957 | 5b2b52f5a3897957 |
-| goalbot-worker-785a5895-part-04-L0120-0269.js | 120-269 | 14920 | 57ed65266bcd7080 |
-| goalbot-worker-785a5895-part-05-L0270-0419.js | 270-419 | 14940 | 5020dfe7763f6521 |
-| goalbot-worker-785a5895-part-06-L0420-0557.js | 420-557 | 14926 | aa069949f0d2c80f |
-| goalbot-worker-785a5895-part-07-L0558-0730.js | 558-730 | 14951 | 7c41c0ec531567aa |
-| goalbot-worker-785a5895-part-08-L0731-0892.js | 731-892 | 14829 | 7e0b265c0924ecf9 |
-| goalbot-worker-785a5895-part-09-L0893-1060.js | 893-1060 | 14988 | 45ba6c57a93ce2d8 |
-| goalbot-worker-785a5895-part-10-L1061-1238.js | 1061-1238 | 14872 | 4d4f7240d7f8c391 |
-| goalbot-worker-785a5895-part-11-L1239-1426.js | 1239-1426 | 14991 | ba2c1d1abdad0b6f |
-| goalbot-worker-785a5895-part-12-L1427-1593.js | 1427-1593 | 14942 | 241c8cbd73271cbb |
-| goalbot-worker-785a5895-part-13-L1594-1778.js | 1594-1778 | 14917 | 2cac058aedd40a02 |
-| goalbot-worker-785a5895-part-14-L1779-1938.js | 1779-1938 | 14980 | f307f1605d666afe |
-| goalbot-worker-785a5895-part-15-L1939-2098.js | 1939-2098 | 14946 | bdeb53560ff0a545 |
-| goalbot-worker-785a5895-part-16-L2099-2164.js | 2099-2164 | 5919 | 7f0df9cd6c8defcb |
-| goalbot-worker-785a5895-part-17-L2165-2197.js | 2165-2197 | 14905 | 0270b2d8db379b60 |
-| goalbot-worker-785a5895-part-18-L2198-2401.js | 2198-2401 | 14992 | ce889d10f22c6828 |
-| goalbot-worker-785a5895-part-19-L2402-2594.js | 2402-2594 | 14968 | e725eb7ad76cad0f |
-| goalbot-worker-785a5895-part-20-L2595-2737.js | 2595-2737 | 14941 | 518b4a4f387a342c |
-| goalbot-worker-785a5895-part-21-L2738-2878.js | 2738-2878 | 14974 | 8f63861697c7832f |
-| goalbot-worker-785a5895-part-22-L2879-3043.js | 2879-3043 | 14987 | 94615b518eeac963 |
-| goalbot-worker-785a5895-part-23-L3044-3185.js | 3044-3185 | 14993 | 0906d4b2263f8bc0 |
-| goalbot-worker-785a5895-part-24-L3186-3388.js | 3186-3388 | 14979 | 2b7688d57e02e2de |
-| goalbot-worker-785a5895-part-25-L3389-3557.js | 3389-3557 | 14994 | bf703b4fb75f7095 |
-| goalbot-worker-785a5895-part-26-L3558-3675.js | 3558-3675 | 14875 | 6516171f301bc5fe |
-| goalbot-worker-785a5895-part-27-L3676-3797.js | 3676-3797 | 14976 | 5259408d357a0082 |
-| goalbot-worker-785a5895-part-28-L3798-3974.js | 3798-3974 | 14990 | 663332bc134d50ac |
-| goalbot-worker-785a5895-part-29-L3975-4124.js | 3975-4124 | 14977 | 13ab43055d3b03b9 |
-| goalbot-worker-785a5895-part-30-L4125-4294.js | 4125-4294 | 14993 | 2642b44121b78a3c |
-| goalbot-worker-785a5895-part-31-L4295-4431.js | 4295-4431 | 14914 | 39e394ebd283b7fb |
-| goalbot-worker-785a5895-part-32-L4432-4506.js | 4432-4506 | 14999 | b58d8e0e4176d940 |
-| goalbot-worker-785a5895-part-33-L4507-4658.js | 4507-4658 | 14967 | b693b69a9319a387 |
-| goalbot-worker-785a5895-part-34-L4659-4700.js | 4659-4700 | 5800 | fe2f06213c0d44cc |
-
-## Every other file in the repo
-
-All other files are <=15 KB and readable directly via their raw URL:
-
-https://raw.githubusercontent.com/kahouanews/kahwa-worker/chunks-785a5895/<path>
-
-- README.md (119 bytes)
-- goalbot-worker.js (513666 bytes)
-- kahwa-bulletin-gw.js (46510 bytes)
-- kahwa-ghrelay.js (958 bytes)
-- kahwa-source-push-staging.js (8365 bytes)
-- kahwa-voice.js (4748 bytes)
-- kahwa-watchdog.js (45996 bytes)
-- test-audit-e5-e6-news-guards-2026-11-27.mjs (16728 bytes)
-- test-audit-f1-f2-f3-news-2026-11-28.mjs (31902 bytes)
-- test-audit-f4-f8-news-2026-11-28.mjs (23104 bytes)
-- test-audit-f5-totw-2026-11-28.mjs (20876 bytes)
-- test-audit-f6-f7-news-2026-11-28.mjs (20693 bytes)
-- test-breaking-fotmob-crosscheck-2026-11-24.mjs (19088 bytes)
-- test-breaking-per-event-dedupe-2026-11-26.mjs (9398 bytes)
-- test-buffer-channel-sports-2026-11-26.mjs (4091 bytes)
-- test-fact-date-2026-11-29.mjs (18858 bytes)
-- test-fwave-f7-f18-2026-11-27.mjs (11268 bytes)
-- test-haya-arabic-first.mjs (7422 bytes)
-- test-lille-ahly-fix-2026-11-26.mjs (14734 bytes)
-- test-live-score-gates-2026-11-25.mjs (21116 bytes)
-- test-mancity-gate-v2-2026-11-29.mjs (19178 bytes)
-- test-match-dup-2026-11-23.mjs (12504 bytes)
-- test-n1-rc-joint-2026-11-29.mjs (13467 bytes)
-- test-news-freshness-radical-2026-11-26.mjs (24063 bytes)
-- test-result-claims-2026-11-29.mjs (32132 bytes)
-- test-slot-facts-2026-11-23.mjs (10593 bytes)
-- test-slot-params-ts.mjs (5600 bytes)
-- test-sports-post-errors-2026-11-23.mjs (9836 bytes)
-- test-sports-post-errors-2026-11-24.mjs (5291 bytes)
-- test-story-dedupe-shared-2026-11-26.mjs (25023 bytes)
-- test-worker-chat-fanar-413.mjs (6454 bytes)
-- test-worker-chat-fanar-badshape.mjs (11781 bytes)
-- test-worker-kv-reduction-2026-11-26.mjs (14950 bytes)
-- test-writer-fix-2026-11-24.mjs (10881 bytes)
-- test-writer-fix-2026-11-25.mjs (26027 bytes)
-- test-writer-fix-2026-11-26.mjs (17563 bytes)
-- test-writer-temporal-fix-2026-11-25.mjs (17773 bytes)
-- test-youcom-2026-11-23.mjs (9220 bytes)
-- test-youth-label-fix-2026-11-28.mjs (8207 bytes)
-- test_worker_legs.mjs (5134 bytes)
-- worker.js (882171 bytes)
-- wrangler.toml (28974 bytes)
-- source-push-staging/atom.mjs (5793 bytes)
-- source-push-staging/store.mjs (1382 bytes)
-- source-push-staging/worker.mjs (8365 bytes)
-- tests/test-espn-kickoff-detector.mjs (14052 bytes)
-- tests/test-feed-images.mjs (9841 bytes)
-- tests/test-kv-model-overrides.mjs (9122 bytes)
-- tests/test-text-only.mjs (13842 bytes)
-- tests/test-voho-dryrun-photo-probe.mjs (7220 bytes)
-- tests/test-voho-photo.mjs (14763 bytes)
-
-## Other files over 15 KB (split the same way)
-
-### wrangler.toml
+## ./goalbot-worker.js
 
 | part | lines | bytes | sha256-16 |
 |---|---|---|---|
-| wrangler-785a5895-part-01-L0001-0220.toml | 1-220 | 14961 | 7a6860bf21689536 |
-| wrangler-785a5895-part-02-L0221-0432.toml | 221-432 | 14012 | 2778944e50b5b465 |
+| goalbot-worker-785a5895-part-01-L0001-0057.js | 1-57 | 8569 | dac3a81a30645748 |
+| goalbot-worker-785a5895-part-02-L0058-0060.js | 58-60 | 1810 | b5e960da4afb3bfb |
+| goalbot-worker-785a5895-part-03-L0061-0061.js | 61-61 | 42951 | 9350a4b017b76f74 |
+| goalbot-worker-785a5895-part-04-L0062-0062.js | 62-62 | 9938 | 62210a1e3b8a0958 |
+| goalbot-worker-785a5895-part-05-L0063-0160.js | 63-160 | 9823 | a414bc2756352385 |
+| goalbot-worker-785a5895-part-06-L0161-0267.js | 161-267 | 9920 | adc8ea91d6a278d0 |
+| goalbot-worker-785a5895-part-07-L0268-0367.js | 268-367 | 9931 | bd953790cbd8bef8 |
+| goalbot-worker-785a5895-part-08-L0368-0474.js | 368-474 | 9980 | c00144a72a7053bb |
+| goalbot-worker-785a5895-part-09-L0475-0553.js | 475-553 | 9802 | c86ee93988ffa101 |
+| goalbot-worker-785a5895-part-10-L0554-0672.js | 554-672 | 9893 | 8f140f2e827f6241 |
+| goalbot-worker-785a5895-part-11-L0673-0788.js | 673-788 | 9992 | 4bbcf1b5dd580b08 |
+| goalbot-worker-785a5895-part-12-L0789-0890.js | 789-890 | 9871 | 1df800f2117e3c02 |
+| goalbot-worker-785a5895-part-13-L0891-1000.js | 891-1000 | 9813 | 064706f5a8afdc6d |
+| goalbot-worker-785a5895-part-14-L1001-1105.js | 1001-1105 | 9864 | 41c3a13ca216ac44 |
+| goalbot-worker-785a5895-part-15-L1106-1232.js | 1106-1232 | 9986 | 73ba142e579f1601 |
+| goalbot-worker-785a5895-part-16-L1233-1347.js | 1233-1347 | 9804 | 8e303b166b3f796a |
+| goalbot-worker-785a5895-part-17-L1348-1472.js | 1348-1472 | 9910 | a371954ac508441e |
+| goalbot-worker-785a5895-part-18-L1473-1576.js | 1473-1576 | 9881 | 32a11cbc27c173cf |
+| goalbot-worker-785a5895-part-19-L1577-1705.js | 1577-1705 | 9865 | adcedea06fd1654f |
+| goalbot-worker-785a5895-part-20-L1706-1812.js | 1706-1812 | 9849 | 238eaebb73538a87 |
+| goalbot-worker-785a5895-part-21-L1813-1923.js | 1813-1923 | 9890 | 8a1935ac6d2e6fa6 |
+| goalbot-worker-785a5895-part-22-L1924-2044.js | 1924-2044 | 9991 | 7ef4b4e1300edbd7 |
+| goalbot-worker-785a5895-part-23-L2045-2147.js | 2045-2147 | 9957 | 98d46bf7c0190612 |
+| goalbot-worker-785a5895-part-24-L2148-2164.js | 2148-2164 | 2111 | 634a4b2ac4e004df |
+| goalbot-worker-785a5895-part-25-L2165-2165.js | 2165-2165 | 12472 | ddd1fb3f2df961ee |
+| goalbot-worker-785a5895-part-26-L2166-2288.js | 2166-2288 | 9988 | e9ab695733de530e |
+| goalbot-worker-785a5895-part-27-L2289-2438.js | 2289-2438 | 9973 | f76f04a3d636d4f6 |
+| goalbot-worker-785a5895-part-28-L2439-2564.js | 2439-2564 | 9934 | fb440efe4ff9e2c1 |
+| goalbot-worker-785a5895-part-29-L2565-2671.js | 2565-2671 | 9916 | 346c06b73a228fd9 |
+| goalbot-worker-785a5895-part-30-L2672-2756.js | 2672-2756 | 9948 | 1dbd8843714f3e25 |
+| goalbot-worker-785a5895-part-31-L2757-2846.js | 2757-2846 | 9989 | 336915201b502c09 |
+| goalbot-worker-785a5895-part-32-L2847-2953.js | 2847-2953 | 9952 | 8dd8d84d9515cd6c |
+| goalbot-worker-785a5895-part-33-L2954-3076.js | 2954-3076 | 9998 | 5d416deade7b9e80 |
+| goalbot-worker-785a5895-part-34-L3077-3156.js | 3077-3156 | 9954 | 10d1ca8eeee23743 |
+| goalbot-worker-785a5895-part-35-L3157-3290.js | 3157-3290 | 9968 | a82b9a4ce2793421 |
+| goalbot-worker-785a5895-part-36-L3291-3413.js | 3291-3413 | 9905 | 319802ca5803227f |
+| goalbot-worker-785a5895-part-37-L3414-3525.js | 3414-3525 | 9938 | 44f9cafdf5abdb8e |
+| goalbot-worker-785a5895-part-38-L3526-3622.js | 3526-3622 | 9930 | 3f0280bc9240c95d |
+| goalbot-worker-785a5895-part-39-L3623-3684.js | 3623-3684 | 9658 | 9308ac94af8da9e4 |
+| goalbot-worker-785a5895-part-40-L3685-3760.js | 3685-3760 | 9903 | 7d553fe413cb5b6d |
+| goalbot-worker-785a5895-part-41-L3761-3879.js | 3761-3879 | 9890 | 33956465a5f4d3b3 |
+| goalbot-worker-785a5895-part-42-L3880-3988.js | 3880-3988 | 9817 | f9d02498abbc53e0 |
+| goalbot-worker-785a5895-part-43-L3989-4094.js | 3989-4094 | 9928 | 2135503ec6931ba8 |
+| goalbot-worker-785a5895-part-44-L4095-4194.js | 4095-4194 | 9885 | e2c60981346c78d8 |
+| goalbot-worker-785a5895-part-45-L4195-4311.js | 4195-4311 | 9889 | 64e5caebcdffce27 |
+| goalbot-worker-785a5895-part-46-L4312-4398.js | 4312-4398 | 9935 | 8b1e069060627dcf |
+| goalbot-worker-785a5895-part-47-L4399-4458.js | 4399-4458 | 9975 | 04fb9ff7988fd6b4 |
+| goalbot-worker-785a5895-part-48-L4459-4519.js | 4459-4519 | 9955 | 42106a2474d004f3 |
+| goalbot-worker-785a5895-part-49-L4520-4614.js | 4520-4614 | 9773 | c014079fd61cd50d |
+| goalbot-worker-785a5895-part-50-L4615-4700.js | 4615-4700 | 9743 | 08e4ad0ef2bbda4e |
 
-### test-writer-temporal-fix-2026-11-25.mjs
-
-| part | lines | bytes | sha256-16 |
-|---|---|---|---|
-| test-writer-temporal-fix-2026-11-25-785a5895-part-01-L0001-0171.mjs | 1-171 | 14902 | 7ab5c04166341b63 |
-| test-writer-temporal-fix-2026-11-25-785a5895-part-02-L0172-0206.mjs | 172-206 | 2870 | 73944e2412079f81 |
-
-### test-writer-fix-2026-11-26.mjs
-
-| part | lines | bytes | sha256-16 |
-|---|---|---|---|
-| test-writer-fix-2026-11-26-785a5895-part-01-L0001-0241.mjs | 1-241 | 14992 | 450e8abc50d00d3c |
-| test-writer-fix-2026-11-26-785a5895-part-02-L0242-0276.mjs | 242-276 | 2570 | f18b56dc6c3e0047 |
-
-### test-writer-fix-2026-11-25.mjs
-
-| part | lines | bytes | sha256-16 |
-|---|---|---|---|
-| test-writer-fix-2026-11-25-785a5895-part-01-L0001-0164.mjs | 1-164 | 14982 | 8829e0e113ba20ec |
-| test-writer-fix-2026-11-25-785a5895-part-02-L0165-0282.mjs | 165-282 | 11044 | 40054466a3c8853e |
-
-### test-story-dedupe-shared-2026-11-26.mjs
-
-| part | lines | bytes | sha256-16 |
-|---|---|---|---|
-| test-story-dedupe-shared-2026-11-26-785a5895-part-01-L0001-0216.mjs | 1-216 | 14941 | d876aba00c1cdb1d |
-| test-story-dedupe-shared-2026-11-26-785a5895-part-02-L0217-0363.mjs | 217-363 | 10081 | b25c283d5898f8ef |
-
-### test-result-claims-2026-11-29.mjs
-
-| part | lines | bytes | sha256-16 |
-|---|---|---|---|
-| test-result-claims-2026-11-29-785a5895-part-01-L0001-0210.mjs | 1-210 | 14996 | 15148b7f1455218e |
-| test-result-claims-2026-11-29-785a5895-part-02-L0211-0417.mjs | 211-417 | 14949 | e07e49425ee037b7 |
-| test-result-claims-2026-11-29-785a5895-part-03-L0418-0448.mjs | 418-448 | 2185 | c839080c131f94b7 |
-
-### test-news-freshness-radical-2026-11-26.mjs
-
-| part | lines | bytes | sha256-16 |
-|---|---|---|---|
-| test-news-freshness-radical-2026-11-26-785a5895-part-01-L0001-0218.mjs | 1-218 | 14902 | 66826fd3ac3ffd6f |
-| test-news-freshness-radical-2026-11-26-785a5895-part-02-L0219-0349.mjs | 219-349 | 9160 | c33bf4f4ce45d5b3 |
-
-### test-mancity-gate-v2-2026-11-29.mjs
-
-| part | lines | bytes | sha256-16 |
-|---|---|---|---|
-| test-mancity-gate-v2-2026-11-29-785a5895-part-01-L0001-0260.mjs | 1-260 | 14955 | 7d554ecd05e78d7c |
-| test-mancity-gate-v2-2026-11-29-785a5895-part-02-L0261-0331.mjs | 261-331 | 4222 | 263b8579133dba1d |
-
-### test-live-score-gates-2026-11-25.mjs
+## ./kahwa-bulletin-gw.js
 
 | part | lines | bytes | sha256-16 |
 |---|---|---|---|
-| test-live-score-gates-2026-11-25-785a5895-part-01-L0001-0204.mjs | 1-204 | 14927 | 6512e98fc6864a9a |
-| test-live-score-gates-2026-11-25-785a5895-part-02-L0205-0298.mjs | 205-298 | 6188 | 5bf08f6be4948636 |
+| kahwa-bulletin-gw-785a5895-part-01-L0001-0123.js | 1-123 | 9861 | 491186bdaf9145ae |
+| kahwa-bulletin-gw-785a5895-part-02-L0124-0247.js | 124-247 | 9983 | a61640653c228751 |
+| kahwa-bulletin-gw-785a5895-part-03-L0248-0367.js | 248-367 | 9948 | 59aca85b2b3402ee |
+| kahwa-bulletin-gw-785a5895-part-04-L0368-0472.js | 368-472 | 9863 | 450bf669b68e4fe5 |
+| kahwa-bulletin-gw-785a5895-part-05-L0473-0556.js | 473-556 | 6851 | 9183ef10cc252f51 |
 
-### test-fact-date-2026-11-29.mjs
-
-| part | lines | bytes | sha256-16 |
-|---|---|---|---|
-| test-fact-date-2026-11-29-785a5895-part-01-L0001-0186.mjs | 1-186 | 14947 | 1ec508af7aef8494 |
-| test-fact-date-2026-11-29-785a5895-part-02-L0187-0239.mjs | 187-239 | 3910 | 656cb2573afba4cf |
-
-### test-breaking-fotmob-crosscheck-2026-11-24.mjs
+## ./kahwa-watchdog.js
 
 | part | lines | bytes | sha256-16 |
 |---|---|---|---|
-| test-breaking-fotmob-crosscheck-2026-11-24-785a5895-part-01-L0001-0237.mjs | 1-237 | 14939 | 1f38a0367bcfa3db |
-| test-breaking-fotmob-crosscheck-2026-11-24-785a5895-part-02-L0238-0304.mjs | 238-304 | 4148 | 3941e82a127a90f4 |
+| kahwa-watchdog-785a5895-part-01-L0001-0113.js | 1-113 | 9952 | 194e6d419e9fe403 |
+| kahwa-watchdog-785a5895-part-02-L0114-0207.js | 114-207 | 9981 | 7319cf8a1e50c510 |
+| kahwa-watchdog-785a5895-part-03-L0208-0304.js | 208-304 | 9994 | 079e95b6c226e2de |
+| kahwa-watchdog-785a5895-part-04-L0305-0418.js | 305-418 | 9941 | f3db94c22a3e91de |
+| kahwa-watchdog-785a5895-part-05-L0419-0489.js | 419-489 | 6124 | 935682ca4813047f |
 
-### test-audit-f6-f7-news-2026-11-28.mjs
-
-| part | lines | bytes | sha256-16 |
-|---|---|---|---|
-| test-audit-f6-f7-news-2026-11-28-785a5895-part-01-L0001-0136.mjs | 1-136 | 14949 | ebc32bacc2d0021d |
-| test-audit-f6-f7-news-2026-11-28-785a5895-part-02-L0137-0212.mjs | 137-212 | 5743 | c9a63149e6d6cff2 |
-
-### test-audit-f5-totw-2026-11-28.mjs
+## ./test-audit-e5-e6-news-guards-2026-11-27.mjs
 
 | part | lines | bytes | sha256-16 |
 |---|---|---|---|
-| test-audit-f5-totw-2026-11-28-785a5895-part-01-L0001-0155.mjs | 1-155 | 14960 | 5e1db69c8206d820 |
-| test-audit-f5-totw-2026-11-28-785a5895-part-02-L0156-0223.mjs | 156-223 | 5915 | a0404a44da2cd128 |
+| test-audit-e5-e6-news-guards-2026-11-27-785a5895-part-01-L0001-0117.mjs | 1-117 | 9998 | 1dd2420c3d92aaf9 |
+| test-audit-e5-e6-news-guards-2026-11-27-785a5895-part-02-L0118-0213.mjs | 118-213 | 6729 | eabaf982ab269cbb |
 
-### test-audit-f4-f8-news-2026-11-28.mjs
-
-| part | lines | bytes | sha256-16 |
-|---|---|---|---|
-| test-audit-f4-f8-news-2026-11-28-785a5895-part-01-L0001-0151.mjs | 1-151 | 14933 | f4e2e335bba2a46d |
-| test-audit-f4-f8-news-2026-11-28-785a5895-part-02-L0152-0267.mjs | 152-267 | 8170 | 45f98e7ea29cb76c |
-
-### test-audit-f1-f2-f3-news-2026-11-28.mjs
+## ./test-audit-f1-f2-f3-news-2026-11-28.mjs
 
 | part | lines | bytes | sha256-16 |
 |---|---|---|---|
-| test-audit-f1-f2-f3-news-2026-11-28-785a5895-part-01-L0001-0173.mjs | 1-173 | 14973 | 2378e4841994717b |
-| test-audit-f1-f2-f3-news-2026-11-28-785a5895-part-02-L0174-0370.mjs | 174-370 | 14959 | 83fd8b18f9b1a56e |
-| test-audit-f1-f2-f3-news-2026-11-28-785a5895-part-03-L0371-0400.mjs | 371-400 | 1968 | fde14b0ac87477b9 |
+| test-audit-f1-f2-f3-news-2026-11-28-785a5895-part-01-L0001-0111.mjs | 1-111 | 9896 | 7d67d3be4c657d4d |
+| test-audit-f1-f2-f3-news-2026-11-28-785a5895-part-02-L0112-0238.mjs | 112-238 | 9657 | 0553fa728d46884e |
+| test-audit-f1-f2-f3-news-2026-11-28-785a5895-part-03-L0239-0363.mjs | 239-363 | 9946 | 472915dc2462168b |
+| test-audit-f1-f2-f3-news-2026-11-28-785a5895-part-04-L0364-0400.mjs | 364-400 | 2400 | ef51c107ed1e70a3 |
 
-### test-audit-e5-e6-news-guards-2026-11-27.mjs
-
-| part | lines | bytes | sha256-16 |
-|---|---|---|---|
-| test-audit-e5-e6-news-guards-2026-11-27-785a5895-part-01-L0001-0185.mjs | 1-185 | 14980 | 64588f46b1e51ca3 |
-| test-audit-e5-e6-news-guards-2026-11-27-785a5895-part-02-L0186-0213.mjs | 186-213 | 1747 | b4467e6b2ccdc09e |
-
-### kahwa-watchdog.js
+## ./test-audit-f4-f8-news-2026-11-28.mjs
 
 | part | lines | bytes | sha256-16 |
 |---|---|---|---|
-| kahwa-watchdog-785a5895-part-01-L0001-0152.js | 1-152 | 14846 | cd9da650c16f47cd |
-| kahwa-watchdog-785a5895-part-02-L0153-0302.js | 153-302 | 14972 | 117d800e63da0c46 |
-| kahwa-watchdog-785a5895-part-03-L0303-0479.js | 303-479 | 14887 | c906228255953e55 |
-| kahwa-watchdog-785a5895-part-04-L0480-0489.js | 480-489 | 1288 | f88da655ae3b4792 |
+| test-audit-f4-f8-news-2026-11-28-785a5895-part-01-L0001-0108.mjs | 1-108 | 9993 | 0011dad6c53ec8c8 |
+| test-audit-f4-f8-news-2026-11-28-785a5895-part-02-L0109-0222.mjs | 109-222 | 9989 | 91262007f12e8474 |
+| test-audit-f4-f8-news-2026-11-28-785a5895-part-03-L0223-0267.mjs | 223-267 | 3120 | 8cae11d7590a9936 |
 
-### kahwa-bulletin-gw.js
+## ./test-audit-f5-totw-2026-11-28.mjs
 
 | part | lines | bytes | sha256-16 |
 |---|---|---|---|
-| kahwa-bulletin-gw-785a5895-part-01-L0001-0185.js | 1-185 | 14923 | d58a8243da3833db |
-| kahwa-bulletin-gw-785a5895-part-02-L0186-0368.js | 186-368 | 14922 | 481a720921081fed |
-| kahwa-bulletin-gw-785a5895-part-03-L0369-0540.js | 369-540 | 14929 | 07eda8808c70d02d |
-| kahwa-bulletin-gw-785a5895-part-04-L0541-0556.js | 541-556 | 1733 | cb5dbd94e5b09fb6 |
+| test-audit-f5-totw-2026-11-28-785a5895-part-01-L0001-0102.mjs | 1-102 | 9990 | 527d6328a3824bee |
+| test-audit-f5-totw-2026-11-28-785a5895-part-02-L0103-0213.mjs | 103-213 | 9902 | f80ab6d4babe4b2b |
+| test-audit-f5-totw-2026-11-28-785a5895-part-03-L0214-0223.mjs | 214-223 | 982 | 4b1c3525192602ba |
+
+## ./test-audit-f6-f7-news-2026-11-28.mjs
+
+| part | lines | bytes | sha256-16 |
+|---|---|---|---|
+| test-audit-f6-f7-news-2026-11-28-785a5895-part-01-L0001-0097.mjs | 1-97 | 9838 | ffcdde97afd32526 |
+| test-audit-f6-f7-news-2026-11-28-785a5895-part-02-L0098-0200.mjs | 98-200 | 9995 | 58a52b7515b6914e |
+| test-audit-f6-f7-news-2026-11-28-785a5895-part-03-L0201-0212.mjs | 201-212 | 858 | cef6f0b8e65c29ba |
+
+## ./test-breaking-fotmob-crosscheck-2026-11-24.mjs
+
+| part | lines | bytes | sha256-16 |
+|---|---|---|---|
+| test-breaking-fotmob-crosscheck-2026-11-24-785a5895-part-01-L0001-0166.mjs | 1-166 | 9983 | 74a29762e8e6fdcf |
+| test-breaking-fotmob-crosscheck-2026-11-24-785a5895-part-02-L0167-0304.mjs | 167-304 | 9104 | e6b7fbc975be417a |
+
+## ./test-fact-date-2026-11-29.mjs
+
+| part | lines | bytes | sha256-16 |
+|---|---|---|---|
+| test-fact-date-2026-11-29-785a5895-part-01-L0001-0124.mjs | 1-124 | 9864 | d9d6940ce977b8cf |
+| test-fact-date-2026-11-29-785a5895-part-02-L0125-0239.mjs | 125-239 | 8993 | 446f7daf35ec02a0 |
+
+## ./test-fwave-f7-f18-2026-11-27.mjs
+
+| part | lines | bytes | sha256-16 |
+|---|---|---|---|
+| test-fwave-f7-f18-2026-11-27-785a5895-part-01-L0001-0177.mjs | 1-177 | 9995 | a836948c33c91884 |
+| test-fwave-f7-f18-2026-11-27-785a5895-part-02-L0178-0199.mjs | 178-199 | 1272 | 468981def97f6600 |
+
+## ./test-lille-ahly-fix-2026-11-26.mjs
+
+| part | lines | bytes | sha256-16 |
+|---|---|---|---|
+| test-lille-ahly-fix-2026-11-26-785a5895-part-01-L0001-0137.mjs | 1-137 | 9855 | 6150fa27ef74d2dd |
+| test-lille-ahly-fix-2026-11-26-785a5895-part-02-L0138-0202.mjs | 138-202 | 4878 | b92e891c56c658aa |
+
+## ./test-live-score-gates-2026-11-25.mjs
+
+| part | lines | bytes | sha256-16 |
+|---|---|---|---|
+| test-live-score-gates-2026-11-25-785a5895-part-01-L0001-0125.mjs | 1-125 | 9833 | d194d2a63fcacdb3 |
+| test-live-score-gates-2026-11-25-785a5895-part-02-L0126-0277.mjs | 126-277 | 9996 | 7af5ee964eae309f |
+| test-live-score-gates-2026-11-25-785a5895-part-03-L0278-0298.mjs | 278-298 | 1285 | fa667711e4585c25 |
+
+## ./test-mancity-gate-v2-2026-11-29.mjs
+
+| part | lines | bytes | sha256-16 |
+|---|---|---|---|
+| test-mancity-gate-v2-2026-11-29-785a5895-part-01-L0001-0155.mjs | 1-155 | 9927 | dd6f57bb32ff4805 |
+| test-mancity-gate-v2-2026-11-29-785a5895-part-02-L0156-0331.mjs | 156-331 | 9250 | 50c43fc89a821524 |
+
+## ./test-match-dup-2026-11-23.mjs
+
+| part | lines | bytes | sha256-16 |
+|---|---|---|---|
+| test-match-dup-2026-11-23-785a5895-part-01-L0001-0095.mjs | 1-95 | 9965 | cb133b59cc8b4ddd |
+| test-match-dup-2026-11-23-785a5895-part-02-L0096-0126.mjs | 96-126 | 2538 | 5c3eda2ac01b089a |
+
+## ./test-n1-rc-joint-2026-11-29.mjs
+
+| part | lines | bytes | sha256-16 |
+|---|---|---|---|
+| test-n1-rc-joint-2026-11-29-785a5895-part-01-L0001-0143.mjs | 1-143 | 9996 | d1c55406320ed5af |
+| test-n1-rc-joint-2026-11-29-785a5895-part-02-L0144-0194.mjs | 144-194 | 3470 | 2cb9c64b7c632074 |
+
+## ./test-news-freshness-radical-2026-11-26.mjs
+
+| part | lines | bytes | sha256-16 |
+|---|---|---|---|
+| test-news-freshness-radical-2026-11-26-785a5895-part-01-L0001-0158.mjs | 1-158 | 9833 | 5dcd101b131bf0d6 |
+| test-news-freshness-radical-2026-11-26-785a5895-part-02-L0159-0287.mjs | 159-287 | 9993 | cbfd958533cddba4 |
+| test-news-freshness-radical-2026-11-26-785a5895-part-03-L0288-0349.mjs | 288-349 | 4235 | 359f04fbfa4b6fb8 |
+
+## ./test-result-claims-2026-11-29.mjs
+
+| part | lines | bytes | sha256-16 |
+|---|---|---|---|
+| test-result-claims-2026-11-29-785a5895-part-01-L0001-0135.mjs | 1-135 | 9931 | 1dfd1dca6449b036 |
+| test-result-claims-2026-11-29-785a5895-part-02-L0136-0274.mjs | 136-274 | 9937 | 5b5769988a8f3564 |
+| test-result-claims-2026-11-29-785a5895-part-03-L0275-0415.mjs | 275-415 | 9934 | c178a52209f9f3bb |
+| test-result-claims-2026-11-29-785a5895-part-04-L0416-0448.mjs | 416-448 | 2327 | 2c16b76d590d94ac |
+
+## ./test-slot-facts-2026-11-23.mjs
+
+| part | lines | bytes | sha256-16 |
+|---|---|---|---|
+| test-slot-facts-2026-11-23-785a5895-part-01-L0001-0112.mjs | 1-112 | 9994 | 57e011a534dab148 |
+| test-slot-facts-2026-11-23-785a5895-part-02-L0113-0119.mjs | 113-119 | 598 | 1f88b04cbc3a25ce |
+
+## ./test-story-dedupe-shared-2026-11-26.mjs
+
+| part | lines | bytes | sha256-16 |
+|---|---|---|---|
+| test-story-dedupe-shared-2026-11-26-785a5895-part-01-L0001-0145.mjs | 1-145 | 9963 | 5eff51f6bee7e987 |
+| test-story-dedupe-shared-2026-11-26-785a5895-part-02-L0146-0286.mjs | 146-286 | 9997 | f67e1162d760f947 |
+| test-story-dedupe-shared-2026-11-26-785a5895-part-03-L0287-0363.mjs | 287-363 | 5061 | 49a8bc18472a3c56 |
+
+## ./test-worker-chat-fanar-badshape.mjs
+
+| part | lines | bytes | sha256-16 |
+|---|---|---|---|
+| test-worker-chat-fanar-badshape-785a5895-part-01-L0001-0203.mjs | 1-203 | 9884 | 1b7530315892b996 |
+| test-worker-chat-fanar-badshape-785a5895-part-02-L0204-0238.mjs | 204-238 | 1896 | ad3fc5b3783d551e |
+
+## ./test-worker-kv-reduction-2026-11-26.mjs
+
+| part | lines | bytes | sha256-16 |
+|---|---|---|---|
+| test-worker-kv-reduction-2026-11-26-785a5895-part-01-L0001-0154.mjs | 1-154 | 9996 | 60fbeba116d41e96 |
+| test-worker-kv-reduction-2026-11-26-785a5895-part-02-L0155-0234.mjs | 155-234 | 4953 | 7972542c2cf82492 |
+
+## ./test-writer-fix-2026-11-24.mjs
+
+| part | lines | bytes | sha256-16 |
+|---|---|---|---|
+| test-writer-fix-2026-11-24-785a5895-part-01-L0001-0124.mjs | 1-124 | 9938 | 731642ee9c50b81a |
+| test-writer-fix-2026-11-24-785a5895-part-02-L0125-0136.mjs | 125-136 | 942 | 78a9760d0f7567cf |
+
+## ./test-writer-fix-2026-11-25.mjs
+
+| part | lines | bytes | sha256-16 |
+|---|---|---|---|
+| test-writer-fix-2026-11-25-785a5895-part-01-L0001-0111.mjs | 1-111 | 9924 | d9b34155b484190f |
+| test-writer-fix-2026-11-25-785a5895-part-02-L0112-0214.mjs | 112-214 | 9933 | b92dc23370c16a2b |
+| test-writer-fix-2026-11-25-785a5895-part-03-L0215-0282.mjs | 215-282 | 6168 | 18bb57bf2a0e307f |
+
+## ./test-writer-fix-2026-11-26.mjs
+
+| part | lines | bytes | sha256-16 |
+|---|---|---|---|
+| test-writer-fix-2026-11-26-785a5895-part-01-L0001-0160.mjs | 1-160 | 9938 | 1f7a8385158d8c5b |
+| test-writer-fix-2026-11-26-785a5895-part-02-L0161-0276.mjs | 161-276 | 7624 | 9653deb45833d8ee |
+
+## ./test-writer-temporal-fix-2026-11-25.mjs
+
+| part | lines | bytes | sha256-16 |
+|---|---|---|---|
+| test-writer-temporal-fix-2026-11-25-785a5895-part-01-L0001-0110.mjs | 1-110 | 9900 | 7653bd99cd881e98 |
+| test-writer-temporal-fix-2026-11-25-785a5895-part-02-L0111-0206.mjs | 111-206 | 7872 | 7a66cff96a8b8755 |
+
+## ./tests/test-espn-kickoff-detector.mjs
+
+| part | lines | bytes | sha256-16 |
+|---|---|---|---|
+| test-espn-kickoff-detector-785a5895-part-01-L0001-0212.mjs | 1-212 | 9954 | db7d31f76d4f1abb |
+| test-espn-kickoff-detector-785a5895-part-02-L0213-0296.mjs | 213-296 | 4097 | 186c19572bcd06ad |
+
+## ./tests/test-text-only.mjs
+
+| part | lines | bytes | sha256-16 |
+|---|---|---|---|
+| test-text-only-785a5895-part-01-L0001-0213.mjs | 1-213 | 9964 | 74de531ccd290c64 |
+| test-text-only-785a5895-part-02-L0214-0278.mjs | 214-278 | 3877 | 95935b4fe28537a3 |
+
+## ./tests/test-voho-photo.mjs
+
+| part | lines | bytes | sha256-16 |
+|---|---|---|---|
+| test-voho-photo-785a5895-part-01-L0001-0237.mjs | 1-237 | 9994 | d0bcb8f3f43215f9 |
+| test-voho-photo-785a5895-part-02-L0238-0334.mjs | 238-334 | 4768 | af8eddc32bb571f0 |
+
+## ./wrangler.toml
+
+| part | lines | bytes | sha256-16 |
+|---|---|---|---|
+| wrangler-785a5895-part-01-L0001-0148.toml | 1-148 | 9989 | 946239ad2c84f50c |
+| wrangler-785a5895-part-02-L0149-0299.toml | 149-299 | 9999 | 9db21f2d386a517c |
+| wrangler-785a5895-part-03-L0300-0432.toml | 300-432 | 8984 | 7bf91ad416994c9a |
 
