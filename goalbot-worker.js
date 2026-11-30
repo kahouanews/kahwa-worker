@@ -74,7 +74,7 @@ function teamKey(s) { // -> {k, women, youth}
   w = w.filter((x) => { if (NM_W.has(x)) { women = true; return false; } const u = x.match(/^u(1[5-9]|2[0-3])$/); if (u) { youth = u[1]; return false; } return true; });
   w = w.map((x) => (x === "st" || x === "ste" ? "saint" : x));
   const core = w.filter((x) => !NM_DROP.has(x));
-  return { k: (core.length ? core : w).join(" "), women, youth };
+  return { k: (core.length ? core : w).join(" "), raw: w.join(" "), women, youth }; // raw: tokens before NM_DROP (namesake guard)
 }
 const teamQual = (s) => [...String(s || "").matchAll(/\(([^)]*)\)/g)].map((m) => nmBase(m[1]).replace(/[^a-z0-9]+/g, " ").trim()).filter((q) => q && !/^(penalty|pen|w|women)$/.test(q)).join(" "); // wg10-F04: parenthetical disambiguator — "Estudiantes (RC)" -> "rc", unqualified names -> "" (teamKey strips parentheticals, so same-key siblings need this to stay distinct)
 const playerKey = (s) => nmBase(s).replace(/\((?:footballer|soccer)\)/g, " ").replace(/[^a-z0-9]+/g, " ").trim().split(" ").filter(Boolean).map((x) => (x === "jr" ? "junior" : x)).join(" ");
@@ -522,10 +522,10 @@ function leagueAr(l) {
 const UAE_NT_ALT = "emirat|إمارات|امارات|\\bUAE\\b|"; // wg09-F03: the UAE-national-team alternatives, single source of truth for BANNED + BANNED_NO_UAE_NT (a literal replace on BANNED.source silently no-ops if the alternatives are ever edited)
 const BANNED = new RegExp("israel|إسرائيل|اسرائيل|" + UAE_NT_ALT + "maccabi|hapoel|beitar|bnei|ironi|ashdod|haifa|tel[ -]?aviv|jerusalem|مكابي|هبوعيل|بيتار|حيفا|تل ?أبيب|أشدود|al[- ]ain\\b|shabab al[- ]ahli|al[- ]wahda|al[- ]jazira|sharjah|al[- ]nasr dubai|al[- ]wasl|baniyas|ajman|khor fakkan|dubai|abu dhabi|ADNOC|fujairah|kalba|al[- ]dhafra|bani yas", "i");
 const BANNED_NO_UAE_NT = new RegExp(BANNED.source.replace(UAE_NT_ALT, ""), "i");
-let BAN_UAE_NT = false; // true only while an Asian Cup path runs with ASIAN_CUP_UAE=true
 const EMIRATES_NON_UAE = /emirates\s+fa\s+cup|emirates\s+stadium/gi; // wg09-F04: sponsored names, not UAE entities — "Emirates FA Cup" is the English FA Cup, "Emirates Stadium" is Arsenal's ground
-const isBanned = (s) => (BAN_UAE_NT ? BANNED_NO_UAE_NT : BANNED).test(String(s || "").replace(EMIRATES_NON_UAE, ""));
-function _setBanUae(v) { BAN_UAE_NT = !!v; } // tests only
+let BAN_UAE_NT = false; // legacy, tests only: production no longer reads this — isBanned(s, allowUaeNt) is purely parametric, so concurrent requests in one isolate cannot observe each other's flag
+const isBanned = (s, allowUaeNt = false) => (allowUaeNt ? BANNED_NO_UAE_NT : BANNED).test(String(s || "").replace(EMIRATES_NON_UAE, "")); // allowUaeNt travels with the request (per-call), never in module state — wg09-F04 carve-out kept
+function _setBanUae(v) { BAN_UAE_NT = !!v; } // tests only (legacy: no production reader remains)
 const uaeLive = (env, raw) => env.ASIAN_CUP === "true" && env.ASIAN_CUP_UAE === "true" && /Asian Cup/i.test(String(raw || "").split("\n").slice(0, 3).join(" ")) && !/qualif/i.test(String(raw || ""));
 const uaeOk = (env, k) => env.ASIAN_CUP_UAE === "true" && (k === "afc.asian.cup" || k === "asian");
 // score card image via Cloudinary text overlays (cloud rilfrzt6, base images kahwa_{type}, font CairoBold.ttf)
@@ -874,9 +874,9 @@ const DIV2_RE = /laliga 2|ligue 2|championship|segunda|serie b|2\. bundesliga|ee
 // owner rule 2026-11-15 ("دورة الكونكاكاف ننقل فقط المباريات المهمة" + "ماتقولوش نتائج الفرق الضعاف"):
 // CONCACAF competitions — Nations League, Gold Cup, Champions Cup, qualifiers.
 const CONCACAF_RE = /concacaf/i;
-function toArabic(raw, actor = "") {
+function toArabic(raw, actor = "", allowUaeNt = false) {
   CARD = null;
-  if (isBanned(raw)) return null;
+  if (isBanned(raw, allowUaeNt)) return null;
   // VAR: "❌⚽ VAR: Goal Disallowed 78'[ — ...]\nHome 1–1 Away\nLeague" -> rebuild as one line
   const L = raw.split("\n");
   if (/^❌⚽ VAR: Goal Disallowed/.test(L[0]) && L[1] && L[2]) raw = `VARX ${(L[0].match(/(\d+(?:\+\d+)?)'/) || [, "?"])[1]}' — ${L[1]}. ${L[2]}`;
@@ -983,7 +983,7 @@ let STORY_AFTER = [];
 async function foCheck(env) { // liveness probe of the live (Monobb558) worker; never throws
   const url = (env.LIVE_URL || "https://kahwa-goalbot.monobb558.workers.dev") + "/?zstat=1";
   try {
-    const r = await fetch(url, { signal: AbortSignal.timeout(10000) });
+    const r = await fetch(url, { signal: AbortSignal.timeout(10000), headers: env.QUOTA_KEY ? { "x-kahwa-key": env.QUOTA_KEY.trim() } : {} });
     if (!r.ok) return { ok: false, err: "http " + r.status, checkedAt: new Date().toISOString() };
     const j = await r.json().catch(() => null);
     const t = j && j.lastOk && j.lastOk.t ? Date.parse(j.lastOk.t) : NaN;
@@ -1069,8 +1069,8 @@ async function run__0(env, dry = false) {
     }
     const fresh = items.filter((p) => p.indexedAt > last && Date.now() - Date.parse(p.indexedAt) < MAX_AGE_MS).reverse();
     for (const p of fresh) {
-      BAN_UAE_NT = uaeLive(env, p.record?.text || ""); // Asian Cup finals only
-      let ar = toArabic(p.record?.text || "", actor);
+      const allowUae = uaeLive(env, p.record?.text || ""); // Asian Cup finals only (per-record local: never module state)
+      let ar = toArabic(p.record?.text || "", actor, allowUae);
       if (!ar) continue;
       if (LG_UNMAPPED && !dry && !LG_SEEN.has(LG_UNMAPPED)) { LG_SEEN.add(LG_UNMAPPED); await guardLog(env, "league_unmapped", LG_UNMAPPED, [actor]); }
       const card = CARD;
@@ -1096,7 +1096,7 @@ async function run__0(env, dry = false) {
         } catch {}
       }
       ar = tagify(await resolve(ar, env));
-      if (isBanned(ar)) continue;
+      if (isBanned(ar, allowUae)) continue;
       const kind = ar.startsWith("⚽") ? "goal" : ar.startsWith("🏁") ? "ft" : ar.startsWith("🔔") ? "ko" : ar.startsWith("⏸️") ? "ht" : ar.startsWith("🟥") ? "red" : (ar.includes("VAR") || ar.includes("إلغاء الهدف") || ar.includes("تقنية الفيديو")) ? "var" : "pen";
       const top = topLine((p.record?.text || "").split("\n")[0], card); // audit 2026-10-28: teams, not substrings
       const arab = card && card.homeEn && (CX_ARAB_NT.test(card.homeEn) || CX_ARAB_NT.test(card.awayEn)); // Arab matches -> detailed even when not top
@@ -2669,10 +2669,10 @@ async function xurlBig(type, L, env = null) {
   }
 }
 const xurl = (type, L) => `https://res.cloudinary.com/rilfrzt6/image/upload/${L.join("/")}/q_86/kahwa_${type}.jpg`;
-async function send2(env, kind, message, dry, out, image = "") {
+async function send2(env, kind, message, dry, out, image = "", allowUaeNt = false) {
   message = tagify(message);
-  if (isBanned(message)) return;
-  if (!threeClockOk(message)) { await guardLog(env, "three_clock_missing", message, [kind]); if (!dry) return; } // user rule: every time = الجزائر | غرينتش | السعودية
+  if (isBanned(message, allowUaeNt)) return;
+  if (!threeClockOk(message)) { if (!dry) await guardLog(env, "three_clock_missing", message, [kind]); if (!dry) return; } // user rule: every time = الجزائر | غرينتش | السعودية; dry runs are read-only, so the guard-log write is skipped when dry
   if (!dry && !(await dayCap(env, CAP_EXEMPT))) return;
   const rec = { kind, message, image }; out.push(rec);
   const unclaimRec = () => { if (out[out.length - 1] === rec) out.pop(); }; // a refused post must not be recorded as posted (cxPublish detects refusal via out.length)
@@ -2769,7 +2769,7 @@ async function cupRun__0(env, dry = false, only = null) {
   const dz = cxDZ(now), POOL = [...CUPS, ...CUPS_WIN.filter((c) => !cxOff(env, c.k) && cxFlag(env, c.flag) && dz >= c.from && dz <= c.to)];
   const slot = Math.floor(now / 300000), list = only ? [...CUPS, ...CUPS_WIN].filter((c) => c.k === only) : [POOL[(2 * slot) % POOL.length], POOL[(2 * slot + 1) % POOL.length]];
   let posted = false;
-  for (const C of list) for (const day of days) { BAN_UAE_NT = uaeOk(env, C.k);
+  for (const C of list) for (const day of days) { const allowUae = uaeOk(env, C.k); // per-competition local: never module state
     const ev = await cupDay(env, C.k, day); if (ev.fmDead) out.push({ lg: C.k, day, skip: "cupday null" }); if (!ev.length) continue;
     const ko = ev.filter((e) => e.win);
     // 1) one post per decided tie with a popular team
@@ -2778,14 +2778,14 @@ async function cupRun__0(env, dry = false, only = null) {
       const qk = "q:" + e.id, qk2 = "q2:" + C.k + "|" + cupNorm(e.home) + "|" + cupNorm(e.away) + "|" + day; // source-agnostic dedupe: the same tie must not post twice if the source flips ESPN<->FotMob
       if (!C.all && !(popular(W) || popular(L))) continue;
       if (C.slugRe && !C.slugRe.test(e.slug || "")) continue;
-      if (isBanned(`${e.home} ${e.away}`)) { if (!dry) { await env.STATE.put(qk, "rule", { expirationTtl: 2592000 }); await env.STATE.put(qk2, "rule", { expirationTtl: 2592000 }); } continue; } // never anything with UAE/Israel
+      if (isBanned(`${e.home} ${e.away}`, allowUae)) { if (!dry) { await env.STATE.put(qk, "rule", { expirationTtl: 2592000 }); await env.STATE.put(qk2, "rule", { expirationTtl: 2592000 }); } continue; } // never anything with UAE/Israel
       if (posted) break; // one post per run (50-subrequest limit; the next run takes the next tie)
       if (!dry && ((await env.STATE.get(qk)) || (await env.STATE.get(qk2)))) continue;
       if (!dry && now - Date.parse(e.date) > 4.5 * 3600000) { await env.STATE.put(qk, "old", { expirationTtl: 2592000 }); await env.STATE.put(qk2, "old", { expirationTtl: 2592000 }); continue; } // user rule 2026-10-26: never post stale results (kickoff must be < 4.5h ago)
       if (/third-place|3rd-place/.test(e.slug || "")) { if (!dry) { await env.STATE.put(qk, "3rd", { expirationTtl: 2592000 }); await env.STATE.put(qk2, "3rd", { expirationTtl: 2592000 }); } continue; } // a 3rd-place winner did not "qualify"
       const rAr = (C.rmap && C.rmap[e.slug]) || roundAr(e.slug), fin = rAr === "النهائي", rnd = rAr ? ` (${rAr})` : "";
       let nx = fin || String(wid).startsWith("fm") ? null : await nextMatch(env, C.k, wid, e.date); // FotMob ids have no ESPN schedule (and could collide with another team's ESPN id)
-      if (nx && nx.opp && isBanned(nx.opp)) nx = { banned: 1 }; // next opponent banned: no next-match line (never mention it)
+      if (nx && nx.opp && isBanned(nx.opp, allowUae)) nx = { banned: 1 }; // next opponent banned: no next-match line (never mention it)
       const mq = (x) => String(x || "").replace(/^(\d+)-(\d+)$/, "$1 مقابل $2"); // "8 مقابل 7": a bare "8-7" is drawn reversed (7-8) by Cloudinary's RTL text layer
       const how = e.pens ? `بركلات الترجيح ${mq(e.pens)} بعد التعادل ${e.agg ? `${e.agg} في مجموع المباراتين` : `${e.hs}-${e.as}`}` : e.ag ? `بقاعدة الهدف خارج الديار (${e.agg})` : e.agg ? `بمجموع المباراتين ${e.agg}` : "";
       const howC = e.agg && !e.pens && !e.ag ? `بمجموع المباراتين ${mq(e.agg)}` : how; // card text
@@ -2875,11 +2875,11 @@ function parseBracket(w) {
 async function bracketRun__0(env, dry = false, only = null, y0f = null) {
   const out = [], d = new Date(), y0 = y0f || (d.getUTCMonth() >= 6 ? d.getUTCFullYear() : d.getUTCFullYear() - 1);
   const dzb = cxDZ(Date.now()), brOn = (c) => { const F = BR_FIXED[c.k]; return F ? cxFlag(env, F.flag) && (only || (dzb >= F.from && dzb <= F.to)) : !!BR_PAGES[c.k]; };
-  for (const C of [...CUPS, ...CUPS_WIN.filter((c) => BR_FIXED[c.k])].filter((c) => brOn(c) && (!only || c.k === only))) { BAN_UAE_NT = uaeOk(env, C.k);
+  for (const C of [...CUPS, ...CUPS_WIN.filter((c) => BR_FIXED[c.k])].filter((c) => brOn(c) && (!only || c.k === only))) { const allowUae = uaeOk(env, C.k); // per-competition local: never module state
     let w = "";
     try { const j = await (await fetch(`https://en.wikipedia.org/w/api.php?action=parse&page=${encodeURIComponent(BR_FIXED[C.k] ? BR_FIXED[C.k].title : `${y0}–${String(y0 + 1).slice(2)} ${BR_PAGES[C.k]}`)}&prop=wikitext&format=json&redirects=1&formatversion=2`, EH)).json(); w = j.parse?.wikitext || ""; } catch { continue; }
     const rows = parseBracket(w); if (!rows || rows.length < 7) continue;
-    if (rows.some((m) => m.some((x) => isBanned(x.t || "")))) { out.push({ lg: C.k, skip: "banned team in bracket" }); continue; } // UAE/Israel: whole bracket skipped
+    if (rows.some((m) => m.some((x) => isBanned(x.t || "", allowUae)))) { out.push({ lg: C.k, skip: "banned team in bracket" }); continue; } // UAE/Israel: whole bracket skipped
     const last = rows.slice(-15), n = last.length;
     const R = n >= 15 ? { r16: last.slice(0, 8), qf: last.slice(8, 12), sf: last.slice(12, 14), f: last[14] } : { r16: [], qf: last.slice(-7, -3), sf: last.slice(-3, -1), f: last[last.length - 1] };
     const done = (list) => list.length > 0 && list.every((m) => m[0].t && m[1].t && (m[0].w || m[1].w));
@@ -2912,7 +2912,7 @@ async function bracketRun__0(env, dry = false, only = null, y0f = null) {
     const head = champ ? `🏆 ${tr(champ.t)} بطل ${C.ar}` : `🗺️ خريطة ${C.ar} بعد نهاية ${RN[lastR]}`;
     const msg = await resolveCheap(`${head}\n\n${txt}\n\n#[[${C.ar}]] ${TAIL}`, env);
     const bimg = await xurlBig(n >= 15 ? "bracket" : "bracket8", IL, env);
-    const pubOk = await cxPublish(env, "bracket", msg, bimg, dry ? "" : "@card", dry, out, { lg: C.k }); // 9:16 made only if the story plan accepts it
+    const pubOk = await cxPublish(env, "bracket", msg, bimg, dry ? "" : "@card", dry, out, { lg: C.k }, false, allowUae); // 9:16 made only if the story plan accepts it
     if (!dry && pubOk) await env.STATE.put(sk, sig, { expirationTtl: 31536000 }); // record the round only if it actually went out (a cap-refused round retries next tick; the champion map must not be lost)
   }
   return out;
@@ -3866,9 +3866,9 @@ async function cxStoryOf(url) { // story for a card that is only a long transfor
     const pid = j.public_id || (/already exists/i.test(j?.error?.message || "") ? "kahwa_br/sty_" + t2hash(url) : ""); return pid ? cxStoryUrl(pid) : ""; } catch { return ""; }
 }
 // publish = send2 (tagify, BANNED, day cap, Buffer -> Zernio -> WoopSocial -> Make) + story (quota gate, never Make)
-async function cxPublish(env, kind, msg, card, story, dry, out, extra = {}, exempt = false) {
+async function cxPublish(env, kind, msg, card, story, dry, out, extra = {}, exempt = false, allowUaeNt = false) {
   const n0 = out.length; const ce = CAP_EXEMPT; CAP_EXEMPT = exempt;
-  try { await send2(env, kind, msg, dry, out, card); } finally { CAP_EXEMPT = ce; }
+  try { await send2(env, kind, msg, dry, out, card, allowUaeNt); } finally { CAP_EXEMPT = ce; }
   if (out.length === n0) { out.push({ kind, skip: "send2 refused (banned word or daily cap)" }); return false; }
   Object.assign(out[out.length - 1], { story, ...extra });
   if (!dry && env.ENABLED2 === "true" && story) { try { await postStory(env, { kind: SP_PRIO[kind] ? kind : "other" }, msg.split("\n")[0], story === "@card" ? card : "", story === "@card" ? "" : story); } catch {} } // story plan decides
@@ -3934,8 +3934,8 @@ async function cxStandings(env, C) { // -> {groups:[{name, letter, rows}], year}
   groups.sort((a, b) => a.letter.localeCompare(b.letter));
   return { groups, year };
 }
-function cxCards(C, groups) { // -> [[group,...], ...] max 4 groups of 4 (3 groups of 5-6) per card; banned groups dropped whole
-  let G = groups.filter((g) => !g.rows.some((r) => isBanned(r.en)) && !g.rows.some((r) => /^TBD$/i.test(r.en)));
+function cxCards(C, groups, allowUaeNt = false) { // -> [[group,...], ...] max 4 groups of 4 (3 groups of 5-6) per card; banned groups dropped whole
+  let G = groups.filter((g) => !g.rows.some((r) => isBanned(r.en, allowUaeNt)) && !g.rows.some((r) => /^TBD$/i.test(r.en)));
   if (C.arabOnly) G = G.filter((g) => g.rows.some((r) => CX_ARAB_NT.test(r.en)));
   if (!G.length) return [];
   const per = G[0].rows.length > 4 ? 3 : 4, k = Math.ceil(G.length / per), size = Math.ceil(G.length / k), out = [];
@@ -4000,7 +4000,7 @@ function cxClinched(C, g) {
   const cand = g.rows.filter((r) => !hosts.includes(r.id)), allDone = g.rows.every((r) => r.P >= G);
   return cand.filter((r, i) => allDone ? i < spots : cand.filter((o) => o.id !== r.id && o.PTS + 3 * Math.max(0, G - o.P) >= r.PTS).length < spots);
 }
-async function cxGroupTick__0(env, C, now, dry, out, doPost) { // -> "posted" | "" ; light unless doPost
+async function cxGroupTick__0(env, C, now, dry, out, doPost, allowUaeNt = false) { // -> "posted" | "" ; light unless doPost
   const st = JSON.parse((await env.STATE.get("cxg:" + C.id)) || "{}"); st.k = st.k || {}; st.q = st.q || {};
   const today = t2ymdDZ(now), yest = t2ymdDZ(now - 86400000), tom = t2ymdDZ(now + 86400000);
   const evT = await t2Day(env, C.lg, today, 900), evY = await t2Day(env, C.lg, yest, 3600); if (!evT || !evY) { out.push({ id: C.id, skip: "t2day null" }); return ""; }
@@ -4012,7 +4012,7 @@ async function cxGroupTick__0(env, C, now, dry, out, doPost) { // -> "posted" | 
   const fresh = now - lastKO < 14 * 3600000;
   const S = await cxStandings(env, C); if (S.err) { out.push({ id: C.id, skip: S.err }); return ""; }
   if (C.minYear && S.year < C.minYear) return "";
-  const cards = cxCards(C, S.groups); if (!cards.length) return "";
+  const cards = cxCards(C, S.groups, allowUaeNt); if (!cards.length) return "";
   let changed = false;
   for (const grp of cards) {
     const key = grp.map((g) => g.letter).join(""), Ps = grp.flatMap((g) => g.rows.map((r) => r.P)), lo = Math.min(...Ps), hi = Math.max(...Ps), last = st.k[key] || 0;
@@ -4028,14 +4028,14 @@ async function cxGroupTick__0(env, C, now, dry, out, doPost) { // -> "posted" | 
     const lines = grp.map((g) => `${g.name}: 🥇 ${g.rows[0].ar} (${t2pts(g.rows[0].PTS)})`).join("\n");
     const msg = await resolveCheap(`📊 ترتيب ${C.ar} بعد الجولة ${kk}\n\n${lines}\n\n#[[${C.ar}]] #الترتيب`, env);
     if (!dry) { st.k[key] = hi; await env.STATE.put("cxg:" + C.id, JSON.stringify(st), { expirationTtl: 400 * 86400 }); } // marked before publishing: a crash can lose a post, never duplicate it
-    const ok = await cxPublish(env, "cxgroup", msg, R.card, R.story, dry, out, { id: C.id, groups: key, round: kk });
+    const ok = await cxPublish(env, "cxgroup", msg, R.card, R.story, dry, out, { id: C.id, groups: key, round: kk }, false, allowUaeNt);
     return ok ? "posted" : "";
   }
   // qualified cards (one per tick) for Arab teams / popular clubs
   for (const g of cards.flat()) for (const r of cxClinched(C, g)) {
     if (st.q[r.id]) continue;
     const want = C.clubs ? CX_ARAB_CLUBS.has(r.id) || popular(r.en) : CX_ARAB_NT.test(r.en);
-    if (!want || isBanned(r.en) || !fresh) { st.q[r.id] = fresh ? "skip" : "old"; changed = true; continue; }
+    if (!want || isBanned(r.en, allowUaeNt) || !fresh) { st.q[r.id] = fresh ? "skip" : "old"; changed = true; continue; }
     if (!doPost) return "ready";
     const nm = await cxNames(env, g.rows); if (nm.err) { out.push({ id: C.id, skip: nm.err }); break; }
     const pos = g.rows.findIndex((x) => x.id === r.id) + 1;
@@ -4045,7 +4045,7 @@ async function cxGroupTick__0(env, C, now, dry, out, doPost) { // -> "posted" | 
     const R = await cxMatchCard(env, o); if (R.err) { out.push({ id: C.id, skip: R.err }); return ""; }
     const msg = await resolveCheap(`✅ رسميًا: ${r.ar} يتأهل إلى ${C.qualTo}\n📊 ${g.name}: ${pos === 1 ? "المتصدر" : "المركز " + pos} برصيد ${t2pts(r.PTS)} بعد ${r.P} مباريات\n\n#[[${C.ar}]] #[[${r.ar}]]`, env);
     if (!dry) { st.q[r.id] = "1"; await env.STATE.put("cxg:" + C.id, JSON.stringify(st), { expirationTtl: 400 * 86400 }); }
-    const ok = await cxPublish(env, "cxqual", msg, R.card, R.story, dry, out, { id: C.id, team: r.en });
+    const ok = await cxPublish(env, "cxqual", msg, R.card, R.story, dry, out, { id: C.id, team: r.en }, false, allowUaeNt);
     return ok ? "posted" : "";
   }
   if (changed && !dry) await env.STATE.put("cxg:" + C.id, JSON.stringify(st), { expirationTtl: 400 * 86400 });
@@ -4220,7 +4220,7 @@ async function cxFinalTick(env, F, now, dry, out, doPost) {
 
 function cxSetBudget(n) { NM_BUDGET = n; } // tests only
 // cupRun card (qualified / champion) — rendered from a queued job (see cupRun) in the cups slot
-async function cxCupJob__0(env, j, dry, out) {
+async function cxCupJob__0(env, j, dry, out, allowUaeNt = false) {
   const { C, e, W, L, wid, rAr, fin, rnd, howC, nx, msg } = j;
   if (!dry && Date.now() - Date.parse(e.date) > 5 * 3600000) { out.push({ kind: "", skip: "queued card too old", id: e.id }); return; }
   const mq = (x) => String(x || "").replace(/^(\d+)-(\d+)$/, "$1 مقابل $2");
@@ -4244,7 +4244,7 @@ async function cxCupJob__0(env, j, dry, out) {
     else xl(IL, C.nx || "المنافس القادم يتحدد بالقرعة", 40, "FFD400", "north", 0, 640);
     img = await xurlBig(fin ? "br/champ_v1" : "qual", IL); story = dry ? "" : "@card";
   }
-  await cxPublish(env, fin ? "champion" : "qualified", msg, img, story, dry, out, { lg: C.k, v2: !V2.err }, fin);
+  await cxPublish(env, fin ? "champion" : "qualified", msg, img, story, dry, out, { lg: C.k, v2: !V2.err }, fin, allowUaeNt);
 }
 // ---------- scheduler ----------
 function cxComps(env, d) { // competitions whose window includes Algiers date d (or the day before, for after-midnight posts)
@@ -4565,21 +4565,25 @@ const GOALBOT = {
       }
     }
     if (new URL(req.url).searchParams.get("feedplan") === "1") return Response.json(await fpReport(env)); // feed plan shadow report (read-only)
-    if (new URL(req.url).searchParams.get("bstat") === "1") return Response.json({ on: env.BUFFER_ON, today: await env.STATE.get("bday:" + new Date().toISOString().slice(0, 10)), lastOk: await env.STATE.get("bok"), lastErr: JSON.parse((await env.STATE.get("berr")) || "null"), skipToday: await env.STATE.get("bskip") });
-    if (new URL(req.url).searchParams.get("zstat") === "1") return Response.json({ on: env.ZERNIO_ON, hasKey: !!env.ZERNIO_KEY, today: await env.STATE.get("zday:" + new Date().toISOString().slice(0, 10)), lastOk: JSON.parse((await env.STATE.get("zok")) || "null"), lastErr: JSON.parse((await env.STATE.get("zerr")) || "null"), skip: await env.STATE.get("zskip"), livePostWired: FO_LIVE_POST_WIRED && env.FAILOVER_SHADOW === "false" && env.ENABLED === "true" }); // failover indicator: true only when the live-post path is armed AND publishing is on
-    if (new URL(req.url).searchParams.get("wstat") === "1") return Response.json({ on: env.WOOP_ON, hasKey: !!env.WOOP_KEY, lastOk: JSON.parse((await env.STATE.get("wok")) || "null"), lastErr: JSON.parse((await env.STATE.get("werr")) || "null"), skip: await env.STATE.get("wskip") });
-    if (new URL(req.url).searchParams.get("ztest") === "2") { // non-public create test: schedule a Zernio story for 2027, read it back, delete it (X-Kahwa-Key)
+    if (new URL(req.url).searchParams.get("bstat") === "1") { if (!env.QUOTA_KEY || req.headers.get("x-kahwa-key") !== env.QUOTA_KEY.trim()) return new Response("no", { status: 403 }); return Response.json({ on: env.BUFFER_ON, today: await env.STATE.get("bday:" + new Date().toISOString().slice(0, 10)), lastOk: await env.STATE.get("bok"), lastErr: JSON.parse((await env.STATE.get("berr")) || "null"), skipToday: await env.STATE.get("bskip") }); }
+    if (new URL(req.url).searchParams.get("zstat") === "1") { if (!env.QUOTA_KEY || req.headers.get("x-kahwa-key") !== env.QUOTA_KEY.trim()) return new Response("no", { status: 403 }); return Response.json({ on: env.ZERNIO_ON, hasKey: !!env.ZERNIO_KEY, today: await env.STATE.get("zday:" + new Date().toISOString().slice(0, 10)), lastOk: JSON.parse((await env.STATE.get("zok")) || "null"), lastErr: JSON.parse((await env.STATE.get("zerr")) || "null"), skip: await env.STATE.get("zskip"), livePostWired: FO_LIVE_POST_WIRED && env.FAILOVER_SHADOW === "false" && env.ENABLED === "true" }); } // failover indicator: true only when the live-post path is armed AND publishing is on
+    if (new URL(req.url).searchParams.get("wstat") === "1") { if (!env.QUOTA_KEY || req.headers.get("x-kahwa-key") !== env.QUOTA_KEY.trim()) return new Response("no", { status: 403 }); return Response.json({ on: env.WOOP_ON, hasKey: !!env.WOOP_KEY, lastOk: JSON.parse((await env.STATE.get("wok")) || "null"), lastErr: JSON.parse((await env.STATE.get("werr")) || "null"), skip: await env.STATE.get("wskip") }); }
+    if (new URL(req.url).searchParams.get("ztest") === "2") { // non-public create test: schedule a Zernio story for 2027, delete it (X-Kahwa-Key)
       if (!env.QUOTA_KEY || req.headers.get("x-kahwa-key") !== env.QUOTA_KEY.trim()) return new Response("no", { status: 403 });
+      if (!env.ZERNIO_KEY) return Response.json({ err: "no ZERNIO_KEY" });
       const H = { "content-type": "application/json", authorization: "Bearer " + env.ZERNIO_KEY.trim(), "user-agent": "kahwa-goalbot" };
-      const r = await fetch("https://zernio.com/api/v1/posts", { method: "POST", headers: H, body: JSON.stringify({ content: "TEST worker (scheduled 2027, deleted)", mediaItems: [{ type: "image", url: "https://res.cloudinary.com/rilfrzt6/image/upload/v1793057095/kahwa_br/qorfqtjbxomjkxl3dvsl.jpg" }], platforms: [{ platform: "facebook", accountId: env.ZERNIO_ACCOUNT, platformSpecificData: { contentType: "story" } }], scheduledFor: "2027-06-01T10:00:00Z" }) });
-      const d = await r.json().catch(() => ({})); const id = d?.post?._id;
-      const del = id ? (await fetch("https://zernio.com/api/v1/posts/" + id, { method: "DELETE", headers: H })).status : null;
-      return Response.json({ create: r.status, status: d?.post?.status, id, delete: del });
+      try {
+        const r = await fetch("https://zernio.com/api/v1/posts", { method: "POST", headers: H, body: JSON.stringify({ content: "TEST worker (scheduled 2027, deleted)", mediaItems: [{ type: "image", url: "https://res.cloudinary.com/rilfrzt6/image/upload/v1793057095/kahwa_br/qorfqtjbxomjkxl3dvsl.jpg" }], platforms: [{ platform: "facebook", accountId: env.ZERNIO_ACCOUNT, platformSpecificData: { contentType: "story" } }], scheduledFor: "2027-06-01T10:00:00Z" }) });
+        const d = await r.json().catch(() => ({})); const id = d?.post?._id;
+        let del = null, delErr = null;
+        if (id) { try { del = (await fetch("https://zernio.com/api/v1/posts/" + id, { method: "DELETE", headers: H })).status; } catch (e) { delErr = String(e).slice(0, 200); } }
+        return Response.json({ create: r.status, status: d?.post?.status, id, delete: del, ...(delErr ? { deleteErr: delErr } : {}) });
+      } catch (e) { return Response.json({ err: String(e).slice(0, 200) }); }
     }
-    if (new URL(req.url).searchParams.get("ztest") === "1") { if (!env.ZERNIO_KEY) return Response.json({ err: "no ZERNIO_KEY" }); const r = await fetch("https://zernio.com/api/v1/accounts", { headers: { authorization: "Bearer " + env.ZERNIO_KEY.trim(), "user-agent": "kahwa-goalbot" } }); const d = await r.json().catch(() => null); return Response.json({ status: r.status, accounts: (d?.accounts || []).map((a) => ({ id: a._id, platform: a.platform, name: a.username, active: a.isActive })) }); }
-    if (new URL(req.url).searchParams.get("btest") === "1") { if (!env.BUFFER_KEY) return Response.json({ err: "no BUFFER_KEY" }); const r = await fetch("https://api.buffer.com", { method: "POST", headers: { "content-type": "application/json", authorization: "Bearer " + env.BUFFER_KEY.trim() }, body: JSON.stringify({ query: "query { account { id email organizations { id name } } }" }) }); return Response.json({ status: r.status, len: env.BUFFER_KEY.length, body: await r.json().catch(() => null) }); }
+    if (new URL(req.url).searchParams.get("ztest") === "1") { if (!env.QUOTA_KEY || req.headers.get("x-kahwa-key") !== env.QUOTA_KEY.trim()) return new Response("no", { status: 403 }); if (!env.ZERNIO_KEY) return Response.json({ err: "no ZERNIO_KEY" }); const r = await fetch("https://zernio.com/api/v1/accounts", { headers: { authorization: "Bearer " + env.ZERNIO_KEY.trim(), "user-agent": "kahwa-goalbot" } }); const d = await r.json().catch(() => null); return Response.json({ status: r.status, accounts: (d?.accounts || []).map((a) => ({ id: a._id, platform: a.platform, name: a.username, active: a.isActive })) }); }
+    if (new URL(req.url).searchParams.get("btest") === "1") { if (!env.QUOTA_KEY || req.headers.get("x-kahwa-key") !== env.QUOTA_KEY.trim()) return new Response("no", { status: 403 }); if (!env.BUFFER_KEY) return Response.json({ err: "no BUFFER_KEY" }); const r = await fetch("https://api.buffer.com", { method: "POST", headers: { "content-type": "application/json", authorization: "Bearer " + env.BUFFER_KEY.trim() }, body: JSON.stringify({ query: "query { account { id email organizations { id name } } }" }) }); return Response.json({ status: r.status, body: await r.json().catch(() => null) }); }
     const tq = new URL(req.url).searchParams.get("tr"); if (tq) return Response.json({ q: tq, team: tr(tq), player: pl(tq) }); // dictionary view only (no MT)
-    if (new URL(req.url).searchParams.get("review") === "1") return Response.json({ names: JSON.parse((await env.STATE.get("rev:names")) || "[]"), guard: JSON.parse((await env.STATE.get("guard:log")) || "[]") });
+    if (new URL(req.url).searchParams.get("review") === "1") { if (!env.QUOTA_KEY || req.headers.get("x-kahwa-key") !== env.QUOTA_KEY.trim()) return new Response("no", { status: 403 }); return Response.json({ names: JSON.parse((await env.STATE.get("rev:names")) || "[]"), guard: JSON.parse((await env.STATE.get("guard:log")) || "[]") }); }
     const nq = new URL(req.url).searchParams.get("name"); // full resolution test (X-Kahwa-Key): ?name=X&kind=P|T&team=Y&nocache=1
     if (nq) { if (!env.QUOTA_KEY || req.headers.get("x-kahwa-key") !== env.QUOTA_KEY.trim()) return new Response("no", { status: 403 });
       const q = new URL(req.url).searchParams, kind = q.get("kind") === "T" ? "T" : "P", tn = kind + nq + (kind === "P" ? "@@" + (q.get("team") || "") : "");
@@ -4604,7 +4608,7 @@ export const __foTest = { foCheck, foEvaluate, foRecord, foPost }; // test/diagn
 //     Bug: TOP_RE "Atl[eé]tico" flagged every "Atlético X" (Copa del Rey minnows); popular() substring list ("atletico", "inter", "roma",
 //     "paris", "newcastle", "arsenal") made Elche–Atlético Pinatarense and Mirandés–Atlético Tordesillas "popular" (both posted 27 Oct),
 //     and "\bFrance\b" on the whole Bluesky line matched the league name "Coupe de France".
-const TOP_TEAMS = ["Real Madrid", "Barcelona", "Atlético Madrid", "Atletico Madrid", "Atlético de Madrid", "Atletico de Madrid", "Manchester City", "Man City",
+const TOP_TEAMS = ["Real Madrid", "Barcelona", "FC Barcelona", "Atlético Madrid", "Atletico Madrid", "Atlético de Madrid", "Atletico de Madrid", "Manchester City", "Man City",
   "Manchester United", "Man United", "Man Utd", "Liverpool", "Arsenal", "Chelsea", "Bayern Munich", "Bayern München", "Bayern Munchen", "FC Bayern", "Bayern",
   "Borussia Dortmund", "Dortmund", "Paris Saint-Germain", "Paris Saint Germain", "Paris SG", "PSG", "Inter", "Inter Milan", "Internazionale", "AC Milan",
   "Juventus", "Napoli", "SSC Napoli", "MC Alger", "MC Algiers", "USM Alger", "USM Algiers", "CR Belouizdad", "JS Kabylie", "ES Setif", "ES Sétif",
@@ -4614,12 +4618,21 @@ const POP_TEAMS = [...TOP_TEAMS, "AS Roma", "Roma", "Marseille", "Olympique Mars
 const ALG_MEGA = ["MC Alger", "MC Algiers", "USM Alger", "USM Algiers", "CR Belouizdad", "JS Kabylie", "ES Setif", "ES Sétif", "Algeria"];
 const keySet = (L) => new Set(L.map((x) => teamKey(x).k));
 const TOP_K = keySet(TOP_TEAMS), POP_K = keySet(POP_TEAMS), ALGM_K = keySet(ALG_MEGA);
+// Namesake guard (wg49-F01): teamKey drops NM_DROP tokens ("fc", "sc", ...) before the identity
+// check, so "Barcelona SC" collapsed to "barcelona" and matched TOP (and tr() captioned it as
+// FC Barcelona). A dropped token in the input is accepted only when a dictionary entry with the
+// SAME core key carries it ("FC Bayern" attests "fc" for "bayern"); anything else ("sc" in
+// "Barcelona SC", "fc" in "Liverpool FC" / "Arsenal FC" / "Milan FC") is a different club.
+const keyDropMap = (L) => { const M = new Map(); for (const x of L) { const t = teamKey(x), core = new Set(t.k.split(" ").filter(Boolean)); if (!M.has(t.k)) M.set(t.k, new Set()); for (const y of t.raw.split(" ").filter(Boolean)) if (!core.has(y)) M.get(t.k).add(y); } return M; };
+const TOP_DROP = keyDropMap(TOP_TEAMS), POP_DROP = keyDropMap(POP_TEAMS), ALGM_DROP = keyDropMap(ALG_MEGA);
 let TOP_AR = null, POP_AR = null, ALGM_AR = null;
 const arSet = (L) => new Set(L.map((x) => teamLookup(x)).filter(Boolean));
 function teamIn(n, K, which) { // exact identity: normalized key, or the same dictionary Arabic name; women / youth / reserve sides never
   if (!n) return false; const t = teamKey(n); if (t.women || t.youth || !t.k) return false;
   if (/\b(ii|b|c|castilla|atletic|atletico b|next gen|primavera|reserves?|u\d\d)$/.test(t.k) && !K.has(t.k)) return false;
-  if (K.has(t.k)) return true;
+  if (K.has(t.k)) { const att = (which === "top" ? TOP_DROP : which === "pop" ? POP_DROP : ALGM_DROP).get(t.k) || new Set(), core = new Set(t.k.split(" "));
+    if (t.raw.split(" ").every((x) => !x || core.has(x) || att.has(x))) return true;
+    return false; } // namesake: an unattested dropped token distinguishes another club — and the Arabic-name check below collapses the same way, so never fall through to it
   if (which === "top") TOP_AR = TOP_AR || arSet(TOP_TEAMS); else if (which === "pop") POP_AR = POP_AR || arSet(POP_TEAMS); else ALGM_AR = ALGM_AR || arSet(ALG_MEGA);
   const a = teamLookup(n); return !!a && (which === "top" ? TOP_AR : which === "pop" ? POP_AR : ALGM_AR).has(a);
 }
@@ -4776,9 +4789,10 @@ export const getKvLvl = () => KV_LVL;
 export const getLastVia = () => LAST_VIA;
 export const getLast = () => LAST_SC;
 
-// UAE toggle wrappers: the relaxed ban never leaks past the Asian Cup function that set it
-async function run(...a) { try { return await run__0(...a); } finally { BAN_UAE_NT = false; } }
-async function cupRun(...a) { try { return await cupRun__0(...a); } finally { BAN_UAE_NT = false; } }
-async function bracketRun(...a) { try { return await bracketRun__0(...a); } finally { BAN_UAE_NT = false; } }
-async function cxGroupTick(env, C, ...a) { BAN_UAE_NT = uaeOk(env, C && (C.id || C.lg)); try { return await cxGroupTick__0(env, C, ...a); } finally { BAN_UAE_NT = false; } }
-async function cxCupJob(env, j, ...a) { BAN_UAE_NT = uaeOk(env, j && j.C && j.C.k); try { return await cxCupJob__0(env, j, ...a); } finally { BAN_UAE_NT = false; } }
+// UAE toggle wrappers: the relaxation decision travels as an explicit per-call argument, never
+// in module state — two concurrent requests in one isolate cannot observe each other's flag.
+async function run(...a) { return run__0(...a); }
+async function cupRun(...a) { return cupRun__0(...a); }
+async function bracketRun(...a) { return bracketRun__0(...a); }
+async function cxGroupTick(env, C, ...a) { return cxGroupTick__0(env, C, ...a, uaeOk(env, C && (C.id || C.lg))); }
+async function cxCupJob(env, j, ...a) { return cxCupJob__0(env, j, ...a, uaeOk(env, j && j.C && j.C.k)); }

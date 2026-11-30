@@ -144,12 +144,14 @@ check("wg09-F03 strict: UAE club banned", isBanned("Al Ain") === true);
 check("wg09-F03 strict: Israel banned", isBanned("Maccabi Haifa") === true);
 check("wg09-F03 strict: unrelated team not banned", isBanned("Real Madrid") === false);
 check("wg09-F03 strict: Saudi Al Nassr not banned", isBanned("Al Nassr") === false);
-_setBanUae(true);
-check("wg09-F03 relaxed: UAE national team NOT banned", isBanned("United Arab Emirates") === false);
-check("wg09-F03 relaxed: bare UAE NOT banned", isBanned("UAE") === false);
-check("wg09-F03 relaxed: UAE club STILL banned", isBanned("Al Ain") === true);
-check("wg09-F03 relaxed: Dubai STILL banned", isBanned("Dubai") === true);
-check("wg09-F03 relaxed: Israel STILL banned", isBanned("Maccabi Haifa") === true);
+// (2026-11-30, wg-r): the relaxation is now per-call — _setBanUae no longer
+// relaxes isBanned (legacy setter kept for the strict checks above); the
+// flag travels as isBanned(s, true).
+check("wg09-F03 relaxed: UAE national team NOT banned", isBanned("United Arab Emirates", true) === false);
+check("wg09-F03 relaxed: bare UAE NOT banned", isBanned("UAE", true) === false);
+check("wg09-F03 relaxed: UAE club STILL banned", isBanned("Al Ain", true) === true);
+check("wg09-F03 relaxed: Dubai STILL banned", isBanned("Dubai", true) === true);
+check("wg09-F03 relaxed: Israel STILL banned", isBanned("Maccabi Haifa", true) === true);
 _setBanUae(false);
 
 // ---------- wg09-F04: "Emirates" sponsored names are not UAE entities ----------
