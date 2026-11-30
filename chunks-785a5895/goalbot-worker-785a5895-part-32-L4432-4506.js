@@ -1,0 +1,75 @@
+      return buf ? new Response(buf, { headers: { "content-type": "image/jpeg", "cache-control": "public, max-age=86400" } }) : new Response("no", { status: 404 });
+    }
+    if (new URL(req.url).pathname === "/health") { // 2026-10-27 forever: read-only publisher + state report for kahwa-watchdog (k=QUOTA_KEY)
+      const q = new URL(req.url).searchParams;
+      if (!env.QUOTA_KEY || (q.get("k") || req.headers.get("x-kahwa-key")) !== env.QUOTA_KEY.trim()) return new Response("no", { status: 403 });
+      const T = (ms) => AbortSignal.timeout(ms), out = { t: new Date().toISOString() }, d = new Date().toISOString().slice(0, 10), mo = d.slice(0, 7);
+      const J = async (k) => { try { return JSON.parse((await env.STATE.get(k)) || "null"); } catch { return await env.STATE.get(k); } };
+      out.kv = { bok: await env.STATE.get("bok"), zok: await J("zok"), wok: await J("wok"), berr: await J("berr"), zerr: await J("zerr"), werr: await J("werr"), bskip: await env.STATE.get("bskip"), zskip: await env.STATE.get("zskip"), wskip: await env.STATE.get("wskip"), pday: await env.STATE.get("pday:" + d), bday: await env.STATE.get("bday:" + d), zday: await env.STATE.get("zday:" + d), count: await env.STATE.get("count:" + mo), count2: await env.STATE.get("count2:" + mo), guard: (await env.STATE.get("guard:log") || "").slice(0, 300), sok: await J("sok"), serr: await J("serr"), hok: await J("hok"), herr: await J("herr"), sskip: await env.STATE.get("sskip"), hskip: await env.STATE.get("hskip"), sday: await env.STATE.get("sday:" + d), hday: await env.STATE.get("hday:" + d) };
+      try { if (env.BUFFER_KEY) { const r = await fetch("https://api.buffer.com", { method: "POST", signal: T(10000), headers: { "content-type": "application/json", authorization: "Bearer " + env.BUFFER_KEY.trim() }, body: JSON.stringify({ query: `query { channel(input:{id:${JSON.stringify(env.BUFFER_CHANNEL || "6adf24302f1f5ed648d6e3a0")}}) { id isDisconnected isLocked } }` }) }); const j = await r.json().catch(() => null); out.buffer = { http: r.status, ch: j?.data?.channel || null, err: j?.errors ? JSON.stringify(j.errors).slice(0, 200) : null }; } else out.buffer = { err: "no key" }; } catch (e) { out.buffer = { err: String(e).slice(0, 200) }; }
+      try { if (env.ZERNIO_KEY) { const r = await fetch("https://zernio.com/api/v1/accounts", { signal: T(10000), headers: { authorization: "Bearer " + env.ZERNIO_KEY.trim(), "user-agent": "kahwa-goalbot" } }); const j = await r.json().catch(() => null); const a = (j?.accounts || []).find((x) => x._id === (env.ZERNIO_ACCOUNT || "6adfe7ed36dd6c3b8548414a")); out.zernio = { http: r.status, acct: a ? { isActive: a.isActive, enabled: a.enabled, needsReconnection: a.needsReconnection, platformStatus: a.platformStatus, reason: a.platformStatusReason, tokenExpiresAt: a.tokenExpiresAt, rateLimitedUntil: a.rateLimitedUntil } : null }; } else out.zernio = { err: "no key" }; } catch (e) { out.zernio = { err: String(e).slice(0, 200) }; }
+      try { if (env.WOOP_KEY) { const r = await fetch(`https://api.woopsocial.com/v1/social-accounts?projectId=${env.WOOP_PROJECT || "188444136934735872"}`, { signal: T(10000), headers: { authorization: "Bearer " + env.WOOP_KEY.trim(), "user-agent": "kahwa-goalbot" } }); const j = await r.json().catch(() => null); const a = (Array.isArray(j) ? j : j?.data || []).find((x) => x.id === (env.WOOP_ACCOUNT || "188444449943060480")); out.woop = { http: r.status, acct: a ? { status: a.status } : null }; } else out.woop = { err: "no key" }; } catch (e) { out.woop = { err: String(e).slice(0, 200) }; }
+      try { Object.assign(out, await pubHealth(env)); } catch (e) { out.pubHealthErr = String(e).slice(0, 200); }
+      out.kvUsage = await kvUsage(env); // self-measured KV ops today + watchdog ext + gateway reserve, pct per op type, throttle level (watchdog: alert 70 %)
+      out.chain = { order: "buffer>zernio>woop>hermoso>shapeless>make", story: "zernio>buffer", on: { buffer: env.BUFFER_ON, zernio: env.ZERNIO_ON, woop: env.WOOP_ON, shapeless: env.SHAPELESS_ON, hermoso: env.HERMOSO_ON }, keys: { buffer: !!env.BUFFER_KEY, zernio: !!env.ZERNIO_KEY, woop: !!env.WOOP_KEY, shapeless: !!env.SHAPELESS_KEY, hermoso: !!env.HERMOSO_KEY } };
+      return Response.json(out);
+    }
+    if (new URL(req.url).searchParams.get("sstat") === "1") return Response.json({ on: env.SHAPELESS_ON, hasKey: !!env.SHAPELESS_KEY, today: await env.STATE.get("sday:" + new Date().toISOString().slice(0, 10)), cap: env.SHAPELESS_DAILY || "10", lastOk: JSON.parse((await env.STATE.get("sok")) || "null"), lastErr: JSON.parse((await env.STATE.get("serr")) || "null"), skip: await env.STATE.get("sskip") });
+    if (new URL(req.url).searchParams.get("hstat") === "1") return Response.json({ on: env.HERMOSO_ON, hasKey: !!env.HERMOSO_KEY, today: await env.STATE.get("hday:" + new Date().toISOString().slice(0, 10)), lastOk: JSON.parse((await env.STATE.get("hok")) || "null"), lastErr: JSON.parse((await env.STATE.get("herr")) || "null"), skip: await env.STATE.get("hskip") });
+    { const pt = new URL(req.url).searchParams.get("ptest"); // publisher key tests (X-Kahwa-Key). ptest=read: read-only probes; ptest=sched: schedule a 2027 post on ShapelessAI + a 2027 DRAFT on Hermoso, read back, cancel (nothing public)
+      if (pt) {
+        if (!env.QUOTA_KEY || req.headers.get("x-kahwa-key") !== env.QUOTA_KEY.trim()) return new Response("no", { status: 403 });
+        if (pt === "read") return Response.json(await pubHealth(env));
+        if (pt === "album") { // ShapelessAI multi-image check: upload 2 images, schedule a 2027 post, read back, cancel (nothing public)
+          const out = {}, T = (ms) => AbortSignal.timeout(ms), A = { authorization: "Bearer " + env.SHAPELESS_KEY.trim() };
+          try { const keys = [];
+            for (const u of ["https://res.cloudinary.com/rilfrzt6/image/upload/v1793137639/kahwa_br/cch87v4pphilcvgj4fly.jpg", "https://res.cloudinary.com/rilfrzt6/image/upload/v1793137641/kahwa_br/ailqxoph34oxdpqf2asf.jpg"]) {
+              const m = await fetch(u); const up = await fetch(`https://shapelessai.com/api/studio/attachments/albumtest-${Date.now().toString(36)}-${keys.length}.jpg`, { method: "PUT", headers: { ...A, "content-type": "image/jpeg" }, body: await m.arrayBuffer(), signal: T(60000) });
+              const j = await up.json().catch(() => ({})); keys.push(j?.attachment?.mediaKey); out["upload" + keys.length] = up.status; }
+            const r = await fetch("https://shapelessai.com/api/posts", { method: "POST", headers: { ...A, "content-type": "application/json" }, signal: T(30000), body: JSON.stringify({ connectionId: env.SHAPELESS_CONN || "1bdd42a2-94c7-495d-879f-1d15d4355de8", postText: "اختبار ألبوم غير منشور (2027) يلغى فورا", mediaKeys: keys, scheduledAt: new Date(Date.UTC(2027, 5, 1, 10)).toISOString() }) });
+            const d = await r.json().catch(() => ({})); out.create = r.status; out.status = d.status; out.media = (d.mediaKeys || d.media || d.attachments || []).length; out.raw = JSON.stringify(d).slice(0, 400);
+            if (d.id) { const x = await fetch("https://shapelessai.com/api/posts/" + d.id, { method: "DELETE", headers: A, signal: T(15000) }); out.cancel = x.status; }
+          } catch (e) { out.err = String(e).slice(0, 200); }
+          return Response.json(out);
+        }
+        if (pt === "sched") {
+          const out = {}, T = (ms) => AbortSignal.timeout(ms), txt = "اختبار غير منشور (2027) يلغى فورا";
+          try { const A = { authorization: "Bearer " + env.SHAPELESS_KEY.trim(), "content-type": "application/json" };
+            const r = await fetch("https://shapelessai.com/api/posts", { method: "POST", headers: A, signal: T(30000), body: JSON.stringify({ connectionId: env.SHAPELESS_CONN || "1bdd42a2-94c7-495d-879f-1d15d4355de8", postText: txt, scheduledAt: "2027-06-01T10:00:00Z" }) });
+            const d = await r.json().catch(() => ({})); out.shapeless = { create: r.status, status: d.status, err: d.error || null };
+            if (d.id) { const x = await fetch("https://shapelessai.com/api/posts/" + d.id, { method: "DELETE", headers: A, signal: T(15000) }); out.shapeless.cancel = x.status; const g = await fetch("https://shapelessai.com/api/posts/" + d.id, { headers: A, signal: T(15000) }); out.shapeless.after = g.status + " " + ((await g.json().catch(() => ({})))?.status || ""); }
+          } catch (e) { out.shapeless = { err: String(e).slice(0, 200) }; }
+          try { const A = { authorization: "Bearer " + env.HERMOSO_KEY.trim(), "content-type": "application/json" };
+            const r = await fetch("https://app.hermoso.ai/v1/posts", { method: "POST", headers: A, signal: T(30000), body: JSON.stringify({ channels: ["facebook"], caption: txt, scheduled_at: "2027-06-01T10:00:00Z", visibility: "draft", targets: { pageId: env.HERMOSO_PAGE || "1376897938841799" } }) });
+            const d = await r.json().catch(() => ({})); out.hermoso = { create: r.status, status: d.status, pageId: d?.targets?.pageId, err: d.error || null };
+            if (d.id) { const x = await fetch("https://app.hermoso.ai/v1/posts/" + d.id, { method: "DELETE", headers: A, signal: T(15000) }); out.hermoso.cancel = x.status + " " + JSON.stringify(await x.json().catch(() => ({}))).slice(0, 80); }
+          } catch (e) { out.hermoso = { err: String(e).slice(0, 200) }; }
+          return Response.json(out);
+        }
+      }
+    }
+    if (new URL(req.url).searchParams.get("feedplan") === "1") return Response.json(await fpReport(env)); // feed plan shadow report (read-only)
+    if (new URL(req.url).searchParams.get("bstat") === "1") return Response.json({ on: env.BUFFER_ON, today: await env.STATE.get("bday:" + new Date().toISOString().slice(0, 10)), lastOk: await env.STATE.get("bok"), lastErr: JSON.parse((await env.STATE.get("berr")) || "null"), skipToday: await env.STATE.get("bskip") });
+    if (new URL(req.url).searchParams.get("zstat") === "1") return Response.json({ on: env.ZERNIO_ON, hasKey: !!env.ZERNIO_KEY, today: await env.STATE.get("zday:" + new Date().toISOString().slice(0, 10)), lastOk: JSON.parse((await env.STATE.get("zok")) || "null"), lastErr: JSON.parse((await env.STATE.get("zerr")) || "null"), skip: await env.STATE.get("zskip"), livePostWired: FO_LIVE_POST_WIRED && env.FAILOVER_SHADOW === "false" && env.ENABLED === "true" }); // failover indicator: true only when the live-post path is armed AND publishing is on
+    if (new URL(req.url).searchParams.get("wstat") === "1") return Response.json({ on: env.WOOP_ON, hasKey: !!env.WOOP_KEY, lastOk: JSON.parse((await env.STATE.get("wok")) || "null"), lastErr: JSON.parse((await env.STATE.get("werr")) || "null"), skip: await env.STATE.get("wskip") });
+    if (new URL(req.url).searchParams.get("ztest") === "2") { // non-public create test: schedule a Zernio story for 2027, read it back, delete it (X-Kahwa-Key)
+      if (!env.QUOTA_KEY || req.headers.get("x-kahwa-key") !== env.QUOTA_KEY.trim()) return new Response("no", { status: 403 });
+      const H = { "content-type": "application/json", authorization: "Bearer " + env.ZERNIO_KEY.trim(), "user-agent": "kahwa-goalbot" };
+      const r = await fetch("https://zernio.com/api/v1/posts", { method: "POST", headers: H, body: JSON.stringify({ content: "TEST worker (scheduled 2027, deleted)", mediaItems: [{ type: "image", url: "https://res.cloudinary.com/rilfrzt6/image/upload/v1793057095/kahwa_br/qorfqtjbxomjkxl3dvsl.jpg" }], platforms: [{ platform: "facebook", accountId: env.ZERNIO_ACCOUNT, platformSpecificData: { contentType: "story" } }], scheduledFor: "2027-06-01T10:00:00Z" }) });
+      const d = await r.json().catch(() => ({})); const id = d?.post?._id;
+      const del = id ? (await fetch("https://zernio.com/api/v1/posts/" + id, { method: "DELETE", headers: H })).status : null;
+      return Response.json({ create: r.status, status: d?.post?.status, id, delete: del });
+    }
+    if (new URL(req.url).searchParams.get("ztest") === "1") { if (!env.ZERNIO_KEY) return Response.json({ err: "no ZERNIO_KEY" }); const r = await fetch("https://zernio.com/api/v1/accounts", { headers: { authorization: "Bearer " + env.ZERNIO_KEY.trim(), "user-agent": "kahwa-goalbot" } }); const d = await r.json().catch(() => null); return Response.json({ status: r.status, accounts: (d?.accounts || []).map((a) => ({ id: a._id, platform: a.platform, name: a.username, active: a.isActive })) }); }
+    if (new URL(req.url).searchParams.get("btest") === "1") { if (!env.BUFFER_KEY) return Response.json({ err: "no BUFFER_KEY" }); const r = await fetch("https://api.buffer.com", { method: "POST", headers: { "content-type": "application/json", authorization: "Bearer " + env.BUFFER_KEY.trim() }, body: JSON.stringify({ query: "query { account { id email organizations { id name } } }" }) }); return Response.json({ status: r.status, len: env.BUFFER_KEY.length, body: await r.json().catch(() => null) }); }
+    const tq = new URL(req.url).searchParams.get("tr"); if (tq) return Response.json({ q: tq, team: tr(tq), player: pl(tq) }); // dictionary view only (no MT)
+    if (new URL(req.url).searchParams.get("review") === "1") return Response.json({ names: JSON.parse((await env.STATE.get("rev:names")) || "[]"), guard: JSON.parse((await env.STATE.get("guard:log")) || "[]") });
+    const nq = new URL(req.url).searchParams.get("name"); // full resolution test (X-Kahwa-Key): ?name=X&kind=P|T&team=Y&nocache=1
+    if (nq) { if (!env.QUOTA_KEY || req.headers.get("x-kahwa-key") !== env.QUOTA_KEY.trim()) return new Response("no", { status: 403 });
+      const q = new URL(req.url).searchParams, kind = q.get("kind") === "T" ? "T" : "P", tn = kind + nq + (kind === "P" ? "@@" + (q.get("team") || "") : "");
+      const r = await resolveNames([tn], q.get("nocache") === "1" ? { STATE: { get: async () => null, put: async () => {} } , VOICE: env.VOICE, VOICE_TOKEN: env.VOICE_TOKEN } : env);
+      return Response.json({ q: nq, kind, a: r.got[tn], how: r.how[tn] }); }
+    const job = new URL(req.url).searchParams.get("job");
+    if (job === "table2") { const q = new URL(req.url).searchParams; return Response.json(await table2Tick(env, { dry: true, force: true, lg: q.get("lg") || "eng.1", kind: q.get("kind") || "round" })); }
+    if (job) { const f = { fixtures: fixturesRun, lineup: lineupRun, kickoff: (e) => kickoffTick(e, true), standings: (e) => standingsRun(e, true, true), scorers: async (e) => { const o = [], lg = new URL(req.url).searchParams.get("lg"); for (const L of ESPN_LG.filter((x) => LG_LOGO[x.k] && (!lg || x.k === lg))) await scorersCard(e, L, true, o); return o; }, otd: onThisDayRun, cup: (e, d) => cupRun(e, d, new URL(req.url).searchParams.get("lg")), bracket: (e, d) => bracketRun(e, d, new URL(req.url).searchParams.get("lg"), +new URL(req.url).searchParams.get("y") || null) }[job]; if (f) return Response.json(await f(env, true)); }
+    if (new URL(req.url).searchParams.get("yt") === "1") return Response.json(await ytRun(env, true));
