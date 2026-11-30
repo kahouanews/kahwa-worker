@@ -369,3 +369,21 @@ https://raw.githubusercontent.com/kahouanews/kahwa-worker/main/<path>
 | wrangler-785a5895-part-02-L0149-0299.toml | 149-299 | 9999 | 9db21f2d386a517c |
 | wrangler-785a5895-part-03-L0300-0432.toml | 300-432 | 8984 | 7bf91ad416994c9a |
 
+
+## Long-line fragments (read these instead of the part file for the 4 giant lines)
+
+worker.js L318 (MATCH_TEAMS_EN, 68,150 B), L319 (MATCH_TEAMS_AR, 63,263 B),
+goalbot-worker.js L61 (42,951 B) and L2165 (12,472 B) are each ONE line longer
+than any fetch can read. They are split into <=10 KB fragments at entry
+boundaries in chunks-785a5895/fragments/ — see fragments/README.md for the
+list. Join a line's fragments IN ORDER with NO separator to rebuild the
+original line byte-for-byte.
+
+## Long-line fragments (read these instead of the part file for the 4 giant lines)
+
+worker.js L318 (MATCH_TEAMS_EN, 68,150 B), L319 (MATCH_TEAMS_AR, 63,263 B),
+goalbot-worker.js L61 (42,951 B) and L2165 (12,472 B) are each ONE line longer
+than any fetch can read. They are split into <=10,000-byte fragments at entry
+boundaries in chunks-785a5895/fragments/ — see fragments/README.md for the
+list. Join a line's fragments IN ORDER with NO separator to rebuild the
+original line byte-for-byte.
