@@ -833,7 +833,9 @@ function rankingCaption(d) { // dynamic caption from the parsed data (works for 
   lines.push("#كأس_العالم #الفيفا #تصنيف_الفيفا");
   return lines.join("\n");
 }
-async function rankingSeed(env) { // one-time deploy step: mark the current official release as already-handled, so the first cron run does not re-post it (the module still holds 7 Oct until FIFA publishes 18 Nov)
+async function rankingSeed(env, force = false) { // one-time deploy step: mark the current official release as already-handled, so the first cron run does not re-post it (the module still holds 7 Oct until FIFA publishes 18 Nov)
+  const last = JSON.parse((await env.STATE.get("ranking:last")) || "null");
+  if (last && !force) return { ok: false, err: "already-seeded", seeded: last.updated, kind: last.kind || null }; // re-seeding would silently suppress the current release's post: refuse unless force=1
   const d = await fifaRankingFetch(env);
   if (d.err) return { ok: false, err: d.err };
   await env.STATE.put("ranking:last", JSON.stringify({ updated: d.updated.iso, kind: "seeded", postedAt: new Date().toISOString(), top1: d.rows[0] ? d.rows[0].team : "", via: "seed", src: d.via }), { expirationTtl: 365 * 86400 });
@@ -1103,8 +1105,7 @@ async function run__0(env, dry = false) {
       if (!top && !arab && kind !== "ft") continue;
       // owner 2026-11-14: kickoff posts EVEN when the lineup card is already out (KO_MERGE suppression removed — the lineup and the kickoff are different posts)
       CAP_TIER = top && kind === "ft" ? "A" : top && kind === "ko" ? "B" : "C";
-      if (!dry && !(await dayCap(env, top && (kind === "ft" || kind === "ko")))) { CAP_TIER = ""; continue; }
-      CAP_TIER = "";
+      try { if (!dry && !(await dayCap(env, top && (kind === "ft" || kind === "ko")))) continue; } finally { CAP_TIER = ""; }
       let image = `${env.SELF_URL || "https://kahwa-goalbot.monobb558.workers.dev"}/img/${kind}.jpg`;
       if (card) { for (const k of ["home", "away", "sub", "hsc", "asc"]) if (card[k]) card[k] = (await resolve(card[k], env)).replace(/^#/, ""); if (!dry || env.CREST_DRY === "true") await cardCrests(env, card, actor);
         let merged = null; // owner 2026-11-16 (M-1 pick = Sample C): FT always uses the standard two-column card; merged stats card is HT-only now
@@ -2615,8 +2616,7 @@ async function kickoffTick(env, dry = false) { // poll today's popular matches, 
       if (!dry && (env.ENABLED !== "true" || !env.MAKE_WEBHOOK)) { out.push({ ...base, skip: "disabled" }); continue; } // state already claimed "in": no stale KO when publishing is re-enabled
       const top = isTopMatch(e.home, e.away), arab = CX_ARAB_NT.test(e.home) || CX_ARAB_NT.test(e.away);
       CAP_TIER = top ? "B" : "C"; // TOP kickoff = tier B, like run__0 (FB_CAP-2); others tier C (DAILY_CAP)
-      if (!dry && !(await dayCap(env, top))) { CAP_TIER = ""; out.push({ ...base, skip: "cap" }); continue; }
-      CAP_TIER = "";
+      try { if (!dry && !(await dayCap(env, top))) { out.push({ ...base, skip: "cap" }); continue; } } finally { CAP_TIER = ""; }
       let ar = koCaption(e, L.ar);
       try { ar = tagify(await resolve(ar, env)); } catch { await capUndo(env); out.push({ ...base, skip: "resolve_fail" }); continue; }
       if (isBanned(ar)) { await capUndo(env); out.push({ ...base, skip: "banned" }); continue; }
@@ -4293,7 +4293,7 @@ async function cupsTick(env, o = {}) {
       if (r === "posted") break;
     }
     if (!out.some((x) => x.kind)) { // nothing posted: prepare crests for the coming matchdays (TheSportsDB, max 3 per tick)
-      for (const x of order.filter((y) => y.t === "g" && y.C.clubs)) { const S = await cxStandings(env, x.C); if (!S.err) await cxCrestPrep(env, S.groups.flatMap((g) => g.rows), 3); break; }
+      for (const x of order.filter((y) => y.t === "g" && y.C.clubs)) { const S = await cxStandings(env, x.C); if (S.err) continue; await cxCrestPrep(env, S.groups.flatMap((g) => g.rows), 3); break; }
     }
   } finally { if (!o.force) await env.STATE.delete("cxlock"); }
   return { ran: true, out };
@@ -4314,8 +4314,10 @@ async function cxPrep(env, now = Date.now()) {
 //   (cup round albums, spotlight card) and internally (league after-round album = table v2 + scorers).
 // - After a league round: table v2 + top scorers = ONE album (ROUND_ALBUM=true). 00:30-10:30 Algiers -> held to 10:30 (was 09:40 until 2026-10-28, best-times).
 // - TOP kickoff card used to be dropped when that match's lineup card was published (KO_MERGE=true) — REMOVED 2026-11-14 by owner order: kickoff posts even after the lineup card.
-// - Daily feed cap tiers (FB_CAP=50): A never dropped (TOP FT) · R reserved (videos, albums, spotlight) < 50 · B (TOP kickoff/lineup,
-//   cup cards) < 33 · C (others) < 30 · D (second-tier lineups) < 30, and < 27 before 21:00 Algiers.
+// - Daily feed cap tiers (limits scale with FB_CAP, default 35; DAILY_CAP default 30): A never dropped (TOP FT) · R reserved (videos,
+//   albums, spotlight) < FB_CAP · B (TOP kickoff/lineup, cup cards) < FB_CAP - 2 · C (others) < DAILY_CAP · D (second-tier lineups)
+//   < DAILY_CAP, and < DAILY_CAP - 3 before 21:00 Algiers. (Was "FB_CAP=50 / R < 50 / B < 33": those three numbers are jointly
+//   unsatisfiable — with the default FB_CAP=35, R < 35 and B < 33; the old comment mixed the two settings.)
 // Switches (meta vars): ROUND_ALBUM, KO_MERGE, CAL_ALBUM (the /album endpoint), CAP_TIERS. Each "false" = previous behaviour.
 let CAP_TIER = "";
 const dzHM = (ms = Date.now()) => { const d = new Date(ms + 3600000); return d.getUTCHours() * 60 + d.getUTCMinutes(); }; // Algiers minutes of day (UTC+1, no DST)
@@ -4343,7 +4345,7 @@ async function publishAlbum(env, o) { // o: {key, images[], message, story?, sto
   if (o.dry) return { via: "dry", key: ak, n: images.length, message: msg };
   if (!(await claimOnce(env, ak, 30 * 86400, "pending:" + Date.now()))) return { via: "dup", key: ak };
   CAP_TIER = o.tier || "R";
-  const capOk = await dayCap(env, false); CAP_TIER = "";
+  let capOk; try { capOk = await dayCap(env, false); } finally { CAP_TIER = ""; }
   if (!capOk) { await unclaim(env, ak); return { via: "cap" }; }
   let via = "", provider = "";
   const bp = await bufferPost(env, msg, images.length === 1 ? images[0] : images);
@@ -4379,8 +4381,9 @@ async function albDrain(env, now = Date.now(), dry = false) { // at most one due
   const i = q.findIndex((x) => (x.due || 0) <= now); if (i < 0) return null;
   const it = q[i]; q.splice(i, 1); if (!dry) await env.STATE.put("albq", JSON.stringify(q), { expirationTtl: 3 * 86400 });
   if (now - (it.made || now) > 14 * 3600000) return { key: it.key, skip: "stale (>14h)" };
-  if (it.scorersLg && !it.images[1]) { const S = await scorersCapture(env, it.scorersLg); if (S) { it.images.push(S.image); it.message = it.message.replace("\n\n#", `\n${S.lead}\n\n#`); } }
-  return { key: it.key, ...(await publishAlbum(env, { key: it.key, images: it.images, message: it.message, story: it.story, storyKind: "table2", tier: "R", dry })) };
+  let scorers = it.scorersLg ? (it.images[1] ? "ok" : "missing") : "none";
+  if (it.scorersLg && !it.images[1]) { const S = await scorersCapture(env, it.scorersLg); if (S) { it.images.push(S.image); it.message = it.message.replace("\n\n#", `\n${S.lead}\n\n#`); scorers = "ok"; } }
+  return { key: it.key, scorers, ...(await publishAlbum(env, { key: it.key, images: it.images, message: it.message, story: it.story, storyKind: "table2", tier: "R", dry })) };
 }
 let SC_CAPTURE = null;
 async function scorersCapture(env, lg) { // renders the scorers card without posting -> {image, lead, msg} | null
@@ -4409,7 +4412,7 @@ async function t2RoundAlbum(env, C, T, kind, dry, out, why, F, now) {
   const S = item.scorersLg ? await scorersCapture(env, C.lg) : null;
   if (S) { item.images.push(S.image); item.message = msg.replace("\n\n#", `\n${S.lead}\n\n#`); }
   const res = await publishAlbum(env, { key, images: item.images, message: item.message, story: R.story, storyKind: "table2", tier: "R" });
-  out.push({ lg: C.lg, kind: "round_album", why, images: item.images, message: item.message, ...res });
+  out.push({ lg: C.lg, kind: "round_album", why, images: item.images, message: item.message, scorers: S ? "ok" : (item.scorersLg ? "missing" : "none"), ...res });
   return true;
 }
 // lineup published for a match -> its kickoff card is not needed (TOP matches)
@@ -4442,7 +4445,7 @@ const GOALBOT = {
       try { return Response.json(await quotaDO(env0, { op: "wc" })); } catch (e) { return Response.json({ ok: false, err: String(e).slice(0, 120), writes: null }); }
     }
     if (new URL(req.url).pathname === "/kvthr") { // KV guard v2: POST {src, ops:{r,w,d,l,err,limitHit}, lvl?, why?} (x-kahwa-key = QUOTA_KEY)
-      if (!env.QUOTA_KEY || (req.headers.get("x-kahwa-key") || new URL(req.url).searchParams.get("k")) !== env.QUOTA_KEY.trim()) return new Response("no", { status: 403 });
+      if (!env.QUOTA_KEY || req.headers.get("x-kahwa-key") !== env.QUOTA_KEY.trim()) return new Response("no", { status: 403 });
       const b = req.method === "POST" ? await req.json().catch(() => ({})) : {};
       try { return Response.json(await quotaDO(env0, { op: "kc_stats", src: b.src, ext: b.ops, lvl: b.lvl, why: b.why })); } catch (e) { return Response.json({ ok: false, err: String(e).slice(0, 120) }, { status: 500 }); }
     } CAF_EMB_ON = env0.CAF_MARKS !== "false"; CAF_FORCE_EMB = env0.CAF_EMBLEM === "true";
@@ -4466,13 +4469,13 @@ const GOALBOT = {
       if (env.ENABLED2 !== "true" && !b.dry) return Response.json({ via: "disabled" });
       { const r = await publishAlbum(env, b); try { await fpFlush(env); } catch {} return Response.json(r); } }
     if (new URL(req.url).pathname === "/cal") { const q = new URL(req.url).searchParams; // daily feed counter shared with the gateway
-      if (!env.QUOTA_KEY || (q.get("k") || req.headers.get("x-kahwa-key")) !== env.QUOTA_KEY.trim()) return new Response("no", { status: 403 });
+      if (!env.QUOTA_KEY || req.headers.get("x-kahwa-key") !== env.QUOTA_KEY.trim()) return new Response("no", { status: 403 });
       const k = "pday:" + new Date().toISOString().slice(0, 10), n = parseInt((await env.STATE.get(k)) || "0");
       if (q.get("op") === "count" && req.method === "POST") { await env.STATE.put(k, String(n + 1), { expirationTtl: 172800 }); return Response.json({ ok: true, n: n + 1 }); }
       if (q.get("op") === "cap") return Response.json({ ok: capAllowed(env, q.get("tier") || "R", n, false), n });
       return Response.json({ n, albq: JSON.parse((await env.STATE.get("albq")) || "[]").map((x) => ({ key: x.key, due: x.due ? new Date(x.due).toISOString() : 0 })), alblast: JSON.parse((await env.STATE.get("alblast")) || "null") }); }
     if (new URL(req.url).pathname === "/storyplan") { const q = new URL(req.url).searchParams; // central story plan for sandbox/Hark scripts
-      if (!env.QUOTA_KEY || (q.get("k") || req.headers.get("x-kahwa-key")) !== env.QUOTA_KEY.trim()) return new Response("no", { status: 403 });
+      if (!env.QUOTA_KEY || req.headers.get("x-kahwa-key") !== env.QUOTA_KEY.trim()) return new Response("no", { status: 403 });
       const op = q.get("op") || (req.method === "POST" ? "check" : "status");
       if (op === "status") return Response.json(await spDO(env, { op: "sp_status" }));
       if (req.method !== "POST") return Response.json({ ok: false, err: "POST" }, { status: 400 });
@@ -4495,12 +4498,13 @@ const GOALBOT = {
       const q = new URL(req.url).searchParams;
       if (!env.BULLETIN_TOKEN || q.get("t") !== env.BULLETIN_TOKEN) return new Response("no", { status: 403 });
       if (q.get("check") === "1") { const d = await fifaRankingFetch(env); if (d.err) return Response.json({ ok: false, err: d.err }); const last = JSON.parse((await env.STATE.get("ranking:last")) || "null"); return Response.json({ ok: true, current: d.updated, next: d.next, stored: last, dup: !!(last && last.updated === d.updated.iso), top1: d.rows[0], alg: d.alg, src: d.via, card: rankingCardUrl(d.rows, d.updated) }); }
-      if (q.get("seed") === "1") return Response.json(await rankingSeed(env)); // one-time deploy step: seed ranking:last with the current official release (7 Oct) so the first cron run does not re-post it
+      if (q.get("seed") === "1") { const r = await rankingSeed(env, q.get("force") === "1"); return Response.json(r, { status: r.ok ? 200 : 409 }); } // one-time deploy step: seed ranking:last with the current official release (7 Oct) so the first cron run does not re-post it; re-seed needs force=1
       return Response.json(await rankingTick(env, { dry: q.get("dry") === "1" }));
     }
     if (new URL(req.url).pathname === "/bulletin" && req.method === "POST") { // daily video bulletin from GitHub Actions
       if (!env.BULLETIN_TOKEN || new URL(req.url).searchParams.get("t") !== env.BULLETIN_TOKEN) return new Response("no", { status: 403 });
-      const b = await req.json(); const key = "bul:" + (b.date || new Date().toISOString().slice(0, 10));
+      const b = await req.json().catch(() => null); if (!b || typeof b !== "object") return Response.json({ ok: false, err: "bad json" }, { status: 400 });
+      const key = "bul:" + (b.date || new Date().toISOString().slice(0, 10));
       if (b.check) return Response.json({ dup: !!(await env.STATE.get(key)) });
       if (await env.STATE.get(key)) return Response.json({ dup: true, via: await env.STATE.get(key) });
       let via = "";
@@ -4509,7 +4513,8 @@ const GOALBOT = {
         const bp = await bufferPost(env, b.message, "", b.video);
         if (bp === true) via = "buffer"; // any chain provider published (Buffer/Zernio/WoopSocial/ShapelessAI/Hermoso); exact one in "provider"
         else if (bp) via = String(bp); // guard_block / quota_skip: nothing went out, not recorded as posted, no Make fallback
-        else { const r = await fetch(env.MAKE_VIDEO, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ video: b.video, title: b.title, message: b.message }) }); via = r.ok ? "make" : "fail:" + r.status; }
+        else if (!env.MAKE_VIDEO) via = "fail:no-make-video"; // misconfigured webhook: report, never throw (the bulletin stays retryable: nothing recorded)
+        else { try { const r = await fetch(env.MAKE_VIDEO, { method: "POST", signal: AbortSignal.timeout(30000), headers: { "content-type": "application/json" }, body: JSON.stringify({ video: b.video, title: b.title, message: b.message }) }); via = r.ok ? "make" : "fail:" + r.status; } catch (e) { via = "fail:" + String(e && e.name === "TimeoutError" ? "timeout" : e).slice(0, 60); } }
         if (via === "buffer" || via === "make") await env.STATE.put(key, via, { expirationTtl: 864000 });
       } else via = "dry";
       return Response.json({ via, provider: via === "buffer" ? LAST_VIA : via, berr: JSON.parse((await env.STATE.get("berr")) || "null") });
@@ -4533,21 +4538,23 @@ const GOALBOT = {
       out.chain = { order: "buffer>zernio>woop>hermoso>shapeless>make", story: "zernio>buffer", on: { buffer: env.BUFFER_ON, zernio: env.ZERNIO_ON, woop: env.WOOP_ON, shapeless: env.SHAPELESS_ON, hermoso: env.HERMOSO_ON }, keys: { buffer: !!env.BUFFER_KEY, zernio: !!env.ZERNIO_KEY, woop: !!env.WOOP_KEY, shapeless: !!env.SHAPELESS_KEY, hermoso: !!env.HERMOSO_KEY } };
       return Response.json(out);
     }
-    if (new URL(req.url).searchParams.get("sstat") === "1") return Response.json({ on: env.SHAPELESS_ON, hasKey: !!env.SHAPELESS_KEY, today: await env.STATE.get("sday:" + new Date().toISOString().slice(0, 10)), cap: env.SHAPELESS_DAILY || "10", lastOk: JSON.parse((await env.STATE.get("sok")) || "null"), lastErr: JSON.parse((await env.STATE.get("serr")) || "null"), skip: await env.STATE.get("sskip") });
-    if (new URL(req.url).searchParams.get("hstat") === "1") return Response.json({ on: env.HERMOSO_ON, hasKey: !!env.HERMOSO_KEY, today: await env.STATE.get("hday:" + new Date().toISOString().slice(0, 10)), lastOk: JSON.parse((await env.STATE.get("hok")) || "null"), lastErr: JSON.parse((await env.STATE.get("herr")) || "null"), skip: await env.STATE.get("hskip") });
+    if (new URL(req.url).searchParams.get("sstat") === "1") { if (!env.QUOTA_KEY || (new URL(req.url).searchParams.get("k") || req.headers.get("x-kahwa-key")) !== env.QUOTA_KEY.trim()) return new Response("no", { status: 403 }); return Response.json({ on: env.SHAPELESS_ON, hasKey: !!env.SHAPELESS_KEY, today: await env.STATE.get("sday:" + new Date().toISOString().slice(0, 10)), cap: env.SHAPELESS_DAILY || "10", lastOk: JSON.parse((await env.STATE.get("sok")) || "null"), lastErr: JSON.parse((await env.STATE.get("serr")) || "null"), skip: await env.STATE.get("sskip") }); }
+    if (new URL(req.url).searchParams.get("hstat") === "1") { if (!env.QUOTA_KEY || (new URL(req.url).searchParams.get("k") || req.headers.get("x-kahwa-key")) !== env.QUOTA_KEY.trim()) return new Response("no", { status: 403 }); return Response.json({ on: env.HERMOSO_ON, hasKey: !!env.HERMOSO_KEY, today: await env.STATE.get("hday:" + new Date().toISOString().slice(0, 10)), lastOk: JSON.parse((await env.STATE.get("hok")) || "null"), lastErr: JSON.parse((await env.STATE.get("herr")) || "null"), skip: await env.STATE.get("hskip") }); }
     { const pt = new URL(req.url).searchParams.get("ptest"); // publisher key tests (X-Kahwa-Key). ptest=read: read-only probes; ptest=sched: schedule a 2027 post on ShapelessAI + a 2027 DRAFT on Hermoso, read back, cancel (nothing public)
       if (pt) {
         if (!env.QUOTA_KEY || req.headers.get("x-kahwa-key") !== env.QUOTA_KEY.trim()) return new Response("no", { status: 403 });
         if (pt === "read") return Response.json(await pubHealth(env));
         if (pt === "album") { // ShapelessAI multi-image check: upload 2 images, schedule a 2027 post, read back, cancel (nothing public)
-          const out = {}, T = (ms) => AbortSignal.timeout(ms), A = { authorization: "Bearer " + env.SHAPELESS_KEY.trim() };
-          try { const keys = [];
-            for (const u of ["https://res.cloudinary.com/rilfrzt6/image/upload/v1793137639/kahwa_br/cch87v4pphilcvgj4fly.jpg", "https://res.cloudinary.com/rilfrzt6/image/upload/v1793137641/kahwa_br/ailqxoph34oxdpqf2asf.jpg"]) {
-              const m = await fetch(u); const up = await fetch(`https://shapelessai.com/api/studio/attachments/albumtest-${Date.now().toString(36)}-${keys.length}.jpg`, { method: "PUT", headers: { ...A, "content-type": "image/jpeg" }, body: await m.arrayBuffer(), signal: T(60000) });
-              const j = await up.json().catch(() => ({})); keys.push(j?.attachment?.mediaKey); out["upload" + keys.length] = up.status; }
-            const r = await fetch("https://shapelessai.com/api/posts", { method: "POST", headers: { ...A, "content-type": "application/json" }, signal: T(30000), body: JSON.stringify({ connectionId: env.SHAPELESS_CONN || "1bdd42a2-94c7-495d-879f-1d15d4355de8", postText: "اختبار ألبوم غير منشور (2027) يلغى فورا", mediaKeys: keys, scheduledAt: new Date(Date.UTC(2027, 5, 1, 10)).toISOString() }) });
+          const out = {}, T = (ms) => AbortSignal.timeout(ms);
+          try { const A = { authorization: "Bearer " + env.SHAPELESS_KEY.trim() }; const keys = []; let n = 0; // auth inside try: a missing key reports {err} instead of 500ing
+            for (const u of ["https://res.cloudinary.com/rilfrzt6/image/upload/v1793137639/kahwa_br/cch87v4pphilcvgj4fly.jpg", "https://res.cloudinary.com/rilfrzt6/image/upload/v1793137641/kahwa_br/ailqxoph34oxdpqf2asf.jpg"]) { n++;
+              const m = await fetch(u); if (!m.ok) { out["fetch" + n] = m.status; continue; } // a failed image fetch is never uploaded as a "JPEG"
+              const up = await fetch(`https://shapelessai.com/api/studio/attachments/albumtest-${Date.now().toString(36)}-${keys.length}.jpg`, { method: "PUT", headers: { ...A, "content-type": "image/jpeg" }, body: await m.arrayBuffer(), signal: T(60000) });
+              const j = await up.json().catch(() => ({})); const mk = j?.attachment?.mediaKey; out["upload" + n] = mk ? up.status : "no-mediaKey:" + up.status; if (mk) keys.push(mk); }
+            if (!keys.length) out.create = "skipped:no-media"; // no valid upload: never create a post with null media keys
+            else { const r = await fetch("https://shapelessai.com/api/posts", { method: "POST", headers: { ...A, "content-type": "application/json" }, signal: T(30000), body: JSON.stringify({ connectionId: env.SHAPELESS_CONN || "1bdd42a2-94c7-495d-879f-1d15d4355de8", postText: "اختبار ألبوم غير منشور (2027) يلغى فورا", mediaKeys: keys, scheduledAt: new Date(Date.UTC(2027, 5, 1, 10)).toISOString() }) });
             const d = await r.json().catch(() => ({})); out.create = r.status; out.status = d.status; out.media = (d.mediaKeys || d.media || d.attachments || []).length; out.raw = JSON.stringify(d).slice(0, 400);
-            if (d.id) { const x = await fetch("https://shapelessai.com/api/posts/" + d.id, { method: "DELETE", headers: A, signal: T(15000) }); out.cancel = x.status; }
+            if (d.id) { const x = await fetch("https://shapelessai.com/api/posts/" + d.id, { method: "DELETE", headers: A, signal: T(15000) }); out.cancel = x.status; } }
           } catch (e) { out.err = String(e).slice(0, 200); }
           return Response.json(out);
         }
