@@ -1731,12 +1731,12 @@ async function zernioFind(api, H, text, why) { // -> {ok, pid, why}; found & not
   const fb = (p) => (p?.platforms || []).find((x) => x.platform === "facebook") || {};
   for (let i = 0; i < 2; i++) {
     try {
-      const r = await fetch(`${api}?limit=10`, { headers: H, signal: AbortSignal.timeout(12000) });
+      const r = await fetch(`${api}?limit=50`, { headers: H, signal: AbortSignal.timeout(12000) }); // 50 covers a 15-min window of busy traffic; 10 did not (11th+ post invisible -> false "not created" -> duplicate)
       if (!r.ok) throw new Error("list " + r.status);
       const L = (await r.json())?.posts || [];
       const hit = L.find((p) => String(p.content || "").trim() === String(text).trim() && Date.now() - Date.parse(p.createdAt || 0) < 900e3);
       if (hit) { const st = fb(hit).status || hit.status; return st === "failed" || st === "cancelled" ? { ok: false, pid: hit._id, why: why + " | found " + st } : { ok: true, pid: hit._id, why: "found after error (" + st + ")" }; }
-    } catch (e) { return { ok: true, pid: null, why: "assumed (no response, lookup failed): " + why }; }
+    } catch (e) { if (!i) { await new Promise((res) => setTimeout(res, 6000)); continue; } return { ok: true, pid: null, why: "assumed (no response, lookup failed): " + why }; } // retry once on lookup failure; assume published only after BOTH attempts fail
     if (!i) await new Promise((res) => setTimeout(res, 6000));
   }
   return { ok: false, pid: null, why: why + " | not created" };
@@ -1746,7 +1746,9 @@ async function zernioPost(env, text, image = "", video = "", fbType = "post") {
   if (await env.STATE.get("zskip")) return false; // 429 cooldown
   const day = "zday:" + new Date().toISOString().slice(0, 10);
   const n = parseInt((await env.STATE.get(day)) || "0");
-  if (n >= parseInt(env.ZERNIO_DAILY || "95")) return false;
+  if (!Number.isFinite(n)) return false; // corrupt zday: counter fails closed (never bypass the cap, never persist "NaN")
+  const zLim = parseInt(env.ZERNIO_DAILY || "95");
+  if (n >= (Number.isFinite(zLim) ? zLim : 95)) return false; // corrupt ZERNIO_DAILY falls back to the 95 default, never disables the cap
   const media = video || image;
   if (fbType === "story" && !media) return false;
   const ent = { platform: "facebook", accountId: env.ZERNIO_ACCOUNT || "6adfe7ed36dd6c3b8548414a" };
@@ -1764,8 +1766,8 @@ async function zernioPost(env, text, image = "", video = "", fbType = "post") {
     pid = d?.post?._id;
     let st = fb(d?.post).status, err = fb(d?.post).errorMessage;
     if (r.status === 409 && d?.details?.existingPostId) { // same content already sent within 24h: success only if that one is published
-      const r2 = await fetch(`${api}/${d.details.existingPostId}`, { headers: H, signal: AbortSignal.timeout(10000) });
-      st = fb((await r2.json().catch(() => ({})))?.post).status; ok = st === "published"; why = "409 dup " + st;
+      let st2; try { const r2 = await fetch(`${api}/${d.details.existingPostId}`, { headers: H, signal: AbortSignal.timeout(10000) }); st2 = fb((await r2.json().catch(() => ({})))?.post).status; } catch { st2 = undefined; }
+      st = st2; ok = st === "published" || st === undefined; why = "409 dup " + (st || "unconfirmed"); // 409 = Zernio already holds it: unconfirmable status fails safe toward assumed published
     } else if (r.status === 429) {
       const ra = Math.max(60, Math.min(3600, parseInt(r.headers.get("retry-after") || "300") || 300));
       await env.STATE.put("zskip", "429", { expirationTtl: ra }); why = "429 " + JSON.stringify(d).slice(0, 250);
@@ -1781,7 +1783,9 @@ async function zernioPost(env, text, image = "", video = "", fbType = "post") {
       else { // still pending: cancel so Make does not double-post; a published post cannot be deleted (400) -> it went out
         const r3 = await fetch(`${api}/${pid}`, { method: "DELETE", headers: H, signal: AbortSignal.timeout(10000) }).catch(() => null);
         const t3 = r3 ? await r3.text().catch(() => "") : "";
-        if (r3 && r3.status === 400 && /publish/i.test(t3)) ok = true; else why = `timeout status ${st}; delete ${r3 && r3.status}`;
+        if (r3 && r3.status === 400 && /publish/i.test(t3)) ok = true;
+        else if (!r3 || !r3.ok) { ok = true; why = `timeout status ${st}; delete unconfirmed ${r3 ? r3.status : "failed"} (assumed published)`; } // cancel outcome unknown: the post may still go out -> assumed, to avoid duplicates
+        else why = `timeout status ${st}; delete ${r3.status}`;
       }
     }
   } catch (e) { why = String(e).slice(0, 300);
@@ -1813,12 +1817,13 @@ async function claimOnce(env, key, ttl = 43200, v = "1") {
   if (!CLAIM_CRIT) return false;
   CLAIM_MEM.set(key, exp); return true;
 }
-async function unclaim(env, key) { try { const r = await quotaDO(env, { op: "kc_del", k: key }); if (r && r.ok) return; } catch {} try { await env.STATE.delete(key); } catch {} }
+async function unclaim(env, key) { try { await quotaDO(env, { op: "kc_del", k: key }); } catch {} try { const raw = (env.STATE && env.STATE.raw) || env.STATE; if (raw) await raw.delete(key); } catch {} CLAIM_MEM.delete(key); try { await env.STATE.delete(key); } catch {} } // release in EVERY store the claim may live in: kc_del always ok:true, so the DO alone never clears a raw-KV claim (DO-down claim -> DO-up unclaim -> DO-down retry)
 function evKey(kind, ar, day = new Date().toISOString().slice(0, 10)) { // same match event -> same key, whatever bot/wording ("هدددف" vs "هدف! X يسجل")
   const L = String(ar || "").split("\n"), first = (L[0] || "").replace(/[^\p{L}\p{N}:\s]/gu, "").replace(/\s+/g, " ").trim();
   const sc = L.filter((l) => l.trim().startsWith("🔸")).map((l) => l.replace(/🔸/g, "").replace(/\s+/g, " ").trim()).sort();
   if (kind === "ko") { const m = first.match(/انطلاق المباراة:?\s*(.+?)\s+ضد\s+(.+)$/); return "ko|" + day + "|" + (m ? [m[1].trim(), m[2].trim()].sort().join("|") : first); }
-  if ((kind === "goal" || kind === "ft" || kind === "ht" || kind === "var") && sc.length >= 2) return kind + "|" + day + "|" + sc.join("|");
+  if (kind === "var" && sc.length >= 2) return "var|" + day + "|" + first + "|" + sc.join("|"); // VAR: scoreline alone collides across interventions; the first line carries the minute ("... في الدقيقة 67")
+  if ((kind === "goal" || kind === "ft" || kind === "ht") && sc.length >= 2) return kind + "|" + day + "|" + sc.join("|");
   return kind + "|" + day + "|" + first;
 }
 let LAST_VIA = ""; // provider that published the last bufferPost() (for /bulletin "via")
@@ -1831,7 +1836,7 @@ async function bufferPost(env, text, image = "", video = "", fbType = "post", op
   const pubK = env.PUB_DEDUPE === "false" ? "" : "pub:" + (await sha16([fbType, TAGS_V2_ON ? tgSplit(text)[0] : text, image, video].join("|"))); // hashtag v2: body only
   if (pubK && !(await claimOnce(env, pubK, 43200))) { await guardLog(env, "dup_publish", text, [fbType]); return "dup_block"; } // truthy: callers never fall back to Make
   const g = await publishGate(env, fbType, text.slice(0, 80)); // daily quota gate (story/reel)
-  if (!g.type) return "quota_skip"; // story quota full: skip silently (truthy so callers do not fall back)
+  if (!g.type) { if (pubK) await unclaim(env, pubK); return "quota_skip"; } // story quota full: skip silently (truthy so callers do not fall back) — but release the pub: claim first: nothing went out, a later retry must not read it as a duplicate
   fbType = g.type;
   let chain = fbType === "story"
     ? [["zernio", zernioPost], ["buffer", bufferPost0]]
@@ -1931,7 +1936,7 @@ async function shapelessPost(env, text, image = "", video = "", fbType = "post")
   } catch (e) {
     why = why || String(e).slice(0, 300);
     if (counted && /timeout|abort/i.test(why)) { // the create call itself timed out: look for it before handing over (avoid a duplicate)
-      try { const L = await (await fetch(`${base}/posts?limit=5`, { headers: A, signal: AbortSignal.timeout(10000) })).json(); const hit = (L?.posts || []).find((p) => (p.postText || p.text || "").slice(0, 60) === text.slice(0, 60) && Date.now() - Date.parse(p.createdAt || p.publishedAt || 0) < 600e3); if (hit && hit.status !== "failed") { ok = true; pid = hit.id; why = "found after timeout " + hit.status; } } catch {}
+      try { const L = await (await fetch(`${base}/posts?limit=5`, { headers: A, signal: AbortSignal.timeout(10000) })).json(); const hit = (L?.posts || []).find((p) => String(p.postText || p.text || "").trim() === String(text).trim() && Date.now() - Date.parse(p.createdAt || p.publishedAt || 0) < 600e3); if (hit && hit.status !== "failed") { ok = true; pid = hit.id; why = "found after timeout " + hit.status; } } catch {} // full-text match: a 60-char prefix collides across same-match goal posts
     }
   }
   if (counted) await env.STATE.put(dayK, String(n + 1), { expirationTtl: 172800 });
