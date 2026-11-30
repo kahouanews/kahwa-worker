@@ -2650,18 +2650,21 @@ async function resolveCheap(txt, env) {
 }
 const xl = (L, txt, size, col, g, x, y, fo = "", tr2 = "") => txt && L.push(`l_text:CairoBold.ttf_${size}${fo}:${cenc(guardText(txt, true).text)},co_rgb:${col}${tr2}/fl_layer_apply,g_${g},x_${x},y_${y}`);
 // Cloudinary rejects URLs over ~6.1K chars: chain long layer lists by uploading intermediate images (unsigned preset kahwa_br, folder kahwa_br)
-async function xurlBig(type, L) {
+async function xurlBig(type, L, env = null) {
   const one = xurl(type, L); if (one.length < 5800) return one;
   let h = 0; for (const c of L.join("/")) h = (h * 31 + c.charCodeAt(0)) >>> 0;
   let base = `kahwa_${type}`, i = 0, part = 0;
   while (i < L.length) {
     const chunk = []; let len = 120;
     while (i < L.length && len + L[i].length < 5600) { len += L[i].length + 1; chunk.push(L[i++]); }
+    if (!chunk.length) { if (env) await guardLog(env, "xurl_layer_oversized", `layer ${L[i].length} chars exceeds the 5600 chunk budget, dropped`, [type]); i++; if (i >= L.length) return `https://res.cloudinary.com/rilfrzt6/image/upload/q_86/${base}.jpg`; continue; } // one layer alone exceeds the budget: drop it so the loop always advances (was: infinite loop, tick hangs)
     const url = `https://res.cloudinary.com/rilfrzt6/image/upload/${chunk.join("/")}/q_86/${base}.jpg`;
     if (i >= L.length) return url;
     const id = `${type}_${h.toString(36)}_${++part}`, fd = new FormData();
     fd.append("upload_preset", "kahwa_br"); fd.append("public_id", id); fd.append("file", url);
-    try { await fetch("https://api.cloudinary.com/v1_1/rilfrzt6/image/upload", { method: "POST", body: fd }); } catch {}
+    let upOk = false;
+    try { const r = await fetch("https://api.cloudinary.com/v1_1/rilfrzt6/image/upload", { method: "POST", body: fd }); upOk = r.ok; if (!upOk && env) await guardLog(env, "xurl_upload_" + r.status, id, [type]); } catch { if (env) await guardLog(env, "xurl_upload_fail", id, [type]); }
+    if (!upOk) return url; // intermediate upload failed: chaining onto `kahwa_br/${id}` would point at an image that was never created — return this chunk's URL instead (all layers so far, on the last good base)
     base = `kahwa_br/${id}`;
   }
 }
@@ -2671,14 +2674,19 @@ async function send2(env, kind, message, dry, out, image = "") {
   if (isBanned(message)) return;
   if (!threeClockOk(message)) { await guardLog(env, "three_clock_missing", message, [kind]); if (!dry) return; } // user rule: every time = الجزائر | غرينتش | السعودية
   if (!dry && !(await dayCap(env, CAP_EXEMPT))) return;
-  out.push({ kind, message, image });
+  const rec = { kind, message, image }; out.push(rec);
+  const unclaimRec = () => { if (out[out.length - 1] === rec) out.pop(); }; // a refused post must not be recorded as posted (cxPublish detects refusal via out.length)
   if (dry || env.ENABLED2 !== "true" || !env.MAKE_WEBHOOK2) return;
   { const bp = await bufferPost(env, message, image); if (bp) { if (bp !== true) await capUndo(env); else if (fpIsNU(kind)) fpNote(kind, message.split("\n")[0], { sub: FP_SUB, lg: FP_SUB.split(":")[1] || "" }); return; } }
-  const mon = "count2:" + new Date().toISOString().slice(0, 7), c = parseInt((await env.STATE.get(mon)) || "0");
-  if (c >= parseInt(env.MONTHLY_CAP2 || "450")) { await capUndo(env); return; }
+  const mon = "count2:" + new Date().toISOString().slice(0, 7), rawMon = (await env.STATE.get(mon)) || "0", cRaw = parseInt(rawMon), capRaw = parseInt(env.MONTHLY_CAP2 || "450");
+  const c = Number.isFinite(cRaw) ? cRaw : 0, cap = Number.isFinite(capRaw) ? capRaw : 450;
+  if (c !== cRaw || cap !== capRaw) await guardLog(env, "monthly_cap_nan", `count2=${rawMon} cap2=${env.MONTHLY_CAP2}`, [kind]); // corrupt counter/cap: repair to 0/450 instead of silently bypassing the monthly cap
+  if (c >= cap) { await capUndo(env); unclaimRec(); return; }
   await env.STATE.put(mon, String(c + 1), { expirationTtl: 3456000 });
   if (fpIsNU(kind)) fpNote(kind, message.split("\n")[0], { sub: FP_SUB, lg: FP_SUB.split(":")[1] || "", via: "make" });
-  await fetch(image && env.MAKE_WEBHOOK3 ? env.MAKE_WEBHOOK3 : env.MAKE_WEBHOOK2, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ message, link: "", image }) });
+  let res = null;
+  try { res = await fetch(image && env.MAKE_WEBHOOK3 ? env.MAKE_WEBHOOK3 : env.MAKE_WEBHOOK2, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ message, link: "", image }) }); } catch { await guardLog(env, "make_fetch_fail", message, [kind]); }
+  if (!res || !res.ok) { if (res) await guardLog(env, "make_http_" + res.status, message, [kind]); await capUndo(env); unclaimRec(); return; } // Make 500 / down: nothing went out — refund the daily-cap slot, do not record the post, do not throw into the caller's loop
 }
 
 
@@ -2764,7 +2772,6 @@ async function cupRun__0(env, dry = false, only = null) {
   for (const C of list) for (const day of days) { BAN_UAE_NT = uaeOk(env, C.k);
     const ev = await cupDay(env, C.k, day); if (ev.fmDead) out.push({ lg: C.k, day, skip: "cupday null" }); if (!ev.length) continue;
     const ko = ev.filter((e) => e.win);
-    const anyPop = ev.some((e) => popular(e.home) || popular(e.away));
     // 1) one post per decided tie with a popular team
     for (const e of ko) {
       const W = e.win === "h" ? e.home : e.away, L = e.win === "h" ? e.away : e.home, wid = e.win === "h" ? e.hid : e.aid;
@@ -2790,27 +2797,12 @@ async function cupRun__0(env, dry = false, only = null) {
       const job = { C: { k: C.k, ar: C.ar, logo: C.logo || CX_LOGO[C.k] || "cup", nx: C.nx || "" }, e, W, L, wid, rAr, fin, rnd, howC, nx, msg, t: Date.now() };
       if (dry || env.CUPS_X === "false") await cxCupJob(env, job, dry, out); // previews (and CUPS_X=false) render inline
       else { // live: queue the card; the cups slot (fresh invocation, own 50-subrequest budget) renders and publishes it within 15 min
-        const Q = JSON.parse((await env.STATE.get("cxq")) || "[]"); Q.push(job); await env.STATE.put("cxq", JSON.stringify(Q.slice(-20)), { expirationTtl: 86400 });
+        let Q = []; try { const qv = JSON.parse((await env.STATE.get("cxq")) || "[]"); if (Array.isArray(qv)) Q = qv; else await guardLog(env, "cxq_not_array", "cxq reset to []", ["cup"]); } catch { await guardLog(env, "cxq_corrupt", "cxq reset to []", ["cup"]); } // corrupt cxq must not abort the whole cup run (dedupe mark below must still be reached)
+        Q.push(job); await env.STATE.put("cxq", JSON.stringify(Q.slice(-20)), { expirationTtl: 86400 });
         out.push({ kind: "queued", lg: C.k, id: e.id });
       }
       posted = true;
       if (!dry) { await env.STATE.put(qk, "1", { expirationTtl: 2592000 }); await env.STATE.put(qk2, "1", { expirationTtl: 2592000 }); }
-    }
-    // 2) cup map: once all of the day's matches are over, list every decided tie of the day
-    if (false && ko.length >= 2 && anyPop && ev.every((e) => e.st === "post")) { // replaced by bracketRun (once per completed round)
-      const mk = `cm:${C.k}:${day}`; if (!dry && (await env.STATE.get(mk))) continue;
-      const rows = ko.slice(0, 18).map((e) => { const W = e.win === "h" ? e.home : e.away, L = e.win === "h" ? e.away : e.home;
-        const sc = e.pens ? `ت.ج ${e.pens}` : e.ag ? `${e.agg} خ.د` : e.agg ? e.agg : `${Math.max(+e.hs, +e.as)}-${Math.min(+e.hs, +e.as)}`;
-        return { t: `✅ ${tr(W)} ✖️ ${tr(L)} (${sc})`, i: `${tr(W)}  (${sc})  ${tr(L)}` }; });
-      const rnd = roundAr(ko[0].slug);
-      const msg = await resolveCheap(`🗺️ خريطة ${C.ar}${rnd ? " - " + rnd : ""}\nالمتأهلون:\n\n${rows.map((r) => r.t).join("\n")}\n\n#[[${C.ar}]] ${TAIL}`, env);
-      const it = (await resolveCheap(rows.map((r) => r.i).join("\n"), env)).split("\n");
-      const ttl = `خريطة ${C.ar}${rnd ? " - " + rnd : ""}`; const IL = []; xl(IL, ttl, csz(ttl, 1500, 40), "FFFFFF", "north", 0, 212);
-      const cols = it.length > 9 ? 2 : 1, per = Math.ceil(it.length / cols), fs = cols > 1 ? 26 : 36;
-      for (let c = 0; c < cols; c++) xl(IL, it.slice(c * per, (c + 1) * per).join("\n"), fs, "FFFFFF", "north_east", cols > 1 ? 70 + c * 500 : 110, 300, `_left_line_spacing_${cols > 1 ? 8 : 6}`);
-      xl(IL, "المتأهل على اليمين", 26, "FFD400", "south", 0, 120);
-      await send2(env, "cupmap", msg, dry, out, await xurlBig("qual", IL));
-      if (!dry) await env.STATE.put(mk, "1", { expirationTtl: 2592000 });
     }
   }
   return out;
@@ -2823,13 +2815,39 @@ const BR_SLOTS = {"r16_L0a": [63, 262, 114, 135], "r16_L0b": [63, 298, 114, 135]
 const BR_W = { r16: 185, qf: 165, sf: 125, f: 210, champ: 210 };
 const BR_PAGES = { "uefa.champions": "UEFA Champions League knockout phase", "uefa.europa": "UEFA Europa League knockout phase",
   "uefa.europa.conf": "UEFA Conference League knockout phase", "caf.champions": "CAF Champions League knockout stage", "caf.confed": "CAF Confederation Cup knockout stage", "ita.coppa_italia": "Coppa Italia" };
+// FIFA trigram ({{fb|XXX}}) -> English name, CAF + AFC national teams. RoundN brackets use codes, not names; unknown codes fall back to the code itself.
+const FB3 = { ALG: "Algeria", ANG: "Angola", BEN: "Benin", BFA: "Burkina Faso", BDI: "Burundi", CMR: "Cameroon", CPV: "Cape Verde", CTA: "Central African Republic", COM: "Comoros", CGO: "Congo", COD: "DR Congo", DRC: "DR Congo", DJI: "Djibouti", EGY: "Egypt", EQG: "Equatorial Guinea", ERI: "Eritrea", SWZ: "Eswatini", ETH: "Ethiopia", GAB: "Gabon", GAM: "Gambia", GHA: "Ghana", GUI: "Guinea", GNB: "Guinea-Bissau", CIV: "Ivory Coast", KEN: "Kenya", LBR: "Liberia", LBY: "Libya", MAD: "Madagascar", MWI: "Malawi", MLI: "Mali", MTN: "Mauritania", MRI: "Mauritius", MAR: "Morocco", MOZ: "Mozambique", NAM: "Namibia", NIG: "Niger", NER: "Niger", NGA: "Nigeria", RWA: "Rwanda", STP: "Sao Tome and Principe", SEN: "Senegal", SEY: "Seychelles", SLE: "Sierra Leone", SOM: "Somalia", RSA: "South Africa", SSD: "South Sudan", SDN: "Sudan", TAN: "Tanzania", TOG: "Togo", TUN: "Tunisia", UGA: "Uganda", ZAM: "Zambia", ZIM: "Zimbabwe", CHA: "Chad", LES: "Lesotho", BOT: "Botswana",
+  AFG: "Afghanistan", AUS: "Australia", BHR: "Bahrain", BAN: "Bangladesh", BHU: "Bhutan", BRU: "Brunei", CAM: "Cambodia", CHN: "China", TPE: "Chinese Taipei", GUM: "Guam", HKG: "Hong Kong", IND: "India", IDN: "Indonesia", INA: "Indonesia", IRN: "Iran", IRQ: "Iraq", JPN: "Japan", JOR: "Jordan", KOR: "South Korea", PRK: "North Korea", KUW: "Kuwait", KGZ: "Kyrgyzstan", LAO: "Laos", LBN: "Lebanon", MAC: "Macau", MAS: "Malaysia", MDV: "Maldives", MNG: "Mongolia", MYA: "Myanmar", NEP: "Nepal", OMA: "Oman", PAK: "Pakistan", PLE: "Palestine", PHI: "Philippines", QAT: "Qatar", KSA: "Saudi Arabia", SIN: "Singapore", SRI: "Sri Lanka", SYR: "Syria", TJK: "Tajikistan", THA: "Thailand", TLS: "Timor-Leste", TKM: "Turkmenistan", UAE: "United Arab Emirates", UZB: "Uzbekistan", VIE: "Vietnam", YEM: "Yemen" };
+// RoundN brackets ({{#invoke:RoundN|N16 ...}}): positional rows "|date – stadium |{{fb|XXX}}|score|{{fb|YYY}}|score", R16 (8) + QF (4) + SF (2) + F (1) [+ 3rd-place row]. Returns the same [side, side] rows as parseBracket; the 3rd-place row is dropped (no bracket slot, never posted). Winners are derived from the scores (shootout in parens decides); unplayed/unknown teams stay as empty names so round alignment never shifts.
+function parseRoundN(w) {
+  const m = w.match(/\{\{#invoke:RoundN\|N(\d+)/i); if (!m) return null;
+  const i = m.index; let depth = 0, j = i;
+  for (; j < w.length; j++) { if (w.startsWith("{{", j)) { depth++; j++; } else if (w.startsWith("}}", j)) { depth--; j++; if (!depth) break; } }
+  if (depth) return null;
+  const t = w.slice(i, j + 1).replace(/<!--[\s\S]*?-->/g, "");
+  const rows = [];
+  for (const line of t.split("\n")) {
+    if ((line.match(/\{\{\s*fb(?:-rt)?\s*\|/gi) || []).length < 2) continue;
+    // protect the "|" inside {{fb|XXX}} (and strip [[..|..]] links) so the field split below does not break the template
+    const f = line.replace(/\[\[[^\]]*\]\]/g, "").replace(/\{\{\s*(?:pso|aet)\s*\}\}/gi, "").replace(/\{\{\s*fb(?:-rt)?\s*\|\s*([A-Za-z]{3})\s*[^}]*\}\}/gi, (_, c) => `@@FB${c.toUpperCase()}@@`).split("|").map((x) => x.trim());
+    const code = (cell) => { const c = (cell || "").match(/@@FB([A-Z]{3})@@/); return c ? c[1] : ""; };
+    const c1 = code(f[2]), c2 = code(f[4]);
+    const sc = (s) => { const mm = (s || "").trim().match(/^(\d+)\s*(?:\(\s*(\d+)\s*\))?\s*$/); return mm ? { g: +mm[1], p: mm[2] == null ? null : +mm[2], s: (s || "").trim().replace(/\s+/g, " ") } : { g: null, p: null, s: (s || "").trim() }; };
+    const s1 = sc(f[3]), s2 = sc(f[5]);
+    const win = (a, b) => (a.p != null && b.p != null ? a.p > b.p : a.g != null && b.g != null ? a.g > b.g : false);
+    rows.push([{ t: c1 ? (FB3[c1] || c1) : "", w: win(s1, s2), s: s1.s }, { t: c2 ? (FB3[c2] || c2) : "", w: win(s2, s1), s: s2.s }]);
+  }
+  if (!rows.length) return null;
+  if (/3rdplace\s*=\s*yes/i.test(t) && rows.length % 2 === 0) rows.pop();
+  return rows;
+}
 function parseBracket(w) {
-  const i = w.search(/\{\{\s*\d+TeamBracket/); if (i < 0) return null;
+  const i = w.search(/\{\{\s*\d+TeamBracket/); if (i < 0) return parseRoundN(w); // no NTeamBracket: AFCON / Asian Cup use {{#invoke:RoundN|N16 ...}}
   let depth = 0, j = i; for (; j < w.length; j++) { if (w.startsWith("{{", j)) { depth++; j++; } else if (w.startsWith("}}", j)) { depth--; j++; if (!depth) break; } }
   const t = w.slice(i, j + 1).replace(/<!--[\s\S]*?-->/g, "");
   if (/\|\s*RD\d+-team\d+\s*=/.test(t)) { // named-parameter style (e.g. 8TeamBracket-2Leg)
     const clean = (v) => { v = v || ""; for (let k = 0; k < 4; k++) v = v.replace(/\{\{\s*nowrap\s*\|((?:[^{}]|\{\{[^{}]*\}\})*)\}\}/gi, "$1"); return v.replace(/\{\{[^{}]*\}\}/g, "").replace(/\[\[[^\]|]*\|([^\]]*)\]\]/g, "$1").replace(/\[\[([^\]]*)\]\]/g, "$1").replace(/<[^>]+>/g, "").trim(); };
-    const P = {}; for (const m of t.matchAll(/^\s*\|\s*(RD\d+-(?:team|score)[\w-]*)\s*=\s*(.*)$/gm)) P[m[1]] = m[2];
+    const P = {}; for (const m of t.matchAll(/^[ \t]*\|[ \t]*(RD\d+-(?:team|score)[\w-]*)[ \t]*=[ \t]*(.*)$/gm)) P[m[1]] = m[2]; // [ \t] (not \s): \s swallows the newline, so an empty value captured the whole next line as the score/team
     const out = [];
     for (let r = 1; P[`RD${r}-team1`] !== undefined || P[`RD${r}-team01`] !== undefined; r++)
       for (let k = 1; ; k += 2) {
@@ -2893,9 +2911,9 @@ async function bracketRun__0(env, dry = false, only = null, y0f = null) {
     const txt = [block("ثمن النهائي", R.r16), block("ربع النهائي", R.qf), block("نصف النهائي", R.sf), block("النهائي", [R.f])].filter(Boolean).join("\n\n");
     const head = champ ? `🏆 ${tr(champ.t)} بطل ${C.ar}` : `🗺️ خريطة ${C.ar} بعد نهاية ${RN[lastR]}`;
     const msg = await resolveCheap(`${head}\n\n${txt}\n\n#[[${C.ar}]] ${TAIL}`, env);
-    const bimg = await xurlBig(n >= 15 ? "bracket" : "bracket8", IL);
-    await cxPublish(env, "bracket", msg, bimg, dry ? "" : "@card", dry, out, { lg: C.k }); // 9:16 made only if the story plan accepts it
-    if (!dry) await env.STATE.put(sk, sig, { expirationTtl: 31536000 });
+    const bimg = await xurlBig(n >= 15 ? "bracket" : "bracket8", IL, env);
+    const pubOk = await cxPublish(env, "bracket", msg, bimg, dry ? "" : "@card", dry, out, { lg: C.k }); // 9:16 made only if the story plan accepts it
+    if (!dry && pubOk) await env.STATE.put(sk, sig, { expirationTtl: 31536000 }); // record the round only if it actually went out (a cap-refused round retries next tick; the champion map must not be lost)
   }
   return out;
 }
@@ -4751,7 +4769,7 @@ async function fpReport(env) {
 }
 
 export const setReach = (v) => { REACH_ON = !!v; };
-export { tgNorm, tgChoose, tgRetag, tgSplit, tgIndex, tagsValidate, tagsSelftest, tagsLoad, tagsRoute, tagsState, tagsReset, tagsSet, TAGS_SEED, TG_LATIN_ALLOW, kvbReset, hasBait, reachClean, kvFlush, kvCacheClear, KV_LIMITS, KV_GW_RESERVE, CAF_LG, CAF_LG_NAMES, CAF_LOGO_KEYS, CAF_OFFICIAL, cafEmbL, cafMarkL, cafLayerId, cxLogoL, xl, xurlBig, csz, isTopTeam, isTopMatch, isPopTeam, topLine, popular, leagueAr, capUndo, fpPlan, fpMegaFrom, fpFlush, fpNote, fpDaily, fpReport, fpQuiet, fpAlign, fpIsNU, FP, TOP_RE, send2, publishAlbum, albDrain, albQueue, holdUntil, capAllowed, dayCap, threeClockOk, luKey, t2RoundAlbum, scorersCapture, dzHM, asList, crestFor, crestMatch, crestList, crestTsdb, cardCrests, crestLayers, NAT_ISO, sha16, claimOnce, unclaim, evKey, zernioFind, ytRun, fixturesRun, lineupRun, standingsRun, onThisDayRun, spHandle, spDecide, spFresh, postStory, storyDrain, ftStar, playerPk, ppLayers, portraitFor, getLastSc, SP, spDO, isBanned, uaeOk, uaeLive, wrapState, kcHandle, kvUsage, KV_ONLY, _setBanUae, run, bufferPost, bufferPost0, zernioPost, woopPost, shapelessPost, hermosoPost, classifyFbErr, pubHealth, cxSetBudget, cxTsdbCrest, cupsTick, cxActive, cxGroupTick, cxRoundTick, cxFinalTick, cxFinalPost, cxRoundTies, cxMatchCard, cxMatchLayers, cxStandings, cxCards, cxGroupLayers, cxChain, cxNames, cxWikiBoxes, cxClinched, cxCrestPrep, cxPrep, cxComps, CX_GROUPS, CX_ROUNDS, CX_FINALS, CUPS_WIN, bracketRun, cupDay, cupRun, cupNote, cupSide, roundAr, table2Tick, t2Form, t2Standings, t2Layers, t2Render, t2Caption, T2_COMPS, teamKey, teamQual, playerKey, toArabic, resolve, resolveCheap, cardUrl, scorersBlock, espnScorersFallback, parseScore, tr, pl, teamLookup, playerLookup, guardText, guardImageUrl, translitName, phonOK, resolveNames, tagify, bigTeam, coachOf, groupedLines, POSRANK, POSGRP_AR, koDtLine, espnStatsFor, statsCardUrl, fifaRankingFetch, fifaRankingFetchFifa, fifaRankingFetchWiki, fifaIsoDate, fotmobReferee, refereeLine, rankingCardUrl, rankingCaption, rankingTick, rankingSeed, fifaRowAr, fifaDateStr, kickoffTick, koDecide, koGatePass, koCaption, koFetchDay, koKey, koPublish };
+export { tgNorm, tgChoose, tgRetag, tgSplit, tgIndex, tagsValidate, tagsSelftest, tagsLoad, tagsRoute, tagsState, tagsReset, tagsSet, TAGS_SEED, TG_LATIN_ALLOW, kvbReset, hasBait, reachClean, kvFlush, kvCacheClear, KV_LIMITS, KV_GW_RESERVE, CAF_LG, CAF_LG_NAMES, CAF_LOGO_KEYS, CAF_OFFICIAL, cafEmbL, cafMarkL, cafLayerId, cxLogoL, xl, xurlBig, csz, isTopTeam, isTopMatch, isPopTeam, topLine, popular, leagueAr, capUndo, fpPlan, fpMegaFrom, fpFlush, fpNote, fpDaily, fpReport, fpQuiet, fpAlign, fpIsNU, FP, TOP_RE, send2, publishAlbum, albDrain, albQueue, holdUntil, capAllowed, dayCap, threeClockOk, luKey, t2RoundAlbum, scorersCapture, dzHM, asList, crestFor, crestMatch, crestList, crestTsdb, cardCrests, crestLayers, NAT_ISO, sha16, claimOnce, unclaim, evKey, zernioFind, ytRun, fixturesRun, lineupRun, standingsRun, onThisDayRun, spHandle, spDecide, spFresh, postStory, storyDrain, ftStar, playerPk, ppLayers, portraitFor, getLastSc, SP, spDO, isBanned, uaeOk, uaeLive, wrapState, kcHandle, kvUsage, KV_ONLY, _setBanUae, run, bufferPost, bufferPost0, zernioPost, woopPost, shapelessPost, hermosoPost, classifyFbErr, pubHealth, cxSetBudget, cxTsdbCrest, cupsTick, cxActive, cxGroupTick, cxRoundTick, cxFinalTick, cxFinalPost, cxRoundTies, cxMatchCard, cxMatchLayers, cxStandings, cxCards, cxGroupLayers, cxChain, cxNames, cxWikiBoxes, cxClinched, cxCrestPrep, cxPrep, cxComps, CX_GROUPS, CX_ROUNDS, CX_FINALS, CUPS_WIN, parseBracket, bracketRun, cupDay, cupRun, cupNote, cupSide, roundAr, table2Tick, t2Form, t2Standings, t2Layers, t2Render, t2Caption, T2_COMPS, teamKey, teamQual, playerKey, toArabic, resolve, resolveCheap, cardUrl, scorersBlock, espnScorersFallback, parseScore, tr, pl, teamLookup, playerLookup, guardText, guardImageUrl, translitName, phonOK, resolveNames, tagify, bigTeam, coachOf, groupedLines, POSRANK, POSGRP_AR, koDtLine, espnStatsFor, statsCardUrl, fifaRankingFetch, fifaRankingFetchFifa, fifaRankingFetchWiki, fifaIsoDate, fotmobReferee, refereeLine, rankingCardUrl, rankingCaption, rankingTick, rankingSeed, fifaRowAr, fifaDateStr, kickoffTick, koDecide, koGatePass, koCaption, koFetchDay, koKey, koPublish };
 export const getCard = () => CARD;
 export const setClaimCrit = (v) => { CLAIM_CRIT = !!v; };
 export const getKvLvl = () => KV_LVL;
