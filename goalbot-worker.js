@@ -2963,9 +2963,9 @@ async function fotmobReferee(env, home, away, dateYmd) { // -> {name, country, c
   if (!hk || !ak) return null;
   const key = `ref:${hk}::${ak}:${dateYmd}`;
   try { const c = await env.STATE.get(key); if (c) { const j = JSON.parse(c); return j && j.name ? j : null; } } catch {}
-  let ref = null;
-  try {
-    for (const d of [dateYmd, ymdShift(dateYmd, 1), ymdShift(dateYmd, -1)]) {
+  let ref = null, refErr = false; // wg32-F02: a transient FotMob failure must not abort the other dates nor be cached as a 48h miss
+  for (const d of [dateYmd, ymdShift(dateYmd, 1), ymdShift(dateYmd, -1)]) {
+    try {
       const j = await (await fetch(`https://www.fotmob.com/api/data/matches?date=${d}`, FMUA)).json();
       let mid = null;
       for (const lg of (j?.leagues || [])) { for (const m of (lg.matches || [])) { const mh = teamKey(m.home?.name || "").k, ma = teamKey(m.away?.name || "").k; if ((mh === hk && ma === ak) || (mh === ak && ma === hk)) { mid = m.id; break; } } if (mid) break; } // either orientation (a source may list home/away swapped)
@@ -2974,9 +2974,9 @@ async function fotmobReferee(env, home, away, dateYmd) { // -> {name, country, c
       const r = det?.content?.matchFacts?.infoBox?.Referee;
       if (r?.text) ref = { name: r.text, country: r.country || "", cc: r.countryCode || "" };
       break;
-    }
-  } catch {}
-  try { await env.STATE.put(key, JSON.stringify(ref || { miss: 1 }), { expirationTtl: 172800 }); } catch {}
+    } catch { refErr = true; }
+  }
+  if (ref || !refErr) { try { await env.STATE.put(key, JSON.stringify(ref || { miss: 1 }), { expirationTtl: 172800 }); } catch {} }
   return ref;
 }
 async function refereeLine(env, home, away, dateYmd) { // -> "⚽ الحكم: سيموني سوزا (إيطاليا)" | ""; fail-closed: omitted when the name cannot be rendered in Arabic
@@ -3018,11 +3018,11 @@ async function lineupRun(env, dry = false) {
       if (CAF_LG.has(L.k) && CAF_EMB_ON) IL.push(cafMarkL(CAF_LG_KEY[L.k], 88, "north_west", 378, 46)); // official competition logo between the KAHWA badge and the title
       CAP_EXEMPT = isTopMatch(e.home, e.away); const topLu = CAP_EXEMPT, n0 = out.length;
       CAP_TIER = topLu ? "B" : "D"; // second-tier lineups are the first thing dropped near the daily cap
-      await send2(env, "lineup", msg, dry, out, await xurlBig("lineup", IL));
-      CAP_EXEMPT = false; CAP_TIER = "";
-      if (!dry && topLu && out.length > n0) await env.STATE.put(luKey(ro[0].team, ro[1].team), "1", { expirationTtl: 6 * 3600 }); // -> its kickoff card is skipped
-      if (!dry && topLu && out.length > n0 && env.ENABLED2 === "true") { try { await postStory(env, { kind: "lineup", big: true, until: Date.parse(e.date) + 10 * 60000 }, msg.split("\n")[0], out[out.length - 1].image); } catch {} }
-      if (!dry) await env.STATE.put("lu:" + e.id, "1", { expirationTtl: 172800 });
+      let luPosted = false; // true only when send2 actually posted (out grew AND it returned normally)
+      try { await send2(env, "lineup", msg, dry, out, await xurlBig("lineup", IL)); luPosted = out.length > n0; } catch { if (out.length > n0) out.pop(); try { await guardLog(env, "lineup_send2_throw", msg, ["lineup"]); } catch {} } finally { CAP_EXEMPT = false; CAP_TIER = ""; } // wg32-F01: a throwing send2 must not leak CAP_EXEMPT/CAP_TIER into the next tick, nor kill the rest of the tick
+      if (!dry && topLu && luPosted) await env.STATE.put(luKey(ro[0].team, ro[1].team), "1", { expirationTtl: 6 * 3600 }); // -> its kickoff card is skipped
+      if (!dry && topLu && luPosted && env.ENABLED2 === "true") { try { await postStory(env, { kind: "lineup", big: true, until: Date.parse(e.date) + 10 * 60000 }, msg.split("\n")[0], out[out.length - 1].image); } catch {} }
+      if (!dry && luPosted) await env.STATE.put("lu:" + e.id, "1", { expirationTtl: 172800 }); // wg32-F03 + wg33-F02 (same defect): mark done only when the lineup actually posted, so a cap-dropped lineup is retried on later ticks
       if (dry) return out;
     }
   }
@@ -3101,7 +3101,7 @@ async function standingsRun(env, dry = false, force = false) {
     }
     if (!rows.length) continue;
     const medal = (i) => ["🥇", "🥈", "🥉"][i] || `${i + 1}.`;
-    const pts = (n) => (n >= 3 && n <= 10 ? `${n} نقاط` : `${n} نقطة`);
+    const pts = (n) => (n === 2 ? "نقطتان" : n >= 3 && n <= 10 ? `${n} نقاط` : `${n} نقطة`); // wg33-F03: dual for 2, as t2pts (L3158) and goalsAr already do
     const lines = rows.map((r, i) => `${medal(i)} ${tr(r.t)} - ${pts(r.p)}`);
     const rnd = Math.max(...rows.map((r) => r.g));
     const note = "";
@@ -3111,8 +3111,9 @@ async function standingsRun(env, dry = false, force = false) {
     const cols = it.length > 24 ? 3 : it.length > 10 ? 2 : 1, per = Math.ceil(it.length / cols), fs = Math.min(36, Math.floor(600 / per / 1.32));
     for (let c = 0; c < cols; c++) { const part = it.slice(c * per, (c + 1) * per).join("\n");
       xl(IL, part, cols === 3 ? 22 : cols > 1 ? Math.min(fs, 30) : fs, "FFFFFF", "north_east", cols === 3 ? 55 + c * 335 : cols > 1 ? 70 + c * 500 : 110, 290, `_left_line_spacing_${cols === 3 ? 4 : cols > 1 ? Math.round(fs * 0.25) : -2}`); }
+    const n0 = out.length;
     await send2(env, "standings", msg, dry, out, await xurlBig("table", IL));
-    if (!dry) await env.STATE.put(sk, "1", { expirationTtl: 604800 });
+    if (!dry && out.length > n0) await env.STATE.put(sk, "1", { expirationTtl: 604800 }); // wg33-F01: the st: marker means "posted", not "attempted" — a cap-dropped table must stay retryable
     try { await scorersCard(env, L, dry, out); } catch {}
     if (dry && force) return out;
   }
@@ -4750,7 +4751,7 @@ async function fpReport(env) {
 }
 
 export const setReach = (v) => { REACH_ON = !!v; };
-export { tgNorm, tgChoose, tgRetag, tgSplit, tgIndex, tagsValidate, tagsSelftest, tagsLoad, tagsRoute, tagsState, tagsReset, tagsSet, TAGS_SEED, TG_LATIN_ALLOW, kvbReset, hasBait, reachClean, kvFlush, kvCacheClear, KV_LIMITS, KV_GW_RESERVE, CAF_LG, CAF_LG_NAMES, CAF_LOGO_KEYS, CAF_OFFICIAL, cafEmbL, cafMarkL, cafLayerId, cxLogoL, xl, xurlBig, csz, isTopTeam, isTopMatch, isPopTeam, topLine, popular, leagueAr, capUndo, fpPlan, fpMegaFrom, fpFlush, fpNote, fpDaily, fpReport, fpQuiet, fpAlign, fpIsNU, FP, TOP_RE, send2, publishAlbum, albDrain, albQueue, holdUntil, capAllowed, dayCap, threeClockOk, luKey, t2RoundAlbum, scorersCapture, dzHM, asList, crestFor, crestMatch, crestList, crestTsdb, cardCrests, crestLayers, NAT_ISO, sha16, claimOnce, unclaim, evKey, zernioFind, ytRun, fixturesRun, onThisDayRun, spHandle, spDecide, spFresh, postStory, storyDrain, ftStar, playerPk, ppLayers, portraitFor, getLastSc, SP, spDO, isBanned, uaeOk, uaeLive, wrapState, kcHandle, kvUsage, KV_ONLY, _setBanUae, run, bufferPost, bufferPost0, zernioPost, woopPost, shapelessPost, hermosoPost, classifyFbErr, pubHealth, cxSetBudget, cxTsdbCrest, cupsTick, cxActive, cxGroupTick, cxRoundTick, cxFinalTick, cxFinalPost, cxRoundTies, cxMatchCard, cxMatchLayers, cxStandings, cxCards, cxGroupLayers, cxChain, cxNames, cxWikiBoxes, cxClinched, cxCrestPrep, cxPrep, cxComps, CX_GROUPS, CX_ROUNDS, CX_FINALS, CUPS_WIN, bracketRun, cupDay, cupRun, cupNote, cupSide, roundAr, table2Tick, t2Form, t2Standings, t2Layers, t2Render, t2Caption, T2_COMPS, teamKey, teamQual, playerKey, toArabic, resolve, resolveCheap, cardUrl, scorersBlock, espnScorersFallback, parseScore, tr, pl, teamLookup, playerLookup, guardText, guardImageUrl, translitName, phonOK, resolveNames, tagify, bigTeam, coachOf, groupedLines, POSRANK, POSGRP_AR, koDtLine, espnStatsFor, statsCardUrl, fifaRankingFetch, fifaRankingFetchFifa, fifaRankingFetchWiki, fifaIsoDate, fotmobReferee, refereeLine, rankingCardUrl, rankingCaption, rankingTick, rankingSeed, fifaRowAr, fifaDateStr, kickoffTick, koDecide, koGatePass, koCaption, koFetchDay, koKey, koPublish };
+export { tgNorm, tgChoose, tgRetag, tgSplit, tgIndex, tagsValidate, tagsSelftest, tagsLoad, tagsRoute, tagsState, tagsReset, tagsSet, TAGS_SEED, TG_LATIN_ALLOW, kvbReset, hasBait, reachClean, kvFlush, kvCacheClear, KV_LIMITS, KV_GW_RESERVE, CAF_LG, CAF_LG_NAMES, CAF_LOGO_KEYS, CAF_OFFICIAL, cafEmbL, cafMarkL, cafLayerId, cxLogoL, xl, xurlBig, csz, isTopTeam, isTopMatch, isPopTeam, topLine, popular, leagueAr, capUndo, fpPlan, fpMegaFrom, fpFlush, fpNote, fpDaily, fpReport, fpQuiet, fpAlign, fpIsNU, FP, TOP_RE, send2, publishAlbum, albDrain, albQueue, holdUntil, capAllowed, dayCap, threeClockOk, luKey, t2RoundAlbum, scorersCapture, dzHM, asList, crestFor, crestMatch, crestList, crestTsdb, cardCrests, crestLayers, NAT_ISO, sha16, claimOnce, unclaim, evKey, zernioFind, ytRun, fixturesRun, lineupRun, standingsRun, onThisDayRun, spHandle, spDecide, spFresh, postStory, storyDrain, ftStar, playerPk, ppLayers, portraitFor, getLastSc, SP, spDO, isBanned, uaeOk, uaeLive, wrapState, kcHandle, kvUsage, KV_ONLY, _setBanUae, run, bufferPost, bufferPost0, zernioPost, woopPost, shapelessPost, hermosoPost, classifyFbErr, pubHealth, cxSetBudget, cxTsdbCrest, cupsTick, cxActive, cxGroupTick, cxRoundTick, cxFinalTick, cxFinalPost, cxRoundTies, cxMatchCard, cxMatchLayers, cxStandings, cxCards, cxGroupLayers, cxChain, cxNames, cxWikiBoxes, cxClinched, cxCrestPrep, cxPrep, cxComps, CX_GROUPS, CX_ROUNDS, CX_FINALS, CUPS_WIN, bracketRun, cupDay, cupRun, cupNote, cupSide, roundAr, table2Tick, t2Form, t2Standings, t2Layers, t2Render, t2Caption, T2_COMPS, teamKey, teamQual, playerKey, toArabic, resolve, resolveCheap, cardUrl, scorersBlock, espnScorersFallback, parseScore, tr, pl, teamLookup, playerLookup, guardText, guardImageUrl, translitName, phonOK, resolveNames, tagify, bigTeam, coachOf, groupedLines, POSRANK, POSGRP_AR, koDtLine, espnStatsFor, statsCardUrl, fifaRankingFetch, fifaRankingFetchFifa, fifaRankingFetchWiki, fifaIsoDate, fotmobReferee, refereeLine, rankingCardUrl, rankingCaption, rankingTick, rankingSeed, fifaRowAr, fifaDateStr, kickoffTick, koDecide, koGatePass, koCaption, koFetchDay, koKey, koPublish };
 export const getCard = () => CARD;
 export const setClaimCrit = (v) => { CLAIM_CRIT = !!v; };
 export const getKvLvl = () => KV_LVL;
