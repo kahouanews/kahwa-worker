@@ -5445,7 +5445,8 @@ function resultFactsBlock(facts) {
     const win = facts.winner, lose = win === facts.team ? facts.opponent : facts.team;
     const wg = win === facts.team ? facts.score_for : facts.score_against;
     const lg = win === facts.team ? facts.score_against : facts.score_for;
-    const dateTxt = facts.fixture_date ? " في " + arDateStr(new Date(facts.fixture_date + "T12:00:00Z").getTime()) : "";
+    const dateStr = facts.fixture_date ? arDateStr(new Date(String(facts.fixture_date).slice(0, 10) + "T12:00:00Z").getTime()) : "";
+    const dateTxt = dateStr ? " في " + dateStr : "";
     const line = win === "draw"
       ? "تعادل " + facts.team + " و" + facts.opponent + " بنتيجة " + facts.score_for + "-" + facts.score_against + dateTxt
       : "فاز " + win + " على " + lose + " بنتيجة " + wg + "-" + lg + dateTxt;
@@ -5453,9 +5454,9 @@ function resultFactsBlock(facts) {
   }
   if (facts.kind === "form") {
     return "الحقائق المؤكدة من " + src + ": " + facts.team + " في آخر " + facts.window + " مباريات: " +
-      arCount(facts.wins, "انتصار واحد", "انتصاران", "انتصارات") + "، " +
-      arCount(facts.draws, "تعادل واحد", "تعادلان", "تعادلات") + "، " +
-      arCount(facts.losses, "هزيمة واحدة", "هزيمتان", "هزائم") + ". " + tail;
+      arCount(facts.wins, "انتصار واحد", "انتصارين", "انتصارات") + "، " +
+      arCount(facts.draws, "تعادل واحد", "تعادلين", "تعادلات") + "، " +
+      arCount(facts.losses, "هزيمة واحدة", "هزيمتين", "هزائم") + ". " + tail;
   }
   if (facts.kind === "manager") {
     return "الحقائق المؤكدة من " + src + ": " + facts.manager + " هو مدرب " + facts.team + "، وليس مدرب " + facts.claimed_team + ". " + tail;
@@ -5589,9 +5590,10 @@ async function runSlotPickChain(env, cur, base, pickNo, text, repaired, matchSta
           diag = { ...diag, ok: false, reason: "match-dup" };
           failedAt = "match-dup";
           matchDup = true;
-        } else if (mk) {
-          acceptedMatchKey = mk;
-          if (matchKeySet.has(mk) || rejectedMatchKeys.has(mk)) {
+        }
+        if (mk) {
+          acceptedMatchKey = matchDup ? null : mk;
+          if (!matchDup && (matchKeySet.has(mk) || rejectedMatchKeys.has(mk))) {
             log("slot_match_dup", { ...base, pick: pickNo, key: mk, ...tag });
             rejectedMatchKeys.add(mk);
             acceptedMatchKey = null;
@@ -5599,6 +5601,8 @@ async function runSlotPickChain(env, cur, base, pickNo, text, repaired, matchSta
             failedAt = "match-dup";
             matchDup = true;
           }
+        } else if (knownMk && !matchDup) {
+          acceptedMatchKey = knownMk; // P0-1: no text key — accept the known key that WAS registry-checked above, never an unchecked one
         }
       }
     }
@@ -5683,6 +5687,7 @@ async function slotLadder(env, page, date, picked, seen, base, attempt, extraMat
         retryFailedThisPick = true;
         log("slot_result_retry_fail", { ...base, pick: p + 1, reason: g2.reason, source: g.rc.facts.source, leg: "main" });
       } else {
+        retryFailedThisPick = true;
         log("slot_result_retry_fail", { ...base, pick: p + 1, reason: g.rc.reason, source: g.rc.facts.source, leg: "main" });
       }
     }
@@ -5708,26 +5713,29 @@ async function slotLadder(env, page, date, picked, seen, base, attempt, extraMat
         let rMatchDup = rfs.rMatchDup;
         let rLiveFailed = rfs.rLiveFailed;
         let rLiveReason = rfs.rLiveReason;
+        let rRetryFailed = false;
         if (rg.failedAt === "rc" && resultRetryEligible(rg.rc) && !resultRetryUsed && Date.now() < deadline) {
           resultRetryUsed = true;
           log("slot_result_retry", { ...base, pick: p + 1, reason: rg.rc.reason, source: rg.rc.facts.source, leg: "repair" });
           const retryText2 = await callLLM(env, cur, { systemPrompt: LLM_SLOT_PROMPT + "\n\n" + resultFactsBlock(rg.rc.facts), arabicOnly: true, returnBest: true });
           if (retryText2) {
-            const rg2 = await runSlotPickChain(env, cur, base, p + 1, retryText2, false, { matchKeySet, rejectedMatchKeys });
+            const rg2 = await runSlotPickChain(env, cur, base, p + 1, retryText2, true, { matchKeySet, rejectedMatchKeys });
             if (rg2.ok) {
               return { ok: true, picked: cur, seen: curSeen, message: buildMessage("sports", rg2.headline, rg2.body, cur.sourceName), llmText: retryText2, matchKey: rg2.matchKey || cur.matchKey || null, newerItems: ladNewer };
             }
             rfs = repairFailState(rg2, base, p + 1);
             rdiag = rfs.rdiag; rFactFailed = rfs.rFactFailed; rMatchDup = rfs.rMatchDup; rLiveFailed = rfs.rLiveFailed; rLiveReason = rfs.rLiveReason;
+            rRetryFailed = true;
             log("slot_result_retry_fail", { ...base, pick: p + 1, reason: rg2.reason, source: rg.rc.facts.source, leg: "repair" });
           } else {
+            rRetryFailed = true;
             log("slot_result_retry_fail", { ...base, pick: p + 1, reason: rg.rc.reason, source: rg.rc.facts.source, leg: "repair" });
           }
         }
-        const rgrade = rFactFailed ? "C" : gradeSlotDiag(rdiag);
+        const rgrade = (rFactFailed || rRetryFailed) ? "C" : gradeSlotDiag(rdiag);
         const rreason = rMatchDup ? "match-dup" : rLiveFailed ? rLiveReason : rFactFailed ? "fact-check" : rdiag.reason;
         const rratio = Math.max(rdiag.headlineRatio || 0, rdiag.bodyRatio || 0);
-        if (rratio > best.ratio) best = { grade: rgrade, ratio: rratio, leg: rep.leg, reason: rreason };
+        if (!best || rratio > best.ratio) best = { grade: rgrade, ratio: rratio, leg: rep.leg, reason: rreason };
         log("slot_grade", { ...base, pick: p + 1, grade: rgrade, reason: rreason, ratio: +rratio.toFixed(2), repaired: true });
       }
     }
@@ -5752,6 +5760,7 @@ function validChatText(t) {
 // the slot when the LLM is down, slow, rate-limited or key-dead.
 function templateText(item) {
   const body = firstSentence(item.description, 220) || item.title;
+  if (!body || arabicRatio(body) < 0.7) return "";
   return body;
 }
 
@@ -6247,7 +6256,10 @@ async function publishViaScheduler(env, page, category, message, storyHash, medi
       return { ok: true, postId: res.postId || null, leg: leg.id };
     }
     // Error 368: global pause — try NO other leg.
-    if (res.isBlock) return { ok: false, isBlock: true, code: res.code, detail: res.detail };
+    if (res.isBlock) {
+      if (dirty) await saveSchedBreakers(env, breakers);
+      return { ok: false, isBlock: true, code: res.code, detail: res.detail };
+    }
     if (res.code === "missing_page_binding") {
       log("sched_skip", { leg: leg.id, reason: "missing page binding" });
       continue;
