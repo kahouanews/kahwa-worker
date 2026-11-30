@@ -1,0 +1,211 @@
+# InferX (rank 13): $0 models, cap unpublished. Zro (rank 14):
+# NEW 1 Nov 2026, free daily GLM-5.3 Flash, amount unpublished.
+# Endpoint/model are vars — set from the project's lane config at
+# deploy; empty = leg skipped.
+LLM_DAHL_ENDPOINT = "https://inference.dahl.global/v1/chat/completions"
+LLM_DAHL_MODEL = "zai-org/GLM-5.3-Flash"
+# Vars REMOVED 2026-11-10 (LLM revive) to free Workers Free binding
+# slots (64-var cap): InferX (rank 15) + Zro (rank 16) — both legacy
+# dead legs, no key, empty endpoint/model. Leg code untouched; v()
+# falls back to "" and the legs still skip. Do not re-add the vars
+# without freeing a slot.
+# OpenRouter (rank 15): :free, 50/day; CORRECTED DOWN — 12 free
+# models (was 16), only 5/16 answered reliably in a 10-day test.
+# 2026-11-11: WIRED — OPENROUTER_API_KEY set (key "kahwa-worker-6",
+# no limit/expiry) + model live (deployed v35). gemma-4-31b-it:free
+# 429'd on the shared pool in the 00:00 test (transient); the leg
+# falls through on failure. Model is a var; empty = skipped.
+LLM_OPENROUTER_ENDPOINT = "https://openrouter.ai/api/v1/chat/completions"
+LLM_OPENROUTER_MODEL = "baidu/ernie-5.5-flash-preview:free"
+# SambaNova (rank 16, DeepSeek-V3.1): REMOVED 2026-11-11
+# (cleanup PR) — known-dead for new accounts (console demands a
+# payment method; free tier dead since Aug/Sep 2026). Its vars were
+# already removed 2026-11-10; the leg entry is now gone too.
+# Do not re-add the leg without freeing a binding slot first.
+# Cohere (rank 17): 1,000 calls/month, EVAL-ONLY, barred from
+# production use; endpoint shape UNVERIFIED (OpenAI compatibility
+# endpoint — verify at deploy).
+# BeatAPI (rank 20): limited-time, 1 RPM. Endpoint/model are vars;
+# empty = skipped.
+# Vars REMOVED 2026-11-10 (LLM revive) to free Workers Free binding
+# slots (64-var cap): BeatAPI (rank 20) — legacy dead leg, no key,
+# empty endpoint/model, 1 RPM. Leg code untouched; v() falls back
+# to "" and the leg still skips. Do not re-add without freeing a slot.
+# IONET (rank 21): REMOVED 2026-11-11 (hopeless-legs PR) — no
+# verified free tier (official page publishes no free amount; do
+# NOT attach a payment method). Its vars were removed with the
+# leg. Do not re-add without freeing a binding slot first.
+# KNOWN-DEAD — REMOVED 2026-11-11 (cleanup PR): HF Inference
+# (free credit $0 since 7 Oct 2026); GitHub Models (retired
+# 30 Jul 2026). Their vars were already removed 2026-11-10;
+# the leg entries are now gone too. Do not re-add either leg
+# without freeing a binding slot first.
+
+# DeepSeek OWN API: NO free tier (prepaid + phone) — NOT a leg.
+# Only a possible PAID fallback (~$1.60/month at this volume) if
+# the owner ever decides to pay — he has not. Do not add a key.
+# NO thinking/reasoning models in the post legs (DeepSeek-R1 and
+# similar): ~1,500–3,000 thinking tokens/post, 50–90s latency —
+# non-thinking instruct models only.
+
+FB_API_VERSION = "v26.0"
+
+# Page IDs — REPLACE with the real numeric Page IDs before deploy.
+# (Public IDs, not secrets — but never guess them; copy from
+# facebook.com > Page > Settings, or GET /me/accounts.)
+
+# --- Secrets (set with `wrangler secret put <NAME>` — NEVER here) ----
+#   GROQ_API_KEY         Groq API key (free tier) — ranks 7–9, only if signup ever unblocks (rank 7 = gpt-oss-120b)
+#   ZAI_API_KEY          Z.ai API key (free tier) — rank 3, TEST-FIRST ONLY
+#                        (used only when ZAI_TEST_ENABLED="true")
+#   VOHO_API_KEY         Voholabs API key — scheduler rank 3, TEST-FIRST ONLY
+#                        (used only when VOHO_TEST_ENABLED="true")
+#   WOOPSOCIAL_API_KEY   WoopSocial API key — scheduler rank 2, TEST-FIRST ONLY
+#                        (used only when WOOP_TEST_ENABLED="true"; the Buffer
+#                        replacement — free, unlimited Facebook posts)
+#   BUFFER_API_KEY       Buffer personal API key — scheduler rank 1 (key "Kahwa-workers"
+#                        ends JcE4, expires 2027-11-11; set live 21 Nov 2026 via API PUT.
+#                        NOTE: no BUFFER_API_KEY binding existed live when checked 21 Nov
+#                        2026 — the kahwa-github W5ZB key in the morning reports is NOT in
+#                        the account's key list (creation emails exist, key itself absent).
+#                        Slot was freed 21 Nov by removing FANAR_TEST_ENABLED — NOTE 2026-11-22:
+#                        that "dead/0 refs" claim was WRONG, the flag gates the leg; it was
+#                        restored and the slot is now freed by deleting LLM_NIM_MODEL instead.)
+#   ACTIVEPIECES_WEBHOOK_URL  Activepieces flow webhook — scheduler rank 4
+#                        (1 flow + router covering all 3 Pages)
+#   MAKE_WEBHOOK_URL     Make scenario webhook — scheduler rank 5
+#   ZAPIER_WEBHOOK_URL   Zapier webhook — scheduler rank 8, micro-emergency
+#   STATUS200_API_KEY    Status 200 Uploads API key — scheduler rank 6, emergency
+#   AMPLI_API_KEY        Ampli API key — scheduler rank 7, emergency
+#   SHAPELESS_KEY        Shapeless API key — scheduler rank 5, TEST-FIRST ONLY
+#                        (used only when SHAPELESS_TEST_ENABLED="true")
+#   HERMOSO_KEY          Hermoso API key — scheduler rank 9, TEST-FIRST ONLY
+#                        (used only when HERMOSO_TEST_ENABLED="true")
+#   GEMINI_API_KEY       Google AI Studio key (free tier) — ranks 0–1, PRODUCTION PRIMARY
+#   ITERACOMPUTE_API_KEY IteraCompute key "kahwa-auto" — rank 19, model Auto, verified live 2026-11-17 (last-4 7f48); 30M free tokens/mo, $0, resets 1 Dec 2026. CAUTION: FREE PROMO ENDS Nov 24, 2026 00:00 Pacific — re-check / demote if it ends without renewal. (Old rank-6 leg removed 2026-11-11; this is a NEW leg under the new key/promo.)
+#   NUMES_API_KEY        Numes key "kahwa-nume" (Inference) — rank 20, model moonshotai/kimi-k3.1-pro (UNVERIFIED best guess — confirm via live GET /models with the key, or Momo reading numes.ai/models; correct with NO deploy via KV "kahwa:llm-models" {"numes": "<exact id>"})
+#   COARENA_API_KEY      Coarena key — rank 21, model gpt-6-luna, $1/day, 10 RPM, concurrency 2; NON-SENSITIVE public text only (Coarena stores data for training)
+#   HETZNER_API_KEY      REMOVED 2026-11-11 (hopeless-legs PR) — rank 7, no new keys issued
+#   NIM_API_KEY          NVIDIA NIM key (build.nvidia.com) — rank-26 leg RE-POINTED 22 Nov 2026 (moonshotai/kimi-k3.1-pro + auto-failover chain, all live-probed; eval-only, Trial Terms bar production use).
+#   MISTRAL_API_KEY      Mistral key — rank 10, legacy last-resort
+#   LLM7_API_KEY         LLM7 key — rank 11, legacy (expires 2026-12-01)
+#   DAHL_API_KEY         Dahl key — rank 12, legacy
+#   INFERX_API_KEY       InferX key — rank 13, legacy
+#   ZRO_API_KEY          Zro key — rank 14, legacy
+#   OPENROUTER_API_KEY   OpenRouter key — rank 15, legacy
+#   SAMBANOVA_API_KEY    SambaNova key — rank 16, DeepSeek-V3.1, eval/backup A/B only, known-dead for new accounts
+#   COHERE_API_KEY       Cohere trial key — rank 17, legacy, eval-only
+#   BEATAPI_API_KEY      BeatAPI key — rank 18, legacy
+#   IONET_API_KEY        REMOVED 2026-11-11 (hopeless-legs PR) — rank 21, no verified free tier
+#   HF_API_KEY           Hugging Face token — rank 21, known-dead ($0 credit)
+#   GITHUB_MODELS_TOKEN  GitHub PAT — rank 22, known-dead (retired)
+#   FB_PAGE_TOKEN_NEWS   Long-lived Page access token, Kahwa News page
+#   FB_PAGE_TOKEN_SPORTS Long-lived Page access token, Kahwa Sports page
+#   FB_PAGE_TOKEN_TECH   Long-lived Page access token, Haya Tech page
+#   WORKER_ADMIN_KEY     Random string protecting POST /run (manual runs)
+#   KAHWA_GLUE_TRIGGER_KEY  Shared key for the GLUE endpoints
+#                        (/health, /slot-check, /mark-done, /slot-state,
+#                        /sweep, /burst) — generated by the Workers builder,
+#                        pasted by the owner into the cron-job.org jobs.
+#   CIRCLECI_PERSONAL_TOKEN  CircleCI personal API token (sweep ONLY:
+#                        re-firing a missed slot). Same token as the
+#                        cron-job.org trigger jobs hold; never logged,
+#                        never returned by any endpoint. If unset, the
+#                        sweep skips the re-fire and goes straight to
+#                        the Worker backup.
+#   BAZAARLINK_API_KEY   Live secret present in Cloudflare settings but
+#                        previously undocumented in this list (added in
+#                        the 2026-11-14 drift audit). Set via
+#                        `wrangler secret put` — never put the value here.
+#   FANAR_API_KEY        Live secret (tffh production key, rank 2 leg) —
+#                        previously undocumented in this list (added in
+#                        the 2026-11-14 drift audit). Set via
+#                        `wrangler secret put` — never put the value here.
+#   SCHED_WEBHOOKS       Live secret present in Cloudflare settings but
+#                        previously undocumented in this list (added in
+#                        the 2026-11-14 drift audit). Set via
+#                        `wrangler secret put` — never put the value here.
+#   KEENABLE_API_KEY     Keenable search API key — search fallback leg
+#                        (key "Key 2", last-4 e96e, 100k req/mo free).
+#                        Set live 22 Nov 2026 via `wrangler secret put`.
+#   SERPER_API_KEY       Serper API key — search fallback leg 2, after
+#                        Keenable (last-4 e1b4, 2,500 free credits).
+#                        Set live 22 Nov 2026 via `wrangler secret put`.
+# Rotate any token the same way: `wrangler secret put <NAME>` then
+# `npx wrangler deploy` is NOT needed for secrets (they apply live).
+
+# --- Cron triggers (1 of the 5 free-tier max) -------------------------
+# All times UTC. CircleCI slots S1–S8 start at 07:00 + (N-1)*2 h
+# (S1 07:00 ... S8 21:00) = 08:00–22:00 CET (GLUE.md §1.2).
+# Worker-only extra slots S9–S12 start at 08:00, 12:00, 16:00,
+# 20:00 UTC. Slots are PER PAGE: every page runs all 12 slots at
+# the same times, so each trigger covers all 3 pages for its slot
+# time (worker.js scheduled() loops PAGES). Typical cost per
+# invocation is ~0.1 ms per page (KV dedup short-circuit); only
+# pages CircleCI actually missed do the expensive feed+LLM+post
+# path.
+#   T1  "30 7,9,11,13,15,17,19,21 * * *"
+#                               T+30 backup check for each CircleCI
+#                               slot: CircleCI claims at :00 and
+#                               finishes ~:05–:07, so at :30 the run
+#                               is done (or clearly missed) and KV
+#                               has propagated. Checking at :10 was a
+#                               race (a healthy run is mid-flight).
+#   T2  "30 8,10,12,14,16,18,20,22 * * *"
+#                               T+90 retry sweep for each slot
+#                               (90 min after the slot start).
+#   T3  "30 5 * * *"            daily 05:30 token-health check (log-only).
+#   T4/T5 (spare — unallocated; do not use without updating README.md)
+# worker.js routes on scheduledTime (minute 30), NOT on the cron
+# string, so these patterns can change without touching code.
+# 2026-11-10: T1+T2+T3 merged into one trigger "30 * * * *" (goalbot
+# consolidated move, Option A — the tffh account is at its 5-cron
+# free-tier cap). worker.js scheduled() routes on scheduledTime
+# (minute 30), NOT on the cron string, so the single trigger covers
+# all branches: 05:30 healthCheck, and every :30 07:00–22:00 both
+# the T+30 check and the T+90 sweep (the old odd/even hour-parity
+# routing was removed 2026-11-14 when slots 9–12 made every hour
+# both a fresh hour and a sweep hour); other :30s log
+# scheduled_ignored. Do NOT add a second trigger here without
+# checking the account-wide cron budget first (5 max on Free).
+# 2026-11-23 (sports audit, item 5): the "*/5 * * * *" trigger was
+# REMOVED from the crons list below. It was never live: the account is
+# at 5/5 cron triggers (kahwa-dispatcher 2, kahwa-goalbot 1, kahwa-hook
+# 1, kahwa-worker 1 — enumerated live 23 Nov 09:36 CET), so every deploy
+# failed the trigger write with 10072 while the code itself deployed
+# fine. It was also redundant: the breaking sweep it ran (runBreaking)
+# is triggered externally every 2 min by cron-job.org job 8901995 via
+# GET /breaking-check, which calls the same runBreaking(). The
+# scheduled() branch for "*/5 * * * *" stays in worker.js, dormant —
+# re-adding the toml line reactivates it if a cron slot ever frees up.
+[triggers]
+crons = [
+  "30 * * * *",
+]
+
+# --- KV (dedup + state) -------------------------------------------------
+# Create first: npx wrangler kv namespace create KAHWA_STATE
+# Then paste the returned id below (and the preview_id for local dev).
+# Free tier (verify at deploy on the Cloudflare dashboard): 100,000
+# reads/day, 1,000 writes/day. This Worker does ~2,000 reads/day
+# (/health reads 36 slot keys every 30 min) and ~150 writes/day —
+# far inside the allowance. Burst traffic adds ~4 KV ops per post.
+# Slot keys use the GLUE contract format slot:<page>:<YYYY-MM-DD>:<N>
+# (e.g. slot:news:2026-11-08:3) — see worker.js / GLUE.md §4.1.
+# Burst records use burst:<page>:<YYYY-MM-DD>:<N>; the daily cap
+# counter is kahwa:count:<page>:<YYYY-MM-DD>.
+[[kv_namespaces]]
+binding = "KAHWA_STATE"
+id = "a9a763a617024e37816560b52c31e12a"
+preview_id = "a9a763a617024e37816560b52c31e12a"
+
+# --- Workers AI (OPTIONAL, commented out by default) --------------------
+# Uncomment to enable the Workers AI leg (rank 7, Gemma-4-26b
+# "@cf/google/gemma-4-26b-a4b-it"). The chain tries it automatically
+# at its rank when the binding exists — no provider var to set.
+# Free pool: 10,000 neurons/day, shared with any image use
+# (~1,100 posts/day on Gemma-4-26b). Leave commented out unless a
+# higher-ranked lane is dead — one LLM provider at a time keeps the
+# neuron budget clear.
+[ai]
+binding = "AI"

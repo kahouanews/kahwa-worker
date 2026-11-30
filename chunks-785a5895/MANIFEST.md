@@ -156,3 +156,138 @@ https://raw.githubusercontent.com/kahouanews/kahwa-worker/chunks-785a5895/<path>
 - tests/test-text-only.mjs (13842 bytes)
 - tests/test-voho-dryrun-photo-probe.mjs (7220 bytes)
 - tests/test-voho-photo.mjs (14763 bytes)
+
+## Other files over 15 KB (split the same way)
+
+### wrangler.toml
+
+| part | lines | bytes | sha256-16 |
+|---|---|---|---|
+| wrangler-785a5895-part-01-L0001-0220.toml | 1-220 | 14961 | 7a6860bf21689536 |
+| wrangler-785a5895-part-02-L0221-0432.toml | 221-432 | 14012 | 2778944e50b5b465 |
+
+### test-writer-temporal-fix-2026-11-25.mjs
+
+| part | lines | bytes | sha256-16 |
+|---|---|---|---|
+| test-writer-temporal-fix-2026-11-25-785a5895-part-01-L0001-0171.mjs | 1-171 | 14902 | 7ab5c04166341b63 |
+| test-writer-temporal-fix-2026-11-25-785a5895-part-02-L0172-0206.mjs | 172-206 | 2870 | 73944e2412079f81 |
+
+### test-writer-fix-2026-11-26.mjs
+
+| part | lines | bytes | sha256-16 |
+|---|---|---|---|
+| test-writer-fix-2026-11-26-785a5895-part-01-L0001-0241.mjs | 1-241 | 14992 | 450e8abc50d00d3c |
+| test-writer-fix-2026-11-26-785a5895-part-02-L0242-0276.mjs | 242-276 | 2570 | f18b56dc6c3e0047 |
+
+### test-writer-fix-2026-11-25.mjs
+
+| part | lines | bytes | sha256-16 |
+|---|---|---|---|
+| test-writer-fix-2026-11-25-785a5895-part-01-L0001-0164.mjs | 1-164 | 14982 | 8829e0e113ba20ec |
+| test-writer-fix-2026-11-25-785a5895-part-02-L0165-0282.mjs | 165-282 | 11044 | 40054466a3c8853e |
+
+### test-story-dedupe-shared-2026-11-26.mjs
+
+| part | lines | bytes | sha256-16 |
+|---|---|---|---|
+| test-story-dedupe-shared-2026-11-26-785a5895-part-01-L0001-0216.mjs | 1-216 | 14941 | d876aba00c1cdb1d |
+| test-story-dedupe-shared-2026-11-26-785a5895-part-02-L0217-0363.mjs | 217-363 | 10081 | b25c283d5898f8ef |
+
+### test-result-claims-2026-11-29.mjs
+
+| part | lines | bytes | sha256-16 |
+|---|---|---|---|
+| test-result-claims-2026-11-29-785a5895-part-01-L0001-0210.mjs | 1-210 | 14996 | 15148b7f1455218e |
+| test-result-claims-2026-11-29-785a5895-part-02-L0211-0417.mjs | 211-417 | 14949 | e07e49425ee037b7 |
+| test-result-claims-2026-11-29-785a5895-part-03-L0418-0448.mjs | 418-448 | 2185 | c839080c131f94b7 |
+
+### test-news-freshness-radical-2026-11-26.mjs
+
+| part | lines | bytes | sha256-16 |
+|---|---|---|---|
+| test-news-freshness-radical-2026-11-26-785a5895-part-01-L0001-0218.mjs | 1-218 | 14902 | 66826fd3ac3ffd6f |
+| test-news-freshness-radical-2026-11-26-785a5895-part-02-L0219-0349.mjs | 219-349 | 9160 | c33bf4f4ce45d5b3 |
+
+### test-mancity-gate-v2-2026-11-29.mjs
+
+| part | lines | bytes | sha256-16 |
+|---|---|---|---|
+| test-mancity-gate-v2-2026-11-29-785a5895-part-01-L0001-0260.mjs | 1-260 | 14955 | 7d554ecd05e78d7c |
+| test-mancity-gate-v2-2026-11-29-785a5895-part-02-L0261-0331.mjs | 261-331 | 4222 | 263b8579133dba1d |
+
+### test-live-score-gates-2026-11-25.mjs
+
+| part | lines | bytes | sha256-16 |
+|---|---|---|---|
+| test-live-score-gates-2026-11-25-785a5895-part-01-L0001-0204.mjs | 1-204 | 14927 | 6512e98fc6864a9a |
+| test-live-score-gates-2026-11-25-785a5895-part-02-L0205-0298.mjs | 205-298 | 6188 | 5bf08f6be4948636 |
+
+### test-fact-date-2026-11-29.mjs
+
+| part | lines | bytes | sha256-16 |
+|---|---|---|---|
+| test-fact-date-2026-11-29-785a5895-part-01-L0001-0186.mjs | 1-186 | 14947 | 1ec508af7aef8494 |
+| test-fact-date-2026-11-29-785a5895-part-02-L0187-0239.mjs | 187-239 | 3910 | 656cb2573afba4cf |
+
+### test-breaking-fotmob-crosscheck-2026-11-24.mjs
+
+| part | lines | bytes | sha256-16 |
+|---|---|---|---|
+| test-breaking-fotmob-crosscheck-2026-11-24-785a5895-part-01-L0001-0237.mjs | 1-237 | 14939 | 1f38a0367bcfa3db |
+| test-breaking-fotmob-crosscheck-2026-11-24-785a5895-part-02-L0238-0304.mjs | 238-304 | 4148 | 3941e82a127a90f4 |
+
+### test-audit-f6-f7-news-2026-11-28.mjs
+
+| part | lines | bytes | sha256-16 |
+|---|---|---|---|
+| test-audit-f6-f7-news-2026-11-28-785a5895-part-01-L0001-0136.mjs | 1-136 | 14949 | ebc32bacc2d0021d |
+| test-audit-f6-f7-news-2026-11-28-785a5895-part-02-L0137-0212.mjs | 137-212 | 5743 | c9a63149e6d6cff2 |
+
+### test-audit-f5-totw-2026-11-28.mjs
+
+| part | lines | bytes | sha256-16 |
+|---|---|---|---|
+| test-audit-f5-totw-2026-11-28-785a5895-part-01-L0001-0155.mjs | 1-155 | 14960 | 5e1db69c8206d820 |
+| test-audit-f5-totw-2026-11-28-785a5895-part-02-L0156-0223.mjs | 156-223 | 5915 | a0404a44da2cd128 |
+
+### test-audit-f4-f8-news-2026-11-28.mjs
+
+| part | lines | bytes | sha256-16 |
+|---|---|---|---|
+| test-audit-f4-f8-news-2026-11-28-785a5895-part-01-L0001-0151.mjs | 1-151 | 14933 | f4e2e335bba2a46d |
+| test-audit-f4-f8-news-2026-11-28-785a5895-part-02-L0152-0267.mjs | 152-267 | 8170 | 45f98e7ea29cb76c |
+
+### test-audit-f1-f2-f3-news-2026-11-28.mjs
+
+| part | lines | bytes | sha256-16 |
+|---|---|---|---|
+| test-audit-f1-f2-f3-news-2026-11-28-785a5895-part-01-L0001-0173.mjs | 1-173 | 14973 | 2378e4841994717b |
+| test-audit-f1-f2-f3-news-2026-11-28-785a5895-part-02-L0174-0370.mjs | 174-370 | 14959 | 83fd8b18f9b1a56e |
+| test-audit-f1-f2-f3-news-2026-11-28-785a5895-part-03-L0371-0400.mjs | 371-400 | 1968 | fde14b0ac87477b9 |
+
+### test-audit-e5-e6-news-guards-2026-11-27.mjs
+
+| part | lines | bytes | sha256-16 |
+|---|---|---|---|
+| test-audit-e5-e6-news-guards-2026-11-27-785a5895-part-01-L0001-0185.mjs | 1-185 | 14980 | 64588f46b1e51ca3 |
+| test-audit-e5-e6-news-guards-2026-11-27-785a5895-part-02-L0186-0213.mjs | 186-213 | 1747 | b4467e6b2ccdc09e |
+
+### kahwa-watchdog.js
+
+| part | lines | bytes | sha256-16 |
+|---|---|---|---|
+| kahwa-watchdog-785a5895-part-01-L0001-0152.js | 1-152 | 14846 | cd9da650c16f47cd |
+| kahwa-watchdog-785a5895-part-02-L0153-0302.js | 153-302 | 14972 | 117d800e63da0c46 |
+| kahwa-watchdog-785a5895-part-03-L0303-0479.js | 303-479 | 14887 | c906228255953e55 |
+| kahwa-watchdog-785a5895-part-04-L0480-0489.js | 480-489 | 1288 | f88da655ae3b4792 |
+
+### kahwa-bulletin-gw.js
+
+| part | lines | bytes | sha256-16 |
+|---|---|---|---|
+| kahwa-bulletin-gw-785a5895-part-01-L0001-0185.js | 1-185 | 14923 | d58a8243da3833db |
+| kahwa-bulletin-gw-785a5895-part-02-L0186-0368.js | 186-368 | 14922 | 481a720921081fed |
+| kahwa-bulletin-gw-785a5895-part-03-L0369-0540.js | 369-540 | 14929 | 07eda8808c70d02d |
+| kahwa-bulletin-gw-785a5895-part-04-L0541-0556.js | 541-556 | 1733 | cb5dbd94e5b09fb6 |
+
