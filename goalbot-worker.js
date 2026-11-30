@@ -76,6 +76,7 @@ function teamKey(s) { // -> {k, women, youth}
   const core = w.filter((x) => !NM_DROP.has(x));
   return { k: (core.length ? core : w).join(" "), women, youth };
 }
+const teamQual = (s) => [...String(s || "").matchAll(/\(([^)]*)\)/g)].map((m) => nmBase(m[1]).replace(/[^a-z0-9]+/g, " ").trim()).filter((q) => q && !/^(penalty|pen|w|women)$/.test(q)).join(" "); // wg10-F04: parenthetical disambiguator — "Estudiantes (RC)" -> "rc", unqualified names -> "" (teamKey strips parentheticals, so same-key siblings need this to stay distinct)
 const playerKey = (s) => nmBase(s).replace(/\((?:footballer|soccer)\)/g, " ").replace(/[^a-z0-9]+/g, " ").trim().split(" ").filter(Boolean).map((x) => (x === "jr" ? "junior" : x)).join(" ");
 const TEAMS_N = {};
 function teamIndexAdd(k, v) { const t = teamKey(k); if (t.k && !t.women && !t.youth && !(t.k in TEAMS_N)) TEAMS_N[t.k] = v; }
@@ -472,8 +473,13 @@ async function espnScorersFallback(env, sc) {
 // -> the caller keeps the standard FT/HT card). One fetch per FT/HT post; no KV cache (HT != FT numbers).
 async function espnStatsFor(env, sc) {
   const lg = ESPN_FALLBACK_LG(sc.league); if (!lg) return null;
-  const evs = await espnEvents(env, lg, ymd(new Date()));
-  const e = (evs || []).find((x) => teamKey(x.home || "").k === teamKey(sc.home).k && teamKey(x.away || "").k === teamKey(sc.away).k) || (evs || []).find((x) => teamKey(x.home || "").k === teamKey(sc.away).k && teamKey(x.away || "").k === teamKey(sc.home).k);
+  const today = ymd(new Date());
+  let e = null;
+  for (const d of [today, ymdShift(today, -1)]) { // wg09-F02: a ~23:30 kickoff reaching HT after midnight is listed under the previous day — same [today, yesterday] pattern as fotmobDay
+    const evs = await espnEvents(env, lg, d);
+    e = (evs || []).find((x) => teamKey(x.home || "").k === teamKey(sc.home).k && teamKey(x.away || "").k === teamKey(sc.away).k) || (evs || []).find((x) => teamKey(x.home || "").k === teamKey(sc.away).k && teamKey(x.away || "").k === teamKey(sc.home).k);
+    if (e) break;
+  }
   if (!e) return null;
   if (String(e.id).startsWith("fm")) { const det = await fmDetails(env, String(e.id).slice(2)); return det ? fmStatsFrom(det) : null; } // FotMob id IS the FotMob match id: HT stats from matchDetails
   const j = await (await fetch(`https://site.api.espn.com/apis/site/v2/sports/soccer/${lg}/summary?event=${e.id}`, EH)).json();
@@ -483,7 +489,7 @@ async function espnStatsFor(env, sc) {
     const get = (n) => { const s = arr.find((x) => x.name === n); return s ? s.displayValue : null; };
     const poss = parseFloat(get("possessionPct")), pass = parseFloat(get("passPct"));
     if (poss === null || isNaN(poss) || pass === null || isNaN(pass)) return null;
-    const num = (n) => { const v = get(n); return v === null ? null : String(Math.round(parseFloat(v))); };
+    const num = (n) => { const v = get(n); const x = parseFloat(v); return (v === null || !Number.isFinite(x)) ? null : String(Math.round(x)); }; // wg09-F01: non-numeric displayValue ("-") must fail closed, not render "NaN"
     const shots = num("totalShots"), onT = num("shotsOnTarget"), passes = num("totalPasses"), corners = num("wonCorners");
     if ([shots, onT, passes, corners].some((v) => v === null)) return null;
     return { poss: String(Math.round(poss)), shots, onTarget: onT, passes, passPct: String(Math.round(pass * 100)), corners };
@@ -511,10 +517,12 @@ function leagueAr(l) {
 }
 
 // user rule 2026-10-25: never mention Israel or the UAE (teams, clubs, players' clubs, leagues) on the page
-const BANNED = /israel|إسرائيل|اسرائيل|emirat|إمارات|امارات|\bUAE\b|maccabi|hapoel|beitar|bnei|ironi|ashdod|haifa|tel[ -]?aviv|jerusalem|مكابي|هبوعيل|بيتار|حيفا|تل ?أبيب|أشدود|al[- ]ain\b|shabab al[- ]ahli|al[- ]wahda|al[- ]jazira|sharjah|al[- ]nasr dubai|al[- ]wasl|baniyas|ajman|khor fakkan|dubai|abu dhabi|ADNOC|fujairah|kalba|al[- ]dhafra|bani yas/i;
-const BANNED_NO_UAE_NT = new RegExp(BANNED.source.replace("emirat|إمارات|امارات|\\bUAE\\b|", ""), "i");
+const UAE_NT_ALT = "emirat|إمارات|امارات|\\bUAE\\b|"; // wg09-F03: the UAE-national-team alternatives, single source of truth for BANNED + BANNED_NO_UAE_NT (a literal replace on BANNED.source silently no-ops if the alternatives are ever edited)
+const BANNED = new RegExp("israel|إسرائيل|اسرائيل|" + UAE_NT_ALT + "maccabi|hapoel|beitar|bnei|ironi|ashdod|haifa|tel[ -]?aviv|jerusalem|مكابي|هبوعيل|بيتار|حيفا|تل ?أبيب|أشدود|al[- ]ain\\b|shabab al[- ]ahli|al[- ]wahda|al[- ]jazira|sharjah|al[- ]nasr dubai|al[- ]wasl|baniyas|ajman|khor fakkan|dubai|abu dhabi|ADNOC|fujairah|kalba|al[- ]dhafra|bani yas", "i");
+const BANNED_NO_UAE_NT = new RegExp(BANNED.source.replace(UAE_NT_ALT, ""), "i");
 let BAN_UAE_NT = false; // true only while an Asian Cup path runs with ASIAN_CUP_UAE=true
-const isBanned = (s) => (BAN_UAE_NT ? BANNED_NO_UAE_NT : BANNED).test(s || "");
+const EMIRATES_NON_UAE = /emirates\s+fa\s+cup|emirates\s+stadium/gi; // wg09-F04: sponsored names, not UAE entities — "Emirates FA Cup" is the English FA Cup, "Emirates Stadium" is Arsenal's ground
+const isBanned = (s) => (BAN_UAE_NT ? BANNED_NO_UAE_NT : BANNED).test(String(s || "").replace(EMIRATES_NON_UAE, ""));
 function _setBanUae(v) { BAN_UAE_NT = !!v; } // tests only
 const uaeLive = (env, raw) => env.ASIAN_CUP === "true" && env.ASIAN_CUP_UAE === "true" && /Asian Cup/i.test(String(raw || "").split("\n").slice(0, 3).join(" ")) && !/qualif/i.test(String(raw || ""));
 const uaeOk = (env, k) => env.ASIAN_CUP_UAE === "true" && (k === "afc.asian.cup" || k === "asian");
@@ -522,7 +530,7 @@ const uaeOk = (env, k) => env.ASIAN_CUP_UAE === "true" && (k === "afc.asian.cup"
 let CAP_EXEMPT = false;
 let CARD = null;
 const cenc = (s) => encodeURIComponent(s).replace(/%2C/g, "%252C").replace(/%2F/g, "%252F");
-const csz = (s, w, max) => Math.max(28, Math.min(max, Math.floor(w / (0.55 * Math.max(1, [...s].length)))));
+const csz = (s, w, max, min = 28) => Math.max(min, Math.min(max, Math.floor(w / (0.55 * Math.max(1, [...s].length))))); // wg10-F01: floor is now a parameter (default 28, so all existing callers are unchanged) — long team names can shrink below 28
 
 // ===== Crests / flags on live cards (user 2026-10-27): ESPN team logos per league, TheSportsDB badges for the Algerian league, flagcdn for
 // national teams. A crest is used only when exactly one team of the source matches (normalized name or same dictionary Arabic name); both teams
@@ -565,6 +573,7 @@ async function crestList(env, src) {
     }
   } catch { return null; }
   if (L.length) { try { await env.STATE.put(ck, JSON.stringify(L), { expirationTtl: 7 * 86400 }); } catch {} }
+  else { try { await env.STATE.put(ck, "[]", { expirationTtl: 3600 }); } catch {} try { await guardLog(env, "crest_empty", src, []); } catch {} } // wg10-F02: a logo-less source is cached empty for 1h (was refetched on every card, up to 10 ESPN /teams fetches per card) and logged; a fetch error still caches nothing (retry next card, as in crestTsdb)
   return L.length ? L : null;
 }
 function crestMatch(L, name) {
@@ -588,7 +597,8 @@ async function crestFor(env, name, actor = "") {
 async function crestTsdb(env, name, league) { // TheSportsDB team search; accepted only for exact normalized name/alternate + unique badge.
   // league set -> only that league (Algerian path); league null -> any league (general club fallback, 2026-11-14: lower-division cup clubs
   // like Vendée Fontenay are in no ESPN list). Retries accent-stripped (Vendée -> Vendee). A fetch error caches nothing (retry next card).
-  const ck = (league ? "crestt:" : "cresttg:") + teamKey(name).k;
+  const q0 = teamQual(name); // wg10-F04: qualifier of the queried name ("rc" for "Estudiantes (RC)", "" when unqualified)
+  const ck = (league ? "crestt:" : "cresttg:") + teamKey(name).k + (q0 ? "|" + q0 : "");
   try { const c = await env.STATE.get(ck); if (c !== null && c !== undefined) return c || null; } catch {}
   let u = null, ok = false;
   for (const q of [...new Set([name, nmBase(name)])]) {
@@ -596,7 +606,7 @@ async function crestTsdb(env, name, league) { // TheSportsDB team search; accept
     try {
       const j = await (await fetch(`https://www.thesportsdb.com/api/v1/json/123/searchteams.php?t=${encodeURIComponent(q)}`, { signal: AbortSignal.timeout(8000) })).json();
       ok = true;
-      const hit = (j.teams || []).filter((t) => (!league || t.strLeague === league) && t.strBadge && [t.strTeam, ...String(t.strTeamAlternate || "").split(",")].some((n) => n.trim() && teamKey(n).k === teamKey(name).k));
+      const hit = (j.teams || []).filter((t) => (!league || t.strLeague === league) && t.strBadge && [t.strTeam, ...String(t.strTeamAlternate || "").split(",")].some((n) => n.trim() && teamKey(n).k === teamKey(name).k && (!q0 || teamQual(n) === q0))); // wg10-F04: a qualified query accepts only a candidate carrying the same qualifier — a lone same-key sibling can no longer lend its badge (or its 30-day cache slot) to the other sibling
       const us = [...new Set(hit.map((t) => t.strBadge))]; u = us.length === 1 ? us[0] : null;
     } catch {}
   }
@@ -629,8 +639,8 @@ function crestLayers(c) { // inside the score band, at the outer ends; names mov
 // Detected by ESPN league id (CAF_LG), exact feed league name (CAF_LG_NAMES) or cx logo key (CAF_LOGO_KEYS). Extra placements off: CAF_MARKS=false.
 const CAF_EMB_ID = "kahwa_caf_emblem";
 const CAF_OFFICIAL = { cafcl: "kahwa_br:cxl_cafcl", cafcc: "kahwa_logo_cafcc", cafsc: "kahwa_br:cxl_cafsc" };
-const CAF_LG_KEY = { "caf.champions": "cafcl", "caf.confed": "cafcc", "caf.super_cup": "cafsc", "caf.nations_qual": "cafnq" };
-const CAF_NAME_KEY = { "CAF Champions League": "cafcl", "CAF Confederation Cup": "cafcc", "CAF Super Cup": "cafsc", "Africa Cup of Nations - Qualification": "cafnq" };
+const CAF_LG_KEY = { "caf.champions": "cafcl", "caf.confed": "cafcc", "caf.super_cup": "cafsc", "caf.nations_qual": "cafnq", "caf.nations": "cafnq" }; // wg10-F03: AFCON finals ("caf.nations") was missing while the qualifiers were covered — finals fixtures now get the CAF mark (gold emblem fallback, no official file for cafnq)
+const CAF_NAME_KEY = { "CAF Champions League": "cafcl", "CAF Confederation Cup": "cafcc", "CAF Super Cup": "cafsc", "Africa Cup of Nations - Qualification": "cafnq", "Africa Cup of Nations": "cafnq" }; // wg10-F03: see CAF_LG_KEY
 const CAF_LG = new Set(Object.keys(CAF_LG_KEY));
 const CAF_LG_NAMES = new Set(Object.keys(CAF_NAME_KEY));
 const CAF_LOGO_KEYS = new Set(["cafcl", "cafcc", "cafsc", "cafnq"]);
@@ -645,8 +655,8 @@ function cardUrl(type, c) {
   const cr = c.hcr && c.acr;
   if (cr) L.push(...crestLayers(c));
   if (c.lg) t(c.lg, csz(c.lg, c.caf ? 500 : 700, 34), "FFD400", "north", c.caf ? 100 : 0, 48); // world-class header: competition name on every card (research 2026-11-14: every big channel does it) — shifted right when the emblem sits top-right, so it clears the baked KAHWA badge (left) and the emblem (right)
-  if (c.home) t(c.home, cr ? csz(c.home, 250, 56) : csz(c.home, 330, 64), "FFFFFF", "east", cr ? 168 : 70, 200);
-  if (c.away) t(c.away, cr ? csz(c.away, 250, 56) : csz(c.away, 330, 64), "FFFFFF", "west", cr ? 168 : 70, 200);
+  if (c.home) t(c.home, cr ? csz(c.home, 250, 56, 16) : csz(c.home, 330, 64, 16), "FFFFFF", "east", cr ? 168 : 70, 200); // wg10-F01: min 16 — the 24-char audit name computes to 18 (237px vs the 250px crest budget), below the old 28 floor that rendered it at 370px over the score digits
+  if (c.away) t(c.away, cr ? csz(c.away, 250, 56, 16) : csz(c.away, 330, 64, 16), "FFFFFF", "west", cr ? 168 : 70, 200);
   if (type !== "ko") { t(String(c.hs), 120, "FFD400", "center", 72, 195); t(String(c.as), 120, "FFD400", "center", -72, 195); }
   if (c.hsc || c.asc) {
     const n = Math.max((c.hsc || "").split("\n").length, (c.asc || "").split("\n").length);
@@ -4714,7 +4724,7 @@ async function fpReport(env) {
 }
 
 export const setReach = (v) => { REACH_ON = !!v; };
-export { tgNorm, tgChoose, tgRetag, tgSplit, tgIndex, tagsValidate, tagsSelftest, tagsLoad, tagsRoute, tagsState, tagsReset, tagsSet, TAGS_SEED, TG_LATIN_ALLOW, kvbReset, hasBait, reachClean, kvFlush, kvCacheClear, KV_LIMITS, KV_GW_RESERVE, CAF_LG, CAF_LG_NAMES, CAF_LOGO_KEYS, CAF_OFFICIAL, cafEmbL, cafMarkL, cafLayerId, cxLogoL, xl, xurlBig, csz, isTopTeam, isTopMatch, isPopTeam, topLine, popular, leagueAr, capUndo, fpPlan, fpMegaFrom, fpFlush, fpNote, fpDaily, fpReport, fpQuiet, fpAlign, fpIsNU, FP, TOP_RE, send2, publishAlbum, albDrain, albQueue, holdUntil, capAllowed, dayCap, threeClockOk, luKey, t2RoundAlbum, scorersCapture, dzHM, asList, crestFor, crestMatch, crestList, cardCrests, crestLayers, NAT_ISO, sha16, claimOnce, unclaim, evKey, zernioFind, ytRun, fixturesRun, onThisDayRun, spHandle, spDecide, spFresh, postStory, storyDrain, ftStar, playerPk, ppLayers, portraitFor, getLastSc, SP, spDO, isBanned, uaeOk, uaeLive, wrapState, kcHandle, kvUsage, KV_ONLY, _setBanUae, run, bufferPost, bufferPost0, zernioPost, woopPost, shapelessPost, hermosoPost, classifyFbErr, pubHealth, cxSetBudget, cxTsdbCrest, cupsTick, cxActive, cxGroupTick, cxRoundTick, cxFinalTick, cxFinalPost, cxRoundTies, cxMatchCard, cxMatchLayers, cxStandings, cxCards, cxGroupLayers, cxChain, cxNames, cxWikiBoxes, cxClinched, cxCrestPrep, cxPrep, cxComps, CX_GROUPS, CX_ROUNDS, CX_FINALS, CUPS_WIN, bracketRun, cupDay, cupRun, cupNote, cupSide, roundAr, table2Tick, t2Form, t2Standings, t2Layers, t2Render, t2Caption, T2_COMPS, teamKey, playerKey, toArabic, resolve, resolveCheap, cardUrl, scorersBlock, espnScorersFallback, parseScore, tr, pl, teamLookup, playerLookup, guardText, guardImageUrl, translitName, phonOK, resolveNames, tagify, bigTeam, coachOf, groupedLines, POSRANK, POSGRP_AR, koDtLine, espnStatsFor, statsCardUrl, fifaRankingFetch, fifaRankingFetchFifa, fifaRankingFetchWiki, fifaIsoDate, fotmobReferee, refereeLine, rankingCardUrl, rankingCaption, rankingTick, rankingSeed, fifaRowAr, fifaDateStr, kickoffTick, koDecide, koGatePass, koCaption, koFetchDay, koKey, koPublish };
+export { tgNorm, tgChoose, tgRetag, tgSplit, tgIndex, tagsValidate, tagsSelftest, tagsLoad, tagsRoute, tagsState, tagsReset, tagsSet, TAGS_SEED, TG_LATIN_ALLOW, kvbReset, hasBait, reachClean, kvFlush, kvCacheClear, KV_LIMITS, KV_GW_RESERVE, CAF_LG, CAF_LG_NAMES, CAF_LOGO_KEYS, CAF_OFFICIAL, cafEmbL, cafMarkL, cafLayerId, cxLogoL, xl, xurlBig, csz, isTopTeam, isTopMatch, isPopTeam, topLine, popular, leagueAr, capUndo, fpPlan, fpMegaFrom, fpFlush, fpNote, fpDaily, fpReport, fpQuiet, fpAlign, fpIsNU, FP, TOP_RE, send2, publishAlbum, albDrain, albQueue, holdUntil, capAllowed, dayCap, threeClockOk, luKey, t2RoundAlbum, scorersCapture, dzHM, asList, crestFor, crestMatch, crestList, crestTsdb, cardCrests, crestLayers, NAT_ISO, sha16, claimOnce, unclaim, evKey, zernioFind, ytRun, fixturesRun, onThisDayRun, spHandle, spDecide, spFresh, postStory, storyDrain, ftStar, playerPk, ppLayers, portraitFor, getLastSc, SP, spDO, isBanned, uaeOk, uaeLive, wrapState, kcHandle, kvUsage, KV_ONLY, _setBanUae, run, bufferPost, bufferPost0, zernioPost, woopPost, shapelessPost, hermosoPost, classifyFbErr, pubHealth, cxSetBudget, cxTsdbCrest, cupsTick, cxActive, cxGroupTick, cxRoundTick, cxFinalTick, cxFinalPost, cxRoundTies, cxMatchCard, cxMatchLayers, cxStandings, cxCards, cxGroupLayers, cxChain, cxNames, cxWikiBoxes, cxClinched, cxCrestPrep, cxPrep, cxComps, CX_GROUPS, CX_ROUNDS, CX_FINALS, CUPS_WIN, bracketRun, cupDay, cupRun, cupNote, cupSide, roundAr, table2Tick, t2Form, t2Standings, t2Layers, t2Render, t2Caption, T2_COMPS, teamKey, teamQual, playerKey, toArabic, resolve, resolveCheap, cardUrl, scorersBlock, espnScorersFallback, parseScore, tr, pl, teamLookup, playerLookup, guardText, guardImageUrl, translitName, phonOK, resolveNames, tagify, bigTeam, coachOf, groupedLines, POSRANK, POSGRP_AR, koDtLine, espnStatsFor, statsCardUrl, fifaRankingFetch, fifaRankingFetchFifa, fifaRankingFetchWiki, fifaIsoDate, fotmobReferee, refereeLine, rankingCardUrl, rankingCaption, rankingTick, rankingSeed, fifaRowAr, fifaDateStr, kickoffTick, koDecide, koGatePass, koCaption, koFetchDay, koKey, koPublish };
 export const getCard = () => CARD;
 export const setClaimCrit = (v) => { CLAIM_CRIT = !!v; };
 export const getKvLvl = () => KV_LVL;
