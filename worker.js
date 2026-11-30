@@ -934,9 +934,9 @@ async function upgradeGuardianPhotos(...lists) {
 function parseRssItems(xml, feedUrl, maxItems = MAX_ITEMS_PER_FEED) {
   const items = [];
   // RSS <item> blocks first, then Atom <entry> blocks.
-  const blocks = [...xml.matchAll(/<item>([\s\S]*?)<\/item>/gi)].map((m) => m[1]);
+  const blocks = [...xml.matchAll(/<item(?:\s[^>]*)?>([\s\S]*?)<\/item>/gi)].map((m) => m[1]); // attribute-tolerant: RDF <item rdf:about="…"> parsed to zero items
   if (blocks.length === 0) {
-    for (const m of xml.matchAll(/<entry>([\s\S]*?)<\/entry>/gi)) blocks.push(m[1]);
+    for (const m of xml.matchAll(/<entry(?:\s[^>]*)?>([\s\S]*?)<\/entry>/gi)) blocks.push(m[1]); // same: namespaced Atom <entry xmlns:…> parsed to zero items
   }
   for (const b of blocks.slice(0, maxItems)) {
     const title = tagContent(b, "title");
