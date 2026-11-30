@@ -204,7 +204,7 @@ const NON_SOCCER_SPORTS = [
 ];
 function isNonSoccerSports(text) {
   const t = String(text || "").toLowerCase();
-  return NON_SOCCER_SPORTS.some((w) => t.includes(w));
+  return NON_SOCCER_SPORTS.some((w) => new RegExp("\\b" + w + "\\b").test(t)); // whole-word: "nfl" must not match conflict/influence, "nba" must not match unbalanced
 }
 
 const CATEGORY_META = {
