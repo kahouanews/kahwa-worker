@@ -9213,6 +9213,17 @@ async function readBreakingEvents(env, date, nowMs = Date.now()) {
       .map((ev) => (ev && !ev.identity && ev.title ? { ...ev, identity: extractStoryIdentity(ev.title, "") } : ev));
   } catch { return []; }
 }
+// Strict read for the breaking pick: a rejected KV get or corrupt payload
+// throws so the caller can fail closed. A missing key still returns [].
+async function readBreakingEventsStrict(env, date, nowMs = Date.now()) {
+  const raw = await env.KAHWA_STATE.get(breakingEventsKey(date));
+  if (raw == null) return [];
+  const arr = JSON.parse(raw);
+  if (!Array.isArray(arr)) throw new TypeError("invalid breaking events payload");
+  return arr
+    .filter((ev) => isLiveBreakingEvent(ev, nowMs))
+    .map((ev) => (ev && !ev.identity && ev.title ? { ...ev, identity: extractStoryIdentity(ev.title, "") } : ev));
+}
 // Today + yesterday (D13): closes the midnight rollover — an event
 // posted late at night is still the same event on the next date key.
 // SHARED STORY-EVENT DEDUPE (fix 2026-11-26): the window unions the
@@ -9231,6 +9242,21 @@ async function readBreakingEventsWindow(env, date, nowMs = Date.now()) {
       return [...today, ...yesterday];
     })(),
     readStoryEventsWindow(env, "sports", date, nowMs),
+  ]);
+  return [...legacy, ...shared];
+}
+// Pick-only strict window: a rejected read from either legacy breaking key
+// or the shared sports-event window must fail the breaking pick closed.
+async function readBreakingEventsWindowStrict(env, date, nowMs = Date.now()) {
+  const [legacy, shared] = await Promise.all([
+    (async () => {
+      const [today, yesterday] = await Promise.all([
+        readBreakingEventsStrict(env, date, nowMs),
+        readBreakingEventsStrict(env, prevAlgiersDate(date), nowMs),
+      ]);
+      return [...today, ...yesterday];
+    })(),
+    readStoryEventsWindowStrict(env, "sports", date, nowMs),
   ]);
   return [...legacy, ...shared];
 }
@@ -11949,7 +11975,12 @@ async function pickBreakingItem(env, date, nowMs) {
   const seen = new Set(seenRaw ? JSON.parse(seenRaw) : []);
   // D13: today + yesterday's events (midnight rollover) + the 72 h
   // match registry the slot pick reads (breaking never read it).
-  const events = await readBreakingEventsWindow(env, date, nowMs);
+  let events;
+  try {
+    events = await readBreakingEventsWindowStrict(env, date, nowMs);
+  } catch {
+    return { picked: null, reason: "breaking-events-kv-unavailable", seen, unimportant: 0, eventDupes: 0, matchDupes: 0 };
+  }
   const postedMatches = await loadPostedMatches(env, "sports");
   const postedMatchKeys = new Set(postedMatches.map((e) => e.m));
   let best = null, bestScore = -1, unimportant = 0, eventDupes = 0, matchDupes = 0;
