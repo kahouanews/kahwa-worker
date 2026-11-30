@@ -944,7 +944,9 @@ function parseRssItems(xml, feedUrl, maxItems = MAX_ITEMS_PER_FEED) {
     // Atom links are <link href="..."/>; RSS links are <link>...</link>.
     let link = tagContent(b, "link");
     if (!link) {
-      const lm = b.match(/<link[^>]*href=["']([^"']+)["']/i);
+      const lms = [...b.matchAll(/<link\b[^>]*>/gi)];
+      const lmPick = lms.find((m) => !/\brel=["']/i.test(m[0]) || /\brel=["']alternate["']/i.test(m[0])) || lms[0]; // Atom: the article is rel="alternate" (or no rel); the first <link> can be rel="replies" (Blogger) and published the comments-feed URL as the post link
+      const lm = lmPick && lmPick[0].match(/href=["']([^"']+)["']/i);
       if (lm) link = lm[1];
     }
     const guid = tagContent(b, "guid") || link || title;
@@ -982,6 +984,7 @@ function parseJsonFeed(text, feedUrl, maxItems = MAX_ITEMS_PER_FEED) {
         link: it.url || it.external_url || "",
         guid: it.id || it.url || it.title || "",
         description: cleanText(it.content_text || it.summary || ""),
+        pubDate: String(it.date_published || ""), // JSON feed publish time; without it every item was undated and skipped at pick. No date_modified fallback (same rule as Atom <updated>, H1)
       };
       // JSON Feed `image` / `banner_image`, same normalization as RSS.
       const image = normalizeFeedImage(it.image || it.banner_image || "", feedUrl);
