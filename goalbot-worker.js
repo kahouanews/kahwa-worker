@@ -169,7 +169,7 @@ async function gemName(env, latin, kind, team) { // Gemini via service binding V
       const j = await r.json(); const t = cleanAr(((j.candidates || [])[0]?.content?.parts || []).filter((p) => !p.thought).map((p) => p.text || "").join("").split("\n")[0].replace(/["«».]/g, ""));
       if (AR(t)) {
         let a = kind === "T" ? t.replace(/^(?:نادي|فريق)\s+(?=\S)/, "") : t;
-        const arabicOrigin = /\b(?:mo?hamm?e?d|ahmed|ahmad|abd|abdel|ben|bin|el|al|youssef|yousef|youcef|ibrahim|ismail|ismael|omar|ali|hassan|hussein|houssem|karim|khalil|said|saad|sofiane|soufiane|riyad|riad|yacine|yassine|amine|mehdi|nabil|rachid|zakaria|ayoub|bilal|hamza|walid|anis|ilyes|ilias|nasser|salah|mahmoud|mostafa|moustapha)\b/i.test(nmBase(latin));
+        const arabicOrigin = /\b(?:mo?hamm?e?d|ahmed|ahmad|abd|abdel|abdullah|ben|bin|el|al|youssef|yousef|youcef|yusuf|ibrahim|ismail|ismael|omar|ali|hassan|hussein|houssem|karim|khalil|said|saad|sofiane|soufiane|riyad|riad|yacine|yassine|amine|mehdi|nabil|rachid|zakaria|ayoub|bilal|hamza|walid|anis|ilyes|ilias|nasser|salah|mahmoud|mostafa|moustapha|tariq|tarek|samir)\b/i.test(nmBase(latin));
         if (!arabicOrigin) a = a.replace(/ص/g, "س").replace(/ط/g, "ت").replace(/ض/g, "د").replace(/ظ/g, "ز").replace(/ح/g, "ه"); // European names: plain letters, as the Arabic press writes them
         return a;
       }
@@ -190,7 +190,7 @@ async function resolveNames(names, env, budget = 6) {
     if (c && AR(c)) { const t = teamKey(nmOf(tn)); got[tn] = tn[0] === "T" ? c + (t.youth ? ` تحت ${t.youth} سنة` : "") + (t.women ? " للسيدات" : "") : c; how[tn] = "cache"; continue; }
     miss.push(tn);
   }
-  const save = (tn, a, h) => { got[tn] = a; how[tn] = h; if (env) env.STATE.put(ck(tn), a.replace(/ (?:للسيدات|تحت \d+ سنة)$/, "")); };
+  const save = (tn, a, h) => { got[tn] = a; how[tn] = h; if (env) env.STATE.put(ck(tn), a.replace(/(?: (?:للسيدات|تحت \d+ سنة))+$/, "")); }; // strip ALL trailing qualifiers (either order) so restore cannot re-append a duplicate
   // 1) English Wikipedia (redirects) -> Arabic langlink / Wikidata label, one batched request
   const wq = miss.slice(0, 48).map((tn) => {
     const n = nmOf(tn).replace(/^(?:[A-Z][a-z]?\.\s*)+/, ""), t = teamKey(n);
@@ -246,7 +246,7 @@ async function resolveNames(names, env, budget = 6) {
     if (ini) continue; // initial form not verified above: no unverifiable guesses (arwiki/Gemini) -> surname-only transliteration below
     try { // Arabic Wikipedia full-text search for the Latin spelling (Arabic articles quote the Latin name in the lead)
       const s = await (await fetch(`https://ar.wikipedia.org/w/api.php?action=query&format=json&list=search&srlimit=5&srsearch=${encodeURIComponent('"' + latin + '"' + (kind === "P" ? " كرة القدم" : " نادي"))}`, WUA)).json();
-      const cand = (s.query?.search || []).map((x) => cleanAr(x.title).replace(/^نادي\s+(?=\S)/, "")).find((a) => goodAr(a, latin, kind) && phonOK(latin, a, 0.65) && (kind !== "T" || a.split(/\s+/).length <= latin.split(/\s+/).length));
+      const cand = (s.query?.search || []).map((x) => cleanAr(x.title).replace(/^نادي\s+(?=\S)/, "")).find((a) => goodAr(a, latin, kind) && phonOK(latin, a, 0.65) && (kind !== "T" || a.split(/\s+/).length <= latin.split(/[\s-]+/).length)); // hyphen-aware Latin count, like goodAr (Saint-Germain -> two Arabic words)
       if (cand) { save(tn, cand, "arwiki-search"); continue; }
     } catch {}
     const g = await gemName(env, latin, kind, team);
@@ -384,7 +384,8 @@ function scorersBlock(texts, sc) {
     const s2 = parseScore(line.replace(/\s\((?!agg)[^)]*\)/g, "")); if (!s2 || teamKey(s2.home).k !== teamKey(sc.home).k || teamKey(s2.away).k !== teamKey(sc.away).k) continue; // 2026-11-15: teamKey compare — "Bosnia-Herzegovina" vs "Bosnia and Herzegovina" are the same team
     byScore.set(`${s2.hs}-${s2.as}`, g);
   }
-  const goals = [...byScore.values()].filter((g) => g).sort((a, b) => eval(a.min) - eval(b.min));
+  const minNum = (m) => String(m).split("+").reduce((s, p) => s + (parseInt(p, 10) || 0), 0); // "90+4" -> 94, numeric sort without eval()
+  const goals = [...byScore.values()].filter((g) => g).sort((a, b) => minNum(a.min) - minNum(b.min));
   if (!goals.length || goals.length !== +sc.hs + +sc.as) return ""; // never publish an incomplete or wrong list
   const per = {};
   const lines = [sc.home, sc.away].map((team) => {
@@ -404,7 +405,7 @@ function ftLine(sc) {
   return hs > as ? `🏁 نهاية المباراة بفوز ${flagOf(sc.home)}${h} على ${flagOf(sc.away)}${a}` : `🏁 نهاية المباراة بفوز ${flagOf(sc.away)}${a} على ${flagOf(sc.home)}${h}`;
 }
 // ESPN fallback for the scorers list when the feed never posted the goals (Uganda-Botswana 2026-11-14: the caf actor posted FT but the goals sat past the fetch window). ESPN summary details carry minute + team but NO scorer names, so the fallback lists team + minute only.
-const ESPN_FALLBACK_LG = (lg) => { const L = String(lg || ""); if (/Africa Cup/i.test(L)) return /Qualif/i.test(L) ? "caf.nations_qual" : "caf.nations"; if (/Nations League/i.test(L)) return "uefa.nations"; if (/World Cup/i.test(L) && /Qualif/i.test(L)) return "fifa.worldq"; if (/^Premier League$/i.test(L)) return "eng.1"; if (/^La Liga$/i.test(L)) return "esp.1"; if (/^Serie A$/i.test(L)) return "ita.1"; if (/^Bundesliga$/i.test(L)) return "ger.1"; if (/^Ligue 1$/i.test(L)) return "fra.1"; if (/Champions League/i.test(L)) return "uefa.champions"; if (/Europa League/i.test(L) && !/Conference/i.test(L)) return "uefa.europa"; if (/CAF Champions League/i.test(L)) return "caf.champions"; if (/CAF Confederation Cup/i.test(L)) return "caf.confed"; return ""; }; // extended 2026-11-14 (merged stats card): top leagues too — same fail-closed mapping, also feeds the scorers fallback
+const ESPN_FALLBACK_LG = (lg) => { const L = String(lg || ""); if (/Africa Cup/i.test(L)) return /Qualif/i.test(L) ? "caf.nations_qual" : "caf.nations"; if (/Nations League/i.test(L)) return "uefa.nations"; if (/World Cup/i.test(L) && /Qualif/i.test(L)) return "fifa.worldq"; if (/^Premier League$/i.test(L)) return "eng.1"; if (/^La Liga$/i.test(L)) return "esp.1"; if (/^Serie A$/i.test(L)) return "ita.1"; if (/^Bundesliga$/i.test(L)) return "ger.1"; if (/^Ligue 1$/i.test(L)) return "fra.1"; if (/CAF Champions League/i.test(L)) return "caf.champions"; if (/Conference/i.test(L)) return "uefa.europa.conf"; if (/Champions League/i.test(L)) return "uefa.champions"; if (/Europa League/i.test(L) && !/Conference/i.test(L)) return "uefa.europa"; if (/CAF Confederation Cup/i.test(L)) return "caf.confed"; return ""; }; // extended 2026-11-14 (merged stats card): top leagues too — same fail-closed mapping, also feeds the scorers fallback
 // FotMob matchDetails (same FMUA headers as the referee leg): one call gives goals + stats.
 // The fm id IS the FotMob match id ("fm" + mt.id), so no ESPN-id resolution is needed here.
 async function fmDetails(env, mid) {
@@ -448,13 +449,14 @@ function fmStatsFrom(det) { // same shape as espnStatsFor {home, away} with stri
 }
 async function espnScorersFallback(env, sc) {
   const lg = ESPN_FALLBACK_LG(sc.league); if (!lg) return null;
-  const evs = await espnEvents(env, lg, ymd(new Date()));
-  const e = (evs || []).find((x) => teamKey(x.home || "").k === teamKey(sc.home).k && teamKey(x.away || "").k === teamKey(sc.away).k) || (evs || []).find((x) => teamKey(x.home || "").k === teamKey(sc.away).k && teamKey(x.away || "").k === teamKey(sc.home).k);
+  const findEv = (evs) => (evs || []).find((x) => teamKey(x.home || "").k === teamKey(sc.home).k && teamKey(x.away || "").k === teamKey(sc.away).k) || (evs || []).find((x) => teamKey(x.home || "").k === teamKey(sc.away).k && teamKey(x.away || "").k === teamKey(sc.home).k);
+  let e = findEv(await espnEvents(env, lg, ymd(new Date())));
+  if (!e) e = findEv(await espnEvents(env, lg, ymdShift(ymd(new Date()), -1))); // previous day too: a ~23:30Z kickoff reaches FT after midnight UTC, but the event is listed under the kickoff day
   if (!e) return null;
   if (String(e.id).startsWith("fm")) { const det = await fmDetails(env, String(e.id).slice(2)); return det ? fmScorersFrom(det, sc) : null; } // FotMob id IS the FotMob match id: goals + names from matchDetails
   const j = await (await fetch(`https://site.api.espn.com/apis/site/v2/sports/soccer/${lg}/summary?event=${e.id}`, EH)).json();
   const det = ((j.header || {}).competitions || [{}])[0].details || [];
-  const goals = det.filter((d) => d && d.clock && d.clock.displayValue && d.team && d.team.displayName && d.scoringPlay !== false).map((d) => ({ min: String(d.clock.displayValue).replace("'", ""), team: d.team.displayName })); // 2026-11-15: scoringPlay !== false — a card in the details list must not break the 5-goal count
+  const goals = det.filter((d) => d && d.clock && d.clock.displayValue && d.team && d.team.displayName && d.scoringPlay !== false).map((d) => ({ min: String(d.clock.displayValue).replace(/'/g, ""), team: d.team.displayName })); // 2026-11-15: scoringPlay !== false — a card in the details list must not break the 5-goal count
   if (!goals.length || goals.length !== +sc.hs + +sc.as) return null;
   goals.sort((a, b) => parseInt(a.min) - parseInt(b.min));
   const per = {};
