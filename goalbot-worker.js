@@ -1921,6 +1921,13 @@ async function shapelessPost(env, text, image = "", video = "", fbType = "post")
   return ok ? { ok: true, as: video && fbType === "reel" ? "post" : fbType } : false;
 }
 
+// Day counters (bday:/hday: family): a corrupt KV value must never disable a cap.
+// parseInt("CORRUPT") is NaN, NaN >= cap is false (fail-open), and String(NaN + 1)
+// is "NaN", so the corruption self-perpetuates all day. Clamp corrupt/negative
+// reads to 0 (self-heal), the way coolMark already does with (+... || 0).
+// perfile/fix-wg-h (wg22-F01 + wg23-F01): one fix, read side + write side.
+const dayCount = async (env, key) => { const v = parseInt((await env.STATE.get(key)) || "0", 10); return Number.isFinite(v) && v >= 0 ? v : 0; };
+
 // ===== Hermoso (5th publisher, free, publishing costs no credits per hermoso.ai/docs/api; 60 writes/min). Facebook Page text/image/video/multi-photo.
 // No Facebook story/reel. Media must be Hermoso-hosted: POST /v1/media?url=. Secret HERMOSO_KEY, vars HERMOSO_ON, HERMOSO_PAGE.
 // KV: hskip (429 / auth / connector / 402 insufficient_credits), hok, herr, hday:<date> (count only, no cap).
@@ -1977,12 +1984,21 @@ async function hermosoPost(env, text, image = "", video = "", fbType = "post") {
       }
     }
   } catch (e) { why = why || String(e).slice(0, 300);
-    if (hSent && !hResp) { ok = true; why = "assumed (POST sent, no answer): " + why; }
+    // perfile/fix-wg-h (wg22-hermoso-F01): only a post-send timeout may have published
+    // server-side (never risk a duplicate). A fetch throw raised before the request
+    // could reach Hermoso (DNS/connect/TLS: TypeError "fetch failed") cannot have
+    // published anything, so fail and let the next publisher in the chain try.
+    if (hSent && !hResp && e && e.name === "TimeoutError") { ok = true; why = "assumed (POST sent, no answer): " + why; }
   }
   const dk = "hday:" + new Date().toISOString().slice(0, 10);
-  if (pid) await env.STATE.put(dk, String(parseInt((await env.STATE.get(dk)) || "0") + 1), { expirationTtl: 172800 });
-  if (!ok) await env.STATE.put("herr", JSON.stringify({ t: new Date().toISOString(), why, pid, type: fbType, cls: classifyFbErr(why), text: text.slice(0, 80) }), { expirationTtl: 1209600 });
-  else await env.STATE.put("hok", JSON.stringify({ t: new Date().toISOString(), pid, type: fbType, note: why, raw: JSON.stringify(RAW_H || null).slice(0, 900) }), { expirationTtl: 1209600 });
+  // perfile/fix-wg-h (wg22-F01): corrupt hday: reads as 0, never re-written as "NaN".
+  // perfile/fix-wg-h (wg22-F02): bookkeeping after a successful publish must never be
+  // able to turn the success into a failure (a KV throw here used to escape and the
+  // chain published the same post again). Guard each put, file idiom (cf. bufferPost's
+  // own STATE.delete guard in the chain catch).
+  if (pid) await env.STATE.put(dk, String((await dayCount(env, dk)) + 1), { expirationTtl: 172800 }).catch(() => {});
+  if (!ok) await env.STATE.put("herr", JSON.stringify({ t: new Date().toISOString(), why, pid, type: fbType, cls: classifyFbErr(why), text: text.slice(0, 80) }), { expirationTtl: 1209600 }).catch(() => {});
+  else await env.STATE.put("hok", JSON.stringify({ t: new Date().toISOString(), pid, type: fbType, note: why, raw: JSON.stringify(RAW_H || null).slice(0, 900) }), { expirationTtl: 1209600 }).catch(() => {});
   return ok ? { ok: true, as: video && fbType === "reel" ? "post" : fbType } : false;
 }
 
@@ -2031,12 +2047,17 @@ async function bufferPost0(env, text, image = "", video = "", fbType = "post") {
   if (env.BUFFER_ON !== "true" || !env.BUFFER_KEY) return false;
   if (await env.STATE.get("bskip")) return false; // Buffer/Facebook daily limit hit today -> straight to Make until 00:00 UTC
   const day = "bday:" + new Date().toISOString().slice(0, 10);
-  const n = parseInt((await env.STATE.get(day)) || "0");
-  if (n >= parseInt(env.BUFFER_DAILY || "230")) return false; // free API: 250 req/24h
+  // perfile/fix-wg-h (wg22-F01 + wg23-F01): corrupt bday: reads as 0, so the cap keeps
+  // guarding instead of failing open; a non-numeric BUFFER_DAILY falls back to 230.
+  // The write at the tail (String(n + 1)) can no longer write "NaN": n is finite here.
+  const n = await dayCount(env, day);
+  const _cap = parseInt(env.BUFFER_DAILY || "230", 10);
+  if (n >= (Number.isFinite(_cap) && _cap > 0 ? _cap : 230)) return false; // free API: 250 req/24h
   const assets = video ? [{ video: { url: video } }] : asList(image).map((u) => ({ image: { url: u } })); // album = several images
   const query = `mutation P($i: CreatePostInput!) { createPost(input: $i) { ... on PostActionSuccess { post { id status } } ... on MutationError { message } } }`;
   const input = { text, channelId: env.BUFFER_CHANNEL || "6adf24302f1f5ed648d6e3a0", schedulingType: "automatic", mode: "shareNow", metadata: { facebook: { type: fbType } }, assets };
-  let ok = false, why = "", bResp = false;
+  let ok = false, why = "", bResp = false, unknown = false; // unknown: createPost threw with no
+  // response AND the lookup also failed — the outcome cannot be confirmed (wg23-F02).
   try {
     const r = await fetch("https://api.buffer.com", { method: "POST", signal: AbortSignal.timeout(40000), headers: { "content-type": "application/json", authorization: "Bearer " + env.BUFFER_KEY.trim() }, body: JSON.stringify({ query, variables: { i: input } }) });
     bResp = true;
@@ -2062,7 +2083,7 @@ async function bufferPost0(env, text, image = "", video = "", fbType = "post") {
         if (!E) throw new Error("no list");
         const hit = E.map((x) => x.node).find((p) => String(p.text || "").trim() === String(text).trim() && Date.now() - Date.parse(p.createdAt || 0) < 900e3);
         if (hit && !/error|fail/i.test(hit.status || "")) { ok = true; why = "found after timeout " + hit.status; }
-      } catch { ok = true; why = "assumed (no response, lookup failed): " + why; }
+      } catch { unknown = true; ok = true; why = "unknown (no response, lookup failed): " + why; }
     }
   }
   if (!ok && /maximum number of posts/i.test(why)) { // skip Buffer until next 00:00 UTC
@@ -2070,10 +2091,19 @@ async function bufferPost0(env, text, image = "", video = "", fbType = "post") {
     const exp = Math.floor(nx.getTime() / 1000);
     await env.STATE.put("bskip", why.slice(0, 200), exp - Date.now() / 1000 > 70 ? { expiration: exp } : { expirationTtl: 70 });
   }
-  await env.STATE.put(day, String(n + 1), { expirationTtl: 172800 });
-  if (!ok) await env.STATE.put("berr", JSON.stringify({ t: new Date().toISOString(), why, text: text.slice(0, 80) }), { expirationTtl: 1209600 });
-  else await env.STATE.put("bok", new Date().toISOString(), { expirationTtl: 1209600 });
-  return ok;
+  // perfile/fix-wg-h (wg23-F02): an unconfirmed outcome is NOT a success — it writes
+  // berr (with unknown:true) instead of stamping bok, so /health and the watchdog read
+  // Buffer as failed, not healthy. The return still carries ok:true so the chain
+  // breaks and no blind duplicate goes out (the post may have published server-side);
+  // the unknown flag marks it for any caller that inspects the result. The bday:
+  // counter still increments: the post may be out, so counting it protects the quota.
+  // Tail puts are guarded like hermosoPost's (wg22-F02 shape): a KV throw after a
+  // successful publish must never escape and re-enter the chain as a duplicate.
+  await env.STATE.put(day, String(n + 1), { expirationTtl: 172800 }).catch(() => {});
+  if (unknown) await env.STATE.put("berr", JSON.stringify({ t: new Date().toISOString(), why, text: text.slice(0, 80), unknown: true }), { expirationTtl: 1209600 }).catch(() => {});
+  else if (!ok) await env.STATE.put("berr", JSON.stringify({ t: new Date().toISOString(), why, text: text.slice(0, 80) }), { expirationTtl: 1209600 }).catch(() => {});
+  else await env.STATE.put("bok", new Date().toISOString(), { expirationTtl: 1209600 }).catch(() => {});
+  return unknown ? { ok: true, unknown: true } : ok;
 }
 // ===== Extras via ESPN public API + Arabic Wikipedia: fixtures, lineups, standings, top scorers, on this day =====
 Object.assign(TEAMS, { "Angers": "أنجيه", "Le Mans": "لومان", "Troyes": "تروا", "Lorient": "لوريان", "Lille": "ليل", "Toulouse": "تولوز", "Strasbourg": "ستراسبورغ", "Lens": "لانس", "Nantes": "نانت", "Brest": "بريست", "Metz": "ميتز", "Nice": "نيس", "Lyon": "ليون", "AS Monaco": "موناكو", "Stade Rennais": "رين", "AJ Auxerre": "أوكسير", "Le Havre AC": "لوهافر", "TSG Hoffenheim": "هوفنهايم", "SC Freiburg": "فرايبورغ", "AFC Bournemouth": "بورنموث", "Internazionale": "إنتر ميلان", "Brighton & Hove Albion": "برايتون" });
