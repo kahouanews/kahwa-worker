@@ -159,11 +159,12 @@ const NOV_H = "جاء ذلك بعد تشخيص إصابة والده في نوف
 }
 
 // ---------- §8 PINNED UNCHANGED: trio briefs NOT fixed here ----------
-// w20-F02 (BG noun misclassification) stays as a trio brief by design.
-// w19-F03 (modal/verb phantom months) and w20-F01 (unbound year) are
-// FIXED in phase 2 slice w02 — their PINs below now assert the fixed
-// behaviour. The other PIN still pins today's behaviour so any future
-// trio fix updates this file deliberately instead of silently changing it.
+// w19-F03 (modal/verb phantom months), w20-F01 (unbound year) and
+// w20-F02 (BG noun misclassification) are all FIXED in phase 2 slice
+// w02 — their PINs below now assert the fixed behaviour (w20-F02:
+// reporting-slot شخص + clause-initial عقد verb; the يعقد/سيعقد/عقدة
+// guards were already merged via PR #113). No PIN in this section
+// pins old behaviour any more.
 {
   const r = checkEventDate(NOV_DRAFT, "", { title: "Arsenal beat Chelsea 2-0 and Saka may return next week", pubDate: PUB });
   check("PIN w19-F03 'may' source no longer fails (fixed in phase 2 slice w02)", r.ok === true, JSON.stringify(r));
@@ -176,7 +177,7 @@ const NOV_H = "جاء ذلك بعد تشخيص إصابة والده في نوف
   const r = checkFactDate(
     "شخص مقرب قال إن ذلك حدث في نوفمبر الجاري", "",
     { title: "A close source spoke about the matter.", pubDate: PUB });
-  check("PIN w20-F02 شخص clause still unsupported (trio brief)", r.ok === false && r.why === "fact_month_unsupported", JSON.stringify(r));
+  check("PIN w20-F02 شخص clause now keeps its marker (fixed in phase 2 slice w02)", r.ok === true, JSON.stringify(r));
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);
