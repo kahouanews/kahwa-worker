@@ -12243,7 +12243,17 @@ function unparsedNumberIn(clause) {
   // count is unparseable as a scoreline by definition.
   const bare = (t) => t.replace(/^[وب]+/, "");
   for (const t of toks) if (words.includes(bare(t))) return t;
-  for (const t of toks) if (["ربع", "نصف", "ثلث"].includes(bare(t))) return t;
+  // w72-F01: a fraction word followed by النهائي/نهائي is a knockout-round
+  // name (ربع النهائي / نصف النهائي), not a number — skip it. A fraction
+  // after a goal count ("بثلاثة أهداف وربع") is still caught (the
+  // number-word branch above catches "بثلاثة" first in any case).
+  for (let i = 0; i < toks.length; i++) {
+    const t = toks[i];
+    if (!["ربع", "نصف", "ثلث"].includes(bare(t))) continue;
+    const next = toks[i + 1];
+    if (next && ["النهائي", "نهائي"].includes(bare(next))) continue;
+    return t;
+  }
   return null;
 }
 // Form/streak claims (R3/R4): "فوزاً واحداً فقط في سبع مباريات",

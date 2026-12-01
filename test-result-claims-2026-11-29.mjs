@@ -13,6 +13,7 @@ import {
   checkResultClaims, extractFormClaims, extractManagerClaims,
   stripResultClaims, espnTeamKey, ESPN_TEAM_IDS, gradeSlotDiag,
   arToLatinTeamMap, resultFactsBlock, resultRetryEligible,
+  checkClaimVsFixtures, espnFixturesVs, unparsedNumberIn,
 } from "./worker.js";
 
 let pass = 0, fail = 0;
@@ -440,6 +441,16 @@ const N1_B = "انضم المهاجم النرويجي يورغن ستراند �
   resetCfg();
   const r = await gate("", "فاز مانشستر سيتي على ليفربول بثلاثة أهداف وربع.");
   check("v2 unparsed claim carries score facts (TQ3)", r.ok === false && r.reason === "unparsed_result_claim" && r.facts && r.facts.kind === "score" && r.facts.score_for === 3 && resultRetryEligible(r) === true, JSON.stringify(r));
+}
+
+
+// ---------- w72-F01: fraction words that name a knockout round ----------
+{
+  check("w72-F01 semi-final name is not a number", unparsedNumberIn("فاز مانشستر سيتي على ليفربول وتأهل إلى نصف النهائي") === null, JSON.stringify(unparsedNumberIn("فاز مانشستر سيتي على ليفربول وتأهل إلى نصف النهائي")));
+  check("w72-F01 quarter-final name is not a number", unparsedNumberIn("فاز مانشستر سيتي على ليفربول في ربع النهائي") === null, JSON.stringify(unparsedNumberIn("فاز مانشستر سيتي على ليفربول في ربع النهائي")));
+  check("w72-F01 fraction after a goal count is still caught", unparsedNumberIn("فاز مانشستر سيتي على ليفربول بثلاثة أهداف وربع") !== null, JSON.stringify(unparsedNumberIn("فاز مانشستر سيتي على ليفربول بثلاثة أهداف وربع")));
+  check("w72-F01 control (no number) stays null", unparsedNumberIn("فاز مانشستر سيتي على ليفربول") === null, JSON.stringify(unparsedNumberIn("فاز مانشستر سيتي على ليفربول")));
+  check("w72-F01 prefixed round name stays null", unparsedNumberIn("فاز مانشستر سيتي على ليفربول وتأهل لنصف النهائي") === null, JSON.stringify(unparsedNumberIn("فاز مانشستر سيتي على ليفربول وتأهل لنصف النهائي")));
 }
 
 restoreFetch();
