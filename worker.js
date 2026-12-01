@@ -7292,13 +7292,13 @@ async function budgetRead(env, key) {
 async function budgetClaim(env, key, ttlS) {
   if (!env.KAHWA_STATE) return 1;
   const n = (await budgetRead(env, key)) + 1;
-  try { await env.KAHWA_STATE.put(key, String(n), { expirationTtl: ttlS }); } catch { /* best-effort; provider cap is the backstop */ }
+  try { await env.KAHWA_STATE.put(key, String(n), { expirationTtl: ttlS }); } catch (e) { log("budget_write_failed", { key, op: "claim", detail: String(e?.name || e).slice(0, 80) }); }
   return n;
 }
 async function budgetRefund(env, key, ttlS) {
   if (!env.KAHWA_STATE) return;
   const n = Math.max(0, (await budgetRead(env, key)) - 1);
-  try { await env.KAHWA_STATE.put(key, String(n), { expirationTtl: ttlS }); } catch { /* best-effort */ }
+  try { await env.KAHWA_STATE.put(key, String(n), { expirationTtl: ttlS }); } catch (e) { log("budget_write_failed", { key, op: "refund", detail: String(e?.name || e).slice(0, 80) }); }
 }
 function utcDayKey() { return new Date().toISOString().slice(0, 10); }
 function utcMonthKey() { return new Date().toISOString().slice(0, 7); }
