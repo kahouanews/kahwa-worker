@@ -9564,6 +9564,12 @@ function parseSlotParams(url, nowMs = Date.now()) {
     // %cjo:unixtime% is seconds; accept milliseconds too (>= 1e12
     // cannot be seconds before year 33658, so it must be ms).
     const ms = ts >= 1e12 ? ts : ts * 1000;
+    // w55-F02: no upper bound — a ts beyond the Date range makes
+    // `new Date(ms)` Invalid Date and algiersDate throws (RangeError),
+    // escaping as a 500 instead of the promised 400. The +1 h Algiers
+    // shift counts too: a ts whose Algiers instant overflows the Date
+    // range (e.g. exactly 8.64e15 ms) must also be a 400.
+    if (!Number.isFinite(ms) || Number.isNaN(new Date(ms).getTime()) || Number.isNaN(new Date(ms + 60 * 60 * 1000).getTime())) return { ok: false, error: "ts must be a unix timestamp" };
     date = algiersDate(new Date(ms));
   }
   if (!date) date = algiersDate(new Date(nowMs));
