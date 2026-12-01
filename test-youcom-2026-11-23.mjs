@@ -137,14 +137,20 @@ async function withFetch(stub, fn) {
 }
 {
   // Failure modes all return [] and never throw.
+  // w48-F02 (1 Dec 2026): a failed attempt IS claimed — a 429/5xx/
+  // timeout consumes a you.com request, so the local cap must count
+  // it. The old "without claiming a count" assertion encoded the
+  // defect this fix removes; the shared kv below counts the throw
+  // (1) then the 429 (2).
   const kv = kvMock();
   const throws = await withFetch(async () => { throw new Error("boom"); },
     async () => { silence(); try { return await searchYoucom({ KAHWA_STATE: kv }, "news"); } finally { unsilence(); } });
-  check("searchYoucom returns [] when fetch throws", throws.length === 0);
+  check("searchYoucom returns [] when fetch throws, and claims the attempt (w48-F02)",
+    throws.length === 0 && (await kv.get(todayKey)) === "1");
   const badStatus = await withFetch(async () => ({ ok: false, status: 429, text: async () => "" }),
     async () => { silence(); try { return await searchYoucom({ KAHWA_STATE: kv }, "news"); } finally { unsilence(); } });
-  check("searchYoucom returns [] on non-200 (e.g. 429) without claiming a count",
-    badStatus.length === 0 && (await kv.get(todayKey)) === null);
+  check("searchYoucom returns [] on non-200 (e.g. 429) and claims the attempt (w48-F02)",
+    badStatus.length === 0 && (await kv.get(todayKey)) === "2");
   const badSse = await withFetch(async () => ({ ok: true, status: 200, text: async () => SSE_GARBAGE }),
     async () => { silence(); try { return await searchYoucom({ KAHWA_STATE: kv }, "news"); } finally { unsilence(); } });
   check("searchYoucom returns [] on unparseable SSE", badSse.length === 0);
