@@ -8231,6 +8231,10 @@ async function searchYoucom(env, page) {
       return [];
     }
   } catch { /* cap read is best-effort; proceed */ }
+  // w48-F02 (1 Dec 2026): claim the attempt UP FRONT — a 429/5xx/timeout
+  // consumes a you.com request, so the local daily cap must count the
+  // attempt, not only successes. (Was: claim after res.ok only.)
+  await budgetClaim(env, key, YOUCOM_DAY_TTL_S);
   try {
     const res = await fetch(YOUCOM_MCP_URL, { method: "POST",
       headers: { "Content-Type": "application/json", "Accept": "application/json, text/event-stream", "User-Agent": "kahwa-worker/1.0" },
@@ -8238,7 +8242,6 @@ async function searchYoucom(env, page) {
         params: { name: "you-search", arguments: { query, count: 5, freshness: "day" } } }),
       signal: AbortSignal.timeout(10000) });
     if (!res.ok) { log("search_youcom_fail", { page, status: res.status }); return []; }
-    await budgetClaim(env, key, YOUCOM_DAY_TTL_S);
     const result = parseYoucomSSE(await res.text());
     const items = mapYoucomResults(result);
     log("search_youcom_used", { page, query, count: items.length });
