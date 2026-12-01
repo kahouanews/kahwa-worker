@@ -7693,7 +7693,20 @@ async function pickFreshItem(env, page, date, extraSeen = new Set(), extraMatche
   } catch {
     return { picked: null, reason: "seen-kv-unavailable", seen: new Set(), feedsChecked: feeds.length };
   }
-  const seen = new Set(seenRaw ? JSON.parse(seenRaw) : []);
+  // F-WAVE F-7 (27 Nov 2026) + w48-F01 fix (wave 6 w6w43): the parse
+  // must fail CLOSED too. A corrupt day-key parsed as an empty set
+  // would re-post the day's top article — the exact hazard F-7 closed
+  // for KV rejections — and a non-array JSON value would silently
+  // become a nonsense set (a JSON string becomes its chars). Same
+  // shape as the rejection arm above; the T+90 sweep retries.
+  let seen;
+  try {
+    const parsed = seenRaw ? JSON.parse(seenRaw) : [];
+    if (!Array.isArray(parsed)) throw new TypeError("seen payload is not an array");
+    seen = new Set(parsed);
+  } catch {
+    return { picked: null, reason: "seen-corrupt", seen: new Set(), feedsChecked: feeds.length };
+  }
   const nowMs = Date.now();
   // MATCH-DEDUP registry (2026-11-23): team pairs posted in the last
   // 72 h (KV), plus pairs posted by THIS burst call (in-memory —
@@ -7770,10 +7783,18 @@ async function pickFreshItem(env, page, date, extraSeen = new Set(), extraMatche
       // stories yield a key (result markers); transfer/presser items
       // return null and pass through untouched. The key is stashed
       // on the item for the registry write on publish.
-      const mk = extractMatchKey(it.title + " " + (it.description || ""), "en");
+      // MATCH-DEDUP pick-time (2026-11-23, w49-F01 fix wave 6 w6w43):
+      // judge BOTH alias tables, like the post-time check does (AR key
+      // + knownMk at L8114, AR||EN registry write at L8056). An
+      // Arabic-only pair used to slip the pick and kill the slot at
+      // post time with match-dup and no re-pick.
+      const mkEn = extractMatchKey(it.title + " " + (it.description || ""), "en");
+      const mkAr = extractMatchKey(it.title + " " + (it.description || ""), "ar");
+      const mk = mkEn || mkAr;
       if (mk) {
         it.matchKey = mk;
-        if (postedMatchKeys.has(mk)) { log("slot_skip_match_dup", { page, date, key: mk, title: (it.title || "").slice(0, 80) }); continue; }
+        const dupKey = (mkEn && postedMatchKeys.has(mkEn)) ? mkEn : (mkAr && postedMatchKeys.has(mkAr)) ? mkAr : null;
+        if (dupKey) { log("slot_skip_match_dup", { page, date, key: dupKey, title: (it.title || "").slice(0, 80) }); continue; }
       }
       // SHARED STORY-EVENT DEDUPE (fix 2026-11-26, FIFA 26 Nov): a
       // story already posted on THIS page — by a slot, a breaking
@@ -7786,7 +7807,10 @@ async function pickFreshItem(env, page, date, extraSeen = new Set(), extraMatche
       // title is fully contained in any earlier title naming both
       // teams). The winning item's identity is stashed for the
       // publish-time record.
-      if (!mk && !extractMatchKey(it.title + " " + (it.description || ""), "ar")) {
+      // (w49-F01: mk is null exactly when both tables missed, so the
+      // old second extractMatchKey("ar") call in this condition was
+      // redundant — the exemption is unchanged.)
+      if (!mk) {
         const sid = extractStoryIdentity(it.title, it.description);
         if (sid) it.storyIdentity = sid;
         if (storyEventMatches(sid, it.title, storyEvents, nowMs)) { log("slot_skip_story_dup", { page, date, identity: sid || null, title: (it.title || "").slice(0, 80) }); continue; }

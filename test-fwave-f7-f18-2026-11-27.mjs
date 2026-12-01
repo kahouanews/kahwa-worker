@@ -34,6 +34,19 @@ const LIV_MUN = {
   hash: "livmun-test-1",
   matchKey: MATCH_KEY,
 };
+// w6w43 (w49-F01 fixture): the SAME Liverpool–Man Utd match, but the
+// feed item is Arabic-titled — the EN alias table sees no pair in it,
+// the AR table yields the registry key "ليفربول|مانشستر يونايتد".
+// Verified live: extractMatchKey(ar,"en") === null,
+// extractMatchKey(ar,"ar") === MATCH_KEY, score 60, hasConcreteFact true.
+const AR_MUN = {
+  title: "ليفربول يفوز على مانشستر يونايتد 4-0 في أنفيلد",
+  description: "فاز ليفربول على مانشستر يونايتد بأربعة أهداف دون رد في أنفيلد، في مباراة سيطر عليها أصحاب الأرض منذ البداية وحتى النهاية. سجل سوبوسلاي (10') و ويرتز (13') و نغوموها (66') و مونوز (82') أهداف اللقاء.",
+  link: "https://example.com/liv-mun-ar",
+  guid: "liv-mun-ar-1",
+  pubDate: new Date().toUTCString(),
+  sourceName: "BBC",
+};
 // Alias draft: no team pair the extractor can see (nicknames only, no
 // score pattern), so extractMatchKey returns null — but the ITEM is the
 // posted Liverpool–Man Utd match. No numbers/dates, so the fact check
@@ -82,13 +95,16 @@ const FM_BUNDLE = { leagues: [{ matches: [{ id: 12345, home: { name: "Liverpool"
 // show the REAL consequence: on baseline the transient seen-read error
 // is swallowed and this top item IS picked (the duplicate post); on
 // patched code the pick holds with "seen-kv-unavailable".
-const FEED_XML = () =>
+const FEED_XML = (it = LIV_MUN) =>
   `<rss version="2.0"><channel><title>Test</title><item>` +
-  `<title>${LIV_MUN.title}</title>` +
-  `<description>${LIV_MUN.description}</description>` +
-  `<link>${LIV_MUN.link}</link><guid>${LIV_MUN.guid}</guid>` +
+  `<title>${it.title}</title>` +
+  `<description>${it.description}</description>` +
+  `<link>${it.link}</link><guid>${it.guid}</guid>` +
   `<pubDate>${new Date().toUTCString()}</pubDate>` +
   `</item></channel></rss>`;
+// w6w43: the feed item served by the mock is switchable so the
+// bilingual pick-time test can serve an Arabic-titled item instead.
+let currentFeedItem = LIV_MUN;
 // empty 200 (empty feeds, search legs tolerate empty). FotMob day
 // bundles return FM_BUNDLE; any other FotMob call fails (down).
 let geminiDrafts = [];
@@ -104,7 +120,7 @@ globalThis.fetch = async (url) => {
   }
   if (u.includes("fotmob")) throw new Error("fotmob down (simulated)");
   if (u.includes("rss") || u.includes("bbci.co.uk") || u.includes("theguardian.com") || u.includes("france24")) {
-    return new Response(FEED_XML(), { status: 200 });
+    return new Response(FEED_XML(currentFeedItem), { status: 200 });
   }
   return new Response("", { status: 200 });
 };
@@ -192,6 +208,58 @@ check("text draft yields the registry key", extractMatchKey(TEXT_DRAFT, "ar") ==
   geminiDrafts = [ALIAS_DRAFT]; geminiCalls = 0;
   const r = await postPickedItem(baseEnv(registryKv("news", [MATCH_KEY])), "news", "2026-11-27", { ...LIV_MUN }, new Set(), "slot:news:test", {}, 1, {});
   check("F-18 postPickedItem (news): known-key dup returns match-dup", r.ok === false && r.reason === "match-dup", JSON.stringify(r));
+}
+
+// ---------- (6) w6w43: w48-F01 seen-corrupt + w49-F01 bilingual pick-time key ----------
+// pickSafe: on BASELINE the corrupt-seen parse throws out of
+// pickFreshItem; surfacing the throw as a value keeps the file running
+// so every new check reports FAIL instead of aborting the suite.
+const pickSafe = async (env, page, date) => {
+  try { return await pickFreshItem(env, page, date); }
+  catch (e) { return { picked: "THREW", reason: "threw:" + e.constructor.name + ":" + String(e.message).slice(0, 80) }; }
+};
+// (6a) w48-F01: a present-but-corrupt (or non-array) seen day-key must
+// fail CLOSED like a KV rejection (F-7's principle in pickFreshItem):
+// no pick, so the day's top article is never re-posted blindly.
+{
+  const kv = makeKv({ "kahwa:seen:2026-11-27": "{bad json" });
+  const r = await pickSafe(baseEnv(kv), "sports", "2026-11-27");
+  check("w6w43 seen-corrupt: corrupt JSON -> no pick", r.picked === null, JSON.stringify(r));
+  check("w6w43 seen-corrupt: reason is seen-corrupt", r.reason === "seen-corrupt", JSON.stringify(r.reason));
+}
+{
+  const kv = makeKv({ "kahwa:seen:2026-11-27": "123" });
+  const r = await pickSafe(baseEnv(kv), "sports", "2026-11-27");
+  check("w6w43 seen-corrupt: non-array JSON number -> no pick", r.picked === null, JSON.stringify(r));
+  check("w6w43 seen-corrupt: reason is seen-corrupt (number)", r.reason === "seen-corrupt", JSON.stringify(r.reason));
+}
+{
+  const kv = makeKv({ "kahwa:seen:2026-11-27": "\"abc\"" });
+  const r = await pickSafe(baseEnv(kv), "sports", "2026-11-27");
+  check("w6w43 seen-corrupt: non-array JSON string -> no pick (not a char set)", r.picked === null, JSON.stringify(r));
+  check("w6w43 seen-corrupt: reason is seen-corrupt (string)", r.reason === "seen-corrupt", JSON.stringify(r.reason));
+}
+{
+  const kv = makeKv({ "kahwa:seen:2026-11-27": JSON.stringify(["deadbeef"]) });
+  const r = await pickFreshItem(baseEnv(kv), "sports", "2026-11-27");
+  check("w6w43 seen-corrupt control: valid array still picks the top item", r.picked !== null && (r.picked.title || "").includes("Liverpool"), JSON.stringify(r.picked && r.picked.title));
+}
+// (6b) w49-F01: pick time must judge BOTH alias tables, like post time
+// does — an Arabic-only pair in the 72 h registry must be skipped at
+// pick time (runner-up considered) instead of winning the pick and
+// dying at post time with match-dup and no re-pick.
+{
+  check("w6w43 fixture: AR item yields no EN key", extractMatchKey(AR_MUN.title + " " + AR_MUN.description, "en") === null, JSON.stringify(extractMatchKey(AR_MUN.title + " " + AR_MUN.description, "en")));
+  check("w6w43 fixture: AR item yields the registry key in AR", extractMatchKey(AR_MUN.title + " " + AR_MUN.description, "ar") === MATCH_KEY, JSON.stringify(extractMatchKey(AR_MUN.title + " " + AR_MUN.description, "ar")));
+  currentFeedItem = AR_MUN;
+  const r = await pickFreshItem(baseEnv(registryKv("sports", [MATCH_KEY])), "sports", "2026-11-27");
+  check("w6w43 bilingual pick: AR-only pair in registry -> no pick", r.picked === null, JSON.stringify(r && r.picked && r.picked.title));
+  const r2 = await pickFreshItem(baseEnv(registryKv("sports", [])), "sports", "2026-11-27");
+  check("w6w43 bilingual pick control: clean registry still picks the AR item", r2.picked !== null && (r2.picked.title || "").includes("ليفربول"), JSON.stringify(r2.picked && r2.picked.title));
+  check("w6w43 bilingual pick control: AR item stashes the AR key", r2.picked !== null && r2.picked.matchKey === MATCH_KEY, JSON.stringify(r2.picked && r2.picked.matchKey));
+  currentFeedItem = LIV_MUN;
+  const r3 = await pickFreshItem(baseEnv(registryKv("sports", [MATCH_KEY])), "sports", "2026-11-27");
+  check("w6w43 bilingual pick EN arm: EN pair in registry still skipped", r3.picked === null, JSON.stringify(r3 && r3.picked && r3.picked.title));
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);
