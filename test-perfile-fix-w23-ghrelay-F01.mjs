@@ -18,7 +18,7 @@ let upstreamCalls = 0;
 globalThis.fetch = async () => { upstreamCalls++; return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } }); };
 try {
   const ENV = { KAHWA_KEY: "SECRET" };
-  const req = (headers) => new Request("https://relay.example/user", { headers });
+  const req = (headers) => new Request("https://relay.example/repos/monobb558-pixel/kahwa-worker", { headers });
 
   // No key at all -> 403, no upstream call.
   upstreamCalls = 0;
@@ -38,7 +38,7 @@ try {
   check("unset KAHWA_KEY -> 403 (fail-closed)", r.status === 403, "status=" + r.status);
   check("unset KAHWA_KEY spends no upstream call", upstreamCalls === 0, "calls=" + upstreamCalls);
 
-  // Correct key -> relayed (control: /user still exists in the base file; F02 removes it separately).
+  // Correct key -> relayed (control uses a scoped path: F02 removed /user from the allowlist).
   upstreamCalls = 0;
   r = await relay.fetch(req({ "x-kahwa-key": "SECRET" }), ENV);
   check("correct x-kahwa-key -> 200", r.status === 200, "status=" + r.status);
