@@ -7752,7 +7752,21 @@ const SLOT_MIN_SCORE = 25;
 // excluding yesterday's stories (the F1 age tests now use 300 min
 // for "stale"). Slots are hourly; breaking keeps its own 30-min gate.
 const SLOT_MAX_AGE_MIN = 240;
-const SLOT_SCORE_RE = /(?<![\d-])\d{1,3}\s*-\s*\d{1,3}(?![\d-])/; // "2-1" — bounded so ISO dates / year ranges (2026-11-30, 2024-2026) do not score as results (w6w41, w45-F02 partial; "10-12 ديسمبر" still matches — trio question)
+const SLOT_SCORE_RE = /(?<![\d-])\d{1,3}\s*-\s*\d{1,3}(?![\d-])/; // "2-1" — bounded so ISO dates / year ranges (2026-11-30, 2024-2026) do not score as results (w6w41, w45-F02 partial; month-led ranges excluded by hasScoreline below, fix-everything w07)
+// Month names (Arabic + English): a "10-12 ديسمبر" date range is not a
+// scoreline (w45-F02 residual). A scoreline is never immediately
+// followed by a month name, so hasScoreline() rejects a match whose
+// next word is a month. Hamza variants included: the scorer text is
+// tashkeel-stripped but not hamza-folded. NOTE: plain \b cannot end an
+// Arabic month name (Arabic letters are not \w), so Arabic months use a
+// negative Arabic-letter lookahead instead, Latin months use \b.
+const SLOT_MONTH_RE = /^(?:(?:يناير|فبراير|مارس|أبريل|إبريل|ابريل|مايو|يونيو|يوليو|أغسطس|اغسطس|سبتمبر|أكتوبر|اكتوبر|نوفمبر|ديسمبر)(?![\u0600-\u06FF])|(?:january|february|march|april|may|june|july|august|september|october|november|december)\b)/;
+function hasScoreline(text) {
+  const m = SLOT_SCORE_RE.exec(text);
+  if (!m) return false;
+  const rest = text.slice(m.index + m[0].length).trimStart();
+  return !SLOT_MONTH_RE.test(rest);
+}
 const SLOT_DIGIT_RE = /[\d\u0660-\u0669\u06F0-\u06F9]/; // Latin + Arabic-Indic digits
 const SLOT_RESULT_VERBS = ["beat", "beats", "beaten", "win", "wins", "won", "drew", "drawn", "lost", "lose", "loses", "return", "returns", "returned", "scores", "scored", "nets", "netted", "sink", "sinks", "thrash", "thrashes", "thrashed", "demolish", "demolishes", "stun", "stuns", "stunned", "seal", "seals", "sealed", "فاز", "فازت", "يفوز", "خسر", "خسرت", "يخسر", "تعادل", "يتعادل", "عاد", "يعود", "يسجل", "سجل", "يهزم", "يتغلب", "يحسم", "حسم"];
 // Scoring verbs (fix 2026-11-21, slot-empty): a result told as
@@ -7865,7 +7879,7 @@ function scoreSlotItem(it) {
   const has = (...terms) => terms.some((w) => text.includes(w.toLowerCase()));
   let score = 0; const reasons = [];
   const add = (n, why) => { score += n; reasons.push(why); };
-  if (SLOT_SCORE_RE.test(text)) add(30, "score");
+  if (hasScoreline(text)) add(30, "score");
   if (has(...SLOT_RESULT_VERBS)) add(15, "result-verb");
   if (has(...SLOT_ANNOUNCE_VERBS)) add(15, "announce-verb");
   if (has(...SLOT_TRANSFER_VERBS)) add(20, "transfer");
@@ -7898,7 +7912,7 @@ function scoreSlotItem(it) {
 function hasConcreteFact(it) {
   const text = stripDiacritics(((it.title || "") + " " + (it.description || "")).toLowerCase());
   if (SLOT_DIGIT_RE.test(text)) return true;
-  if (SLOT_SCORE_RE.test(text)) return true;
+  if (hasScoreline(text)) return true;
   const has = (...terms) => terms.some((w) => text.includes(w.toLowerCase()));
   if (has(...SLOT_RESULT_VERBS) || has(...SLOT_ANNOUNCE_VERBS) || has(...SLOT_TRANSFER_VERBS) || has(...SLOT_ACCUSE_VERBS) || has(...SLOT_REPORT_VERBS) || has(...SLOT_EVENT_NOUNS) || has(...SLOT_NEWS_ENTITIES) || has(...SLOT_TECH_VERBS)) return true;
   if (has(...SLOT_KNOCKOUT_MARKERS) && has(...SLOT_TOP_COMPETITIONS)) return true;
