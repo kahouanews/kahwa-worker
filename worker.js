@@ -4298,7 +4298,8 @@ const MINUTE_WORD_EXTRA = {
   "الأول": 1, "الثاني": 2, "الثالث": 3, "الرابع": 4, "الخامس": 5,
   "السادس": 6, "السابع": 7, "الثامن": 8, "التاسع": 9, "العاشر": 10,
   "الحادي عشر": 11, "الثاني عشر": 12, "الثالث عشر": 13,
-  "الرابع عشر": 14, "الخامس عشر": 15,
+  "الرابع عشر": 14, "الخامس عشر": 15, "السادس عشر": 16,
+  "السابع عشر": 17, "الثامن عشر": 18, "التاسع عشر": 19,
 };
 let _minuteWordMap = null;
 function minuteWordMap() {
@@ -4320,7 +4321,7 @@ function extractDraftMinutes(text) {
   const words = minuteWordsAlt();
   const out = [];
   const num = (tok) => /^\d+$/.test(tok) ? +tok : minuteWordMap().get(tok);
-  const re1 = new RegExp(`بعد\\s+(\\d+|${words})\\s+دقيق[ةه]`, "g");
+  const re1 = new RegExp(`بعد\\s+(?:مرور\\s+)?(\\d+|${words})\\s+دقيق[ةه]`, "g");
   const re2 = new RegExp(`الدقيق[ةه]\\s+(?:ال)?(\\d+|${words})`, "g");
   let m;
   while ((m = re1.exec(t))) { const n = num(m[1]); if (n !== undefined) out.push(n); }
@@ -4336,17 +4337,26 @@ function extractSourceMinutes(text) {
   // inline literal in the while condition re-creates the regex on
   // every iteration, exec restarts at index 0 and the loop never ends
   // (caught by the first post-patch run hanging, 28 Nov 2026).
+  // Stoppage time FIRST: "90+1" is the 91st minute (press convention),
+  // not the 1st and not just the 90th — record the base AND the sum,
+  // and blank the span so the passes below do not ground the offset
+  // alone (w6w25, w28-F03). The base stays in the set: whether a draft
+  // claiming minute 90 for a 90+1 goal should also fail is still an
+  // open trio question (w28-F03 secondary note).
+  let rest = low;
+  const reStop = /(\d+)\s*\+\s*(\d+)'?/g;
+  rest = rest.replace(reStop, (_, a, b) => { set.add(+a); set.add(+a + +b); return " "; });
   const reOrd = /(\d+)(?:st|nd|rd|th)\s+minute/g;
-  while ((m = reOrd.exec(low))) set.add(+m[1]);
+  while ((m = reOrd.exec(rest))) set.add(+m[1]);
   const reMin = /(\d+)\s+minutes?\b/g;
-  while ((m = reMin.exec(low))) set.add(+m[1]);
+  while ((m = reMin.exec(rest))) set.add(+m[1]);
+  const reMinAfter = /minutes?\s+(\d+)/g;
+  while ((m = reMinAfter.exec(rest))) set.add(+m[1]); // "minute 72" / "Minute 72:" live-blog style (w6w25)
   const reApos = /(\d+)'/g;
-  while ((m = reApos.exec(low))) set.add(+m[1]);
-  const reStop = /(\d+)\s*\+\s*\d+/g;
-  while ((m = reStop.exec(low))) set.add(+m[1]); // stoppage-time base: "90+1" -> 90
+  while ((m = reApos.exec(rest))) set.add(+m[1]);
   const enWords = Object.keys(EN_WORD_NUMS).sort((a, b) => b.length - a.length).join("|");
   const reEn = new RegExp(`\\b(${enWords})\\s+minutes?\\b`, "g");
-  while ((m = reEn.exec(low))) set.add(EN_WORD_NUMS[m[1]]);
+  while ((m = reEn.exec(rest))) set.add(EN_WORD_NUMS[m[1]]);
   for (const n of extractDraftMinutes(s)) set.add(n); // Arabic minute contexts in the source
   return set;
 }
@@ -4380,7 +4390,7 @@ const APPOINTMENT_ANNOUNCE_RE = /(اعلن|اعلنت|يعلن|تعلن|تعيي
 function checkAppointmentRecency(headline, body, item) {
   const out = normTemporalAr((headline || "") + " " + (body || ""));
   const claimsNew = APPOINTMENT_NEWNESS_RE.test(out) ||
-    (APPOINTMENT_ROLE_NEW_RE.test(out) && /(الجديد|الجديدة|جديد)/.test(out));
+    (APPOINTMENT_ROLE_NEW_RE.test(out) && /(^|[^\u0600-\u06FF])(الجديد|الجديدة|جديد)([^\u0600-\u06FF]|$)/.test(out));
   if (!claimsNew) return { ok: true };
   const src = normTemporalAr((item?.title || "") + "\n" + slotSourceText(item || {}));
   if (APPOINTMENT_ANNOUNCE_RE.test(src)) return { ok: true };
@@ -4413,7 +4423,12 @@ function checkAppointmentRecency(headline, body, item) {
 const DUP_WORD_ALLOW = new Set(["جدا", "كثير", "كبير", "صغير", "سريع", "قوي", "طويل", "قصير", "جميل", "رائع", "مهم", "جيد", "حلو", "سعيد", "حزين", "قليل"]);
 function checkDuplicatedWords(headline, body) {
   const text = normTemporalAr((headline || "") + " " + (body || ""));
-  const toks = [...text.matchAll(/[\u0600-\u06FF]+/g)].map((m) => m[0]);
+  // Arabic punctuation (، ؛ ؟) sits inside the \u0600-\u06FF token class,
+  // so "نادي،" tokenised as one token and never matched "النادي" (w6w25).
+  // Strip leading/trailing punctuation from each token before comparing.
+  const toks = [...text.matchAll(/[\u0600-\u06FF]+/g)].map((m) => m[0])
+    .map((w) => w.replace(/^[\u0600-\u0605\u060C-\u061F\u066B\u066C]+|[\u0600-\u0605\u060C-\u061F\u066B\u066C]+$/g, ""))
+    .filter(Boolean);
   const strip1 = (w) => {
     const out = [];
     if (w.startsWith("ال") && w.length > 4) out.push(w.slice(2));
