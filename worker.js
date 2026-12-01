@@ -2012,6 +2012,24 @@ function extractChatText(data) {
     return { shape: "bad_json", text: null, finishReason: null, choices: 0, contentLen: null };
   }
   if (data.error && typeof data.error === "object") {
+    // A usable choice wins over an echoed error object (w15-F01):
+    // the shape glossary above promises error_payload only when
+    // there is "no usable choice". Probe the first choice with the
+    // same text extraction the classifier below uses; only a valid
+    // text returns ok, everything else falls through to error_payload.
+    const first = Array.isArray(data.choices) ? data.choices[0] || {} : {};
+    const firstMsg = first.message;
+    const firstContent = firstMsg && typeof firstMsg === "object" ? firstMsg.content : undefined;
+    const probe = typeof firstContent === "string" ? firstContent
+      : Array.isArray(firstContent)
+        ? firstContent.map((p) => (p && typeof p.text === "string" ? p.text : "")).join("")
+        : "";
+    if (validChatText(probe)) {
+      const trimmed = probe.trim();
+      return { shape: "ok", text: trimmed,
+        finishReason: typeof first.finish_reason === "string" ? first.finish_reason : null,
+        choices: data.choices.length, contentLen: trimmed.length };
+    }
     return { shape: "error_payload", text: null, finishReason: null,
       choices: Array.isArray(data.choices) ? data.choices.length : 0, contentLen: null,
       errorCode: String(data.error.code || "").slice(0, 80) };
@@ -2050,7 +2068,7 @@ function extractChatText(data) {
     return { shape: "ok", text: trimmed, finishReason, choices: choices.length, contentLen: trimmed.length };
   }
   if (trimmed === "") {
-    return { shape: "empty_content", text: null, finishReason, choices: choices.length, contentLen: 0 };
+    return { shape: hasReasoning ? "reasoning_only" : "empty_content", text: null, finishReason, choices: choices.length, contentLen: 0 };
   }
   return { shape: "short_reply", text: null, finishReason, choices: choices.length, contentLen: trimmed.length };
 }
@@ -2063,8 +2081,6 @@ function extractChatText(data) {
 const CHAT_RAW_RETRY_SHAPES = new Set(["empty_choices", "error_payload"]);
 
 async function callOpenAIChatRaw(env, endpoint, apiKey, model, messages, maxTokens, temperature) {
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), LLM_CHAT_TIMEOUT_MS);
   try {
     // One bounded retry, only for transient gateway shapes: a shed
     // 200 (empty choices / error payload) usually succeeds on the
@@ -2072,42 +2088,50 @@ async function callOpenAIChatRaw(env, endpoint, apiKey, model, messages, maxToke
     // walker's breaker owns those — and neither are content shapes.
     let last = { ok: false, status: 200, badShape: "empty_choices" };
     for (let attempt = 0; attempt < 2; attempt++) {
-      const res = await fetch(endpoint, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
-        body: JSON.stringify({ model, messages, max_tokens: maxTokens, temperature }),
-        signal: ctrl.signal,
-      });
-      if (!res.ok) {
-        // Failure handling mirrors callOpenAIChat exactly (same headers,
-        // same daily-exhaustion rule, same reset computation).
-        const retryAfter = parseRetryAfter(res.headers.get("retry-after"));
-        const remainingReq = res.headers.get("x-ratelimit-remaining-requests");
-        const dailyExhausted = res.status === 429 && remainingReq !== null && remainingReq.trim() === "0";
-        const resetMs = parseGoDurationMs(res.headers.get("x-ratelimit-reset-requests"));
-        const resetAt = dailyExhausted
-          ? (resetMs > 0 ? Date.now() + resetMs : nextMidnightUtcMs(Date.now()))
-          : 0;
-        log("llm_chat_error", { status: res.status, dailyExhausted });
-        return { ok: false, status: res.status, retryAfter, dailyExhausted, resetAt };
+      // Per-attempt timer (w15-F04): the retry gets its own 30 s
+      // budget — a slow first attempt that sheds must not consume
+      // the retry's time as well. Two attempts x 30 s still fits
+      // the 80 s chat chain budget (LLM_CHAT_BUDGET_MS).
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), LLM_CHAT_TIMEOUT_MS);
+      try {
+        const res = await fetch(endpoint, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
+          body: JSON.stringify({ model, messages, max_tokens: maxTokens, temperature }),
+          signal: ctrl.signal,
+        });
+        if (!res.ok) {
+          // Failure handling mirrors callOpenAIChat exactly (same headers,
+          // same daily-exhaustion rule, same reset computation).
+          const retryAfter = parseRetryAfter(res.headers.get("retry-after"));
+          const remainingReq = res.headers.get("x-ratelimit-remaining-requests");
+          const dailyExhausted = res.status === 429 && remainingReq !== null && remainingReq.trim() === "0";
+          const resetMs = parseGoDurationMs(res.headers.get("x-ratelimit-reset-requests"));
+          const resetAt = dailyExhausted
+            ? (resetMs > 0 ? Date.now() + resetMs : nextMidnightUtcMs(Date.now()))
+            : 0;
+          log("llm_chat_error", { status: res.status, dailyExhausted });
+          return { ok: false, status: res.status, retryAfter, dailyExhausted, resetAt };
+        }
+        const data = await res.json();
+        const parsed = extractChatText(data);
+        if (parsed.shape === "ok") {
+          return { ok: true, text: parsed.text };
+        }
+        last = { ok: false, status: 200, badShape: parsed.shape,
+          finishReason: parsed.finishReason, choices: parsed.choices,
+          contentLen: parsed.contentLen,
+          ...(parsed.errorCode ? { errorCode: parsed.errorCode } : {}) };
+        if (attempt === 0 && CHAT_RAW_RETRY_SHAPES.has(parsed.shape)) continue;
+        return last;
+      } finally {
+        clearTimeout(timer);
       }
-      const data = await res.json();
-      const parsed = extractChatText(data);
-      if (parsed.shape === "ok") {
-        return { ok: true, text: parsed.text };
-      }
-      last = { ok: false, status: 200, badShape: parsed.shape,
-        finishReason: parsed.finishReason, choices: parsed.choices,
-        contentLen: parsed.contentLen,
-        ...(parsed.errorCode ? { errorCode: parsed.errorCode } : {}) };
-      if (attempt === 0 && CHAT_RAW_RETRY_SHAPES.has(parsed.shape)) continue;
-      return last;
     }
     return last;
   } catch {
     return { ok: false, status: 0 };
-  } finally {
-    clearTimeout(timer);
   }
 }
 
@@ -2164,17 +2188,27 @@ async function callGeminiRaw(env, apiKey, model, messages, maxTokens, temperatur
       }
     );
     if (!res.ok) {
-      // Failure handling mirrors callGemini exactly (429 = daily
-      // exhaustion, reset at midnight Pacific).
-      const dailyExhausted = res.status === 429;
+      // A 429 is NOT always daily exhaustion (w15-F02): a per-minute
+      // RPM/TPM limit says so in the error body (quotaId
+      // "...PerMinute..." or "...requests per minute"), and knocking
+      // the leg out until Pacific midnight for a 60 s limit is wrong.
+      // Only a 429 whose body does NOT name a per-minute limit counts
+      // as daily exhaustion; an unreadable body keeps the old daily
+      // reading (fail-closed toward the previous behavior).
+      const errText = res.status === 429 ? await res.text().catch(() => "") : "";
+      const dailyExhausted = res.status === 429 && !/perminute|per minute/i.test(errText);
       log("llm_chat_error", { leg: "gemini", status: res.status, dailyExhausted });
       return { ok: false, status: res.status, retryAfter: 0, dailyExhausted, resetAt: dailyExhausted ? nextMidnightPacificMs(Date.now()) : 0 };
     }
     const data = await res.json();
     const text = data?.candidates?.[0]?.content?.parts?.map((p) => p.text || "").join("");
-    return validChatText(text)
-      ? { ok: true, text }
-      : { ok: false, status: 200 };
+    if (validChatText(text)) return { ok: true, text };
+    // Diagnosability (w15-F03): name the invalid-text shape like
+    // callOpenAIChatRaw does via extractChatText, so the /chat walker
+    // logs llm_chat_badshape instead of a bare 200.
+    return { ok: false, status: 200,
+      badShape: typeof text === "string" && text.trim() !== "" ? "short_reply" : "empty_content",
+      contentLen: typeof text === "string" ? text.trim().length : 0 };
   } catch {
     return { ok: false, status: 0 };
   } finally {
@@ -2191,6 +2225,11 @@ async function callWorkersAIRaw(env, model, messages, maxTokens, temperature, fa
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), LLM_CHAT_TIMEOUT_MS);
   try {
+    // Name the last invalid-text shape (w15-F03): without it the
+    // /chat walker logs a bare 200 for a short/empty Workers AI
+    // reply. Models that throw keep the old bare failure (no text
+    // was ever produced, so there is no shape to name).
+    let lastBad = null;
     for (const m of [model, ...(fallbacks || [])]) {
       let out = null;
       for (const opts of [{ reasoning_effort: "low" }, {}]) {
@@ -2213,9 +2252,10 @@ async function callWorkersAIRaw(env, model, messages, maxTokens, temperature, fa
       if (!out) continue;
       const text = workersAIText(out);
       if (validChatText(text)) return { ok: true, text };
-      // Invalid text on this model: try the next fallback model.
+      // Invalid text on this model: record the shape, then try the next fallback model.
+      lastBad = { badShape: text.trim() !== "" ? "short_reply" : "empty_content", contentLen: text.trim().length };
     }
-    return { ok: false, status: 200 };
+    return { ok: false, status: 200, ...(lastBad || {}) };
   } catch {
     return { ok: false, status: 0 };
   } finally {
