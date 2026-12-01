@@ -19,7 +19,7 @@ export default {
     } catch (e) {
       return new Response('bad gateway', { status: 502 }); // upstream (or request-body read) failed: a 502, not an unhandled worker exception (wk-ghrelay-F03)
     }
-    const oh = new Headers(); for (const k of ['content-type', 'x-oauth-scopes', 'location']) { const v = r.headers.get(k); if (v) oh.set(k, v); }
+    const oh = new Headers(); for (const k of ['content-type', 'x-oauth-scopes', 'location', 'x-ratelimit-remaining', 'x-ratelimit-reset', 'retry-after', 'etag']) { const v = r.headers.get(k); if (v) oh.set(k, v); }
     return new Response(r.body, { status: r.status, headers: oh });
   }
 };
