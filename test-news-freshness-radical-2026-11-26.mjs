@@ -90,6 +90,25 @@ check("1e parseSerperDate: 'an hour ago' parses to ~2 h (worst case)",
 check("1f parseSerperDate: '5 minutes ago' parses to ~6 min (worst case, still fresh)",
   (() => { const a = ageMin(parseSerperDate("5 minutes ago"), Date.now()); return a > 5.9 && a < 6.1; })(),
   "ageMin=" + ageMin(parseSerperDate("5 minutes ago"), Date.now()));
+// ---------- (1g-1j) w6w42: singular "a minute ago" + Arabic duals ----------
+// "a minute ago" is the standard 1-minute label and the duals قبل ساعتين /
+// قبل دقيقتين / قبل يومين are the standard Arabic labels for exactly 2
+// units (Google/Serper hl=ar). On the base worker all four returned ""
+// (undated) and were skipped by the 240-min age gate, so a fresh Serper
+// item was silently dropped; قبل ساعتين (true age 2h00-2h59) must PASS
+// the gate. Worst-case rule, same as 1a-1f: N units -> now - ((N+1)u - 1s).
+check("1g parseSerperDate: 'a minute ago' parses to ~2 min (worst case, still fresh)",
+  (() => { const a = ageMin(parseSerperDate("a minute ago"), Date.now()); return a > 1.9 && a < 2.1; })(),
+  "ageMin=" + ageMin(parseSerperDate("a minute ago"), Date.now()));
+check("1h parseSerperDate: 'قبل ساعتين' parses to ~180 min (worst case, passes the 240-min gate)",
+  (() => { const a = ageMin(parseSerperDate("قبل ساعتين"), Date.now()); return a > 175 && a < 185; })(),
+  "ageMin=" + ageMin(parseSerperDate("قبل ساعتين"), Date.now()));
+check("1i parseSerperDate: 'قبل دقيقتين' parses to ~3 min (worst case, still fresh)",
+  (() => { const a = ageMin(parseSerperDate("قبل دقيقتين"), Date.now()); return a > 2.9 && a < 3.1; })(),
+  "ageMin=" + ageMin(parseSerperDate("قبل دقيقتين"), Date.now()));
+check("1j parseSerperDate: 'قبل يومين' parses to ~4320 min (dated-old, fails the gate as old, not undated)",
+  (() => { const iso = parseSerperDate("قبل يومين"); const a = ageMin(iso, Date.now()); return iso !== "" && a > 4315 && a < 4325; })(),
+  "ageMin=" + ageMin(parseSerperDate("قبل يومين"), Date.now()));
 
 // ---------- (2) breakingAgeMin future-date guard (audit A H6) ----------
 check("2a breakingAgeMin: future-dated item -> Infinity (was negative, sorted FIRST)",

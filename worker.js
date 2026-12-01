@@ -7926,8 +7926,8 @@ async function searchKeenable(env, page) {
 // to exactly N units let ~5-h-old items pass the 240-min gate.
 // WORST-CASE rule: "N units ago" parses to now − (N+1) units + 1 s
 // ("4 hours ago" → age 4h59m59s → FAILS the gate; "3 hours ago" →
-// 3h59m59s → passes). Same rule for "an/a hour/day ago" and the
-// Arabic "قبل … واحدة/واحد" forms.
+// 3h59m59s → passes). Same rule for "an/a hour/day/minute ago" and the
+// Arabic "قبل … واحدة/واحد" forms and the dual "قبل ساعتين/دقيقتين/يومين".
 // ------------------------------------------------------------------
 const SERPER_NEWS_URL = "https://google.serper.dev/news";
 function parseSerperDate(raw) {
@@ -7943,6 +7943,7 @@ function parseSerperDate(raw) {
     return new Date(Date.now() - ((n + 1) * unitMs - 1000)).toISOString();
   }
   if (/^an?\s+hour\s+ago$/i.test(s)) return new Date(Date.now() - (2 * 3600000 - 1000)).toISOString();
+  if (/^an?\s+minute\s+ago$/i.test(s)) return new Date(Date.now() - (2 * 60000 - 1000)).toISOString();
   if (/^an?\s+day\s+ago$/i.test(s)) return new Date(Date.now() - (2 * 86400000 - 1000)).toISOString();
   m = s.match(/^قبل\s+(\d+)\s*(دقيقة|دقائق|ساعة|ساعات|يوم|أيام)$/);
   if (m) {
@@ -7954,6 +7955,11 @@ function parseSerperDate(raw) {
   if (/^قبل\s+ساعة\s+واحدة$/.test(s)) return new Date(Date.now() - (2 * 3600000 - 1000)).toISOString();
   if (/^قبل\s+دقيقة\s+واحدة$/.test(s)) return new Date(Date.now() - (2 * 60000 - 1000)).toISOString();
   if (/^قبل\s+يوم(\s+واحد)?$/.test(s)) return new Date(Date.now() - (2 * 86400000 - 1000)).toISOString();
+  // Dual forms ("exactly 2", e.g. قبل ساعتين = 2 hours ago): worst-case
+  // age is just under 3 units, so now - (3 units - 1 s), same rule as above.
+  if (/^قبل\s+ساعتين$/.test(s)) return new Date(Date.now() - (3 * 3600000 - 1000)).toISOString();
+  if (/^قبل\s+دقيقتين$/.test(s)) return new Date(Date.now() - (3 * 60000 - 1000)).toISOString();
+  if (/^قبل\s+يومين$/.test(s)) return new Date(Date.now() - (3 * 86400000 - 1000)).toISOString();
   m = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
   if (m) {
     const d = new Date(Date.UTC(parseInt(m[3], 10), parseInt(m[2], 10) - 1, parseInt(m[1], 10)));
