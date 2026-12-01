@@ -207,7 +207,7 @@ const NON_SOCCER_SPORTS = [
 ];
 function isNonSoccerSports(text) {
   const t = String(text || "").toLowerCase();
-  return NON_SOCCER_SPORTS.some((w) => t.includes(w));
+  return NON_SOCCER_SPORTS.some((w) => new RegExp("\\b" + w + "\\b").test(t)); // whole-word: "nfl" must not match conflict/influence, "nba" must not match unbalanced
 }
 
 const CATEGORY_META = {
@@ -13176,3 +13176,8 @@ export { checkResultClaims, extractFormClaims, extractManagerClaims, stripResult
 // Wave 6 w6w34 (2026-12-01): test-only exports for the template/scheduler
 // regression test (test-w6w34-template-sched-2026-12-01.mjs). No runtime behaviour.
 export { templateText, schedWebhooks, schedulerLegs };
+
+// Wave 6 w6w02 (1 Dec 2026): test-only export for the isNonSoccerSports
+// whole-word regression test (test-isnonsoccer-whole-word-2026-12-01.mjs).
+// No runtime behaviour.
+export { isNonSoccerSports, NON_SOCCER_SPORTS };
