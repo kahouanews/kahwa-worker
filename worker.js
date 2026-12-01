@@ -4972,11 +4972,17 @@ function checkAwardNames(headline, body, item) {
 // such as "عقد جديد" can pass a nameless Arabic-source draft. Latin
 // sources (the usual news-leg case) are exact.
 const RENEWAL_AR_MARKERS = ["تجديد العقد", "تمديد العقد", "تجديد عقده", "تمديد عقده", "جدد عقده", "مدد عقده", "يجدد عقده", "يمدد عقده", "عقدا جديدا", "عقد جديد", "وقع عقدا جديدا", "وقع عقد جديد"];
-const RENEWAL_EN_MARKERS = [/contract extension/i, /extends? (?:his |her |their |the )?contract/i, /renews? (?:his |her |their )?contract/i, /\brenewal\b/i, /new contract/i, /signs? new deal/i, /agreed (?:a )?new (?:deal|contract)/i];
+// w6w29: the marker list is contiguous phrases only, so the most natural
+// renewal phrasings miss it ("جدد النادي عقده", "مدد النادي عقد لاعبه" —
+// club/agent words sit between verb and عقد). Regex fallback: renewal
+// verb + عقد within 0-3 words. No \b (wrong for Arabic terms); \s/\S
+// only. Runs on the normTemporalAr draft, so forms are already normalised.
+const RENEWAL_AR_RE = /(جدد|مدد|يجدد|يمدد|تجديد|تمديد|وقع)\s+(?:\S+\s+){0,3}عقد/;
+const RENEWAL_EN_MARKERS = [/contract extension/i, /extend(?:s|ed)? (?:his |her |their |the )?contract/i, /renew(?:s|ed)? (?:his |her |their )?contract/i, /\brenewal\b/i, /new contract/i, /sign(?:s|ed)? (?:a )?new deal/i, /agreed (?:a )?new (?:deal|contract)/i];
 function checkNamedPersonRequired(headline, body, item) {
   const draft = normTemporalAr((headline || "") + " " + (body || ""));
   const srcEn = (item?.title || "") + " " + slotSourceText(item || {});
-  const isRenewalDraft = RENEWAL_AR_MARKERS.some((m) => draft.includes(normTemporalAr(m)));
+  const isRenewalDraft = RENEWAL_AR_MARKERS.some((m) => draft.includes(normTemporalAr(m))) || RENEWAL_AR_RE.test(draft);
   const srcRenewalEn = RENEWAL_EN_MARKERS.some((re) => re.test(srcEn));
   const isRenewal = isRenewalDraft || (srcRenewalEn && /(عقد|تجديد|تمديد|مدد|جدد)/.test(normArKey(draft)));
   const claimsNewAppt = APPOINTMENT_NEWNESS_RE.test(draft) ||
@@ -5050,7 +5056,13 @@ function checkNameSpelling(headline, body) {
 // not the same story as "CAF approves Zamalek"). A newer update
 // counts only when it is >= 5 min newer (same-wire re-posts share a
 // timestamp), not future-dated, and itself within the slot age limit.
-const DEV_STORY_EN_STOP = new Set(["the", "a", "an", "and", "or", "of", "to", "in", "on", "at", "for", "with", "after", "before", "over", "from", "into", "ahead", "amid", "says", "say", "said", "new", "latest", "breaking", "live", "report", "reports", "confirms", "confirmed", "announces", "announced"]);
+const DEV_STORY_EN_STOP = new Set(["the", "a", "an", "and", "or", "of", "to", "in", "on", "at", "for", "with", "after", "before", "over", "from", "into", "ahead", "amid", "says", "say", "said", "new", "latest", "breaking", "live", "report", "reports", "confirms", "confirmed", "announces", "announced", "caf", "uefa", "fifa", "premier", "league", "cup", "champions", "الدوري"]);
+// w6w29: competition/organisation tokens are not distinctive story tokens —
+// "CAF Champions League: Zamalek appeal accepted" vs "...sign new striker"
+// shared caf/champions/league (3 >= 2) and was refused as a newer update.
+// الدوري is the Arabic equivalent of "league" (same false match in Arabic
+// titles). League qualifiers (spanish/الإسباني/liga/serie/...) still count:
+// a competition-name table would be needed to stop those (known residual).
 function sameDevelopingStory(a, b) {
   const ida = extractStoryIdentity(a.title, a.description);
   const idb = extractStoryIdentity(b.title, b.description);
@@ -5099,7 +5111,13 @@ function checkDevelopingStoryFreshness(picked, candidates, nowMs, maxAgeMin = 24
 // Vague causes ("بسبب تألقه", "بسبب الأداء") carry no lexicon concept
 // and are fail-open — they cannot be verified deterministically and a
 // refusal would cost good posts. Grade C (re-pick, never repair).
-const CAUSAL_MARKER_RE = /(بسبب|نتيجة|ادي الي|ادت الي|مما ادي|تسبب|جراء)/;
+const CAUSAL_MARKER_RE = /(بسبب|نتيجة|ادي الي|ادت الي|مما ادي|تسبب|جراء|اثر|عقب|بفعل)/;
+// w6w29: added اثر/عقب/بفعل (Q-003 F4 guard was blind to them, both arms).
+// Written in NORMALISED form: checkCausalClaims tests the normTemporalAr
+// draft, so إثر arrives as اثر. عقب is temporal as well as causal, but
+// arm (b) only fires when a lexicon concept follows the marker within 8
+// tokens, i.e. exactly when a concrete cause is asserted — a purely
+// temporal "عقب نهاية المباراة" names no concept and still passes.
 const CAUSE_LEXICON = [
   { key: "injury", ar: ["اصاب", "اصيب", "مصاب"], en: ["injur"] },
   { key: "financial-crisis", ar: ["ازمه", "ماليه"], en: ["financial", "crisis"] },
