@@ -7474,6 +7474,29 @@ async function callSchedulerWebhook(env, url, page, category, message, storyHash
       return { ok: false, status: res.status };
     }
     const j = await res.json().catch(() => null);
+    // w42-F01 (round-3 w06): a 2xx carrying a parseable error body is
+    // a soft failure so the dispatcher tries the next leg — a
+    // paused/failed flow (e.g. Latenode returning 200 with
+    // {"message":"scenario inactive"}) used to consume the post as
+    // sched_ok, with no lower-ranked leg tried and the breaker never
+    // opening. A bare 2xx / empty body / no id stays success BY DESIGN
+    // (header comment above): the flow contract implies no id, and the
+    // sweep verifies the Page feed by story_hash. This deliberately
+    // does NOT mirror the sibling API legs' no-id fail-closed shape
+    // (WoopSocial, Ampli w43-F01, Voholabs w42-F03) — those contracts
+    // imply an id; a webhook flow's 200 means "accepted".
+    if (j && typeof j === "object" && !Array.isArray(j)) {
+      const st = typeof j.status === "string" ? j.status.toLowerCase() : "";
+      const msg = typeof j.message === "string" ? j.message : "";
+      const errBody = j.ok === false || j.success === false ||
+        st === "error" || st === "failed" || st === "failure" ||
+        (j.error !== undefined && j.error !== null && j.error !== false) ||
+        /scenario inactive|scenario (is )?(paused|inactive|disabled)/i.test(msg);
+      if (errBody) {
+        const detailPart = (typeof j.error === "string" && j.error) || msg || (typeof j.status === "string" && j.status) || "flow error";
+        return { ok: false, status: 200, detail: ("scheduler: " + detailPart).slice(0, 120) };
+      }
+    }
     const id = j?.id || j?.post_id || null;
     return { ok: true, postId: id ? String(id) : null };
   } catch (e) {
