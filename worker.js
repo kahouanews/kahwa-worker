@@ -7423,6 +7423,14 @@ async function callShapeless(env, page, message, dueAtMs, mediaUrl) {
     if (!id) { await refund(); return { ok: false, status: 200, detail: "shapeless: no post id returned" }; }
     return { ok: true, postId: String(id) };
   } catch (e) {
+    // A claim for a post that never completed must not silently burn
+    // quota (w44-F02): the timer abort refunds the claim (the provider
+    // 402 arm is the backstop if the post actually landed), and every
+    // stranded claim is logged so the counter/provider disagreement is
+    // countable. Other network errors keep the claim (goalbot rule for
+    // unknown outcomes) but are still logged.
+    if (e?.name === "AbortError") await refund();
+    log("budget_claim_stranded", { leg: "shapeless", reason: String(e?.name || e).slice(0, 80) });
     return { ok: false, code: "network", detail: String(e?.name || e).slice(0, 80) };
   } finally {
     clearTimeout(timer);
@@ -7514,6 +7522,9 @@ async function callHermoso(env, page, message, dueAtMs, mediaUrl) {
     }
     return { ok: true, postId: String(j.id) };
   } catch (e) {
+    // Same stranded-claim shape as callShapeless above (w44-F02).
+    if (e?.name === "AbortError") await refund();
+    log("budget_claim_stranded", { leg: "hermoso", reason: String(e?.name || e).slice(0, 80) });
     return { ok: false, code: "network", detail: String(e?.name || e).slice(0, 80) };
   }
 }
