@@ -2922,6 +2922,9 @@ function checkBareMonths(headline, body, item) {
 // now also forbids dating an event the source does not date. Pure —
 // wired into checkWriterMeaning. Grade C (re-pick, never repair).
 const EN_MONTHS = { january: 1, jan: 1, february: 2, feb: 2, march: 3, mar: 3, april: 4, apr: 4, may: 5, june: 6, jun: 6, july: 7, jul: 7, august: 8, aug: 8, september: 9, sep: 9, sept: 9, october: 10, oct: 10, november: 11, nov: 11, december: 12, dec: 12 };
+// w19-F03: bare "may"/"march"/"mar" are often a modal/verb, not a month —
+// only these preceding words (or sentence start) count as date context.
+const EN_DATE_CTX = new Set(["in", "last", "this", "next", "early", "late", "mid", "of", "for", "since", "until", "by", "during", "before", "after", "from", "the", "per", "around", "between", "on", "at", "a", "an"]);
 function enDatesIn(t) {
   // -> [{day|null, month}] for "21 October 2026", "October 21, 2026",
   // "21 Oct", and bare "October" (day null).
@@ -2939,6 +2942,15 @@ function enDatesIn(t) {
   const re3 = new RegExp(`\\b(${names})\\b`, "gi");
   while ((m = re3.exec(s))) {
     if (out.some((d) => m.index >= d.start && m.index < d.end)) continue;
+    // w19-F03: bare "may"/"march"/"mar" as a modal/verb ("Saka may return",
+    // "They march on") must not read as a month — require a date-like
+    // context (EN_DATE_CTX) or sentence start. Dated forms ("21 May",
+    // "May 21") are already caught by re1/re2 above.
+    if (/^(may|march|mar)$/i.test(m[1])) {
+      const before = s.slice(0, m.index).replace(/[^A-Za-z]+$/, "");
+      const prevWord = (before.match(/[A-Za-z]+$/) || [""])[0].toLowerCase();
+      if (prevWord && !EN_DATE_CTX.has(prevWord)) continue;
+    }
     out.push({ day: null, month: EN_MONTHS[m[1].toLowerCase()], start: m.index, end: m.index + m[0].length });
   }
   return out;
