@@ -10,7 +10,11 @@ export class Store {
   }
   async list(trust) {
     const result=await this.db.prepare('SELECT payload FROM inbox WHERE trust=? AND acked=0 ORDER BY received,id LIMIT 20').bind(trust).all();
-    return result.results.map(r=>JSON.parse(r.payload));
+    // One corrupt payload must not fail the whole listing (wk-sps-store-F05):
+    // skip unparsable rows so healthy candidates still list.
+    const items=[];
+    for (const r of result.results) { try { items.push(JSON.parse(r.payload)); } catch { /* skip */ } }
+    return items;
   }
   async ack(id) {
     // Idempotent receipt only, not a publication result or permission.
