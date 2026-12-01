@@ -11971,6 +11971,23 @@ const ESPN_TEAM_IDS = {
   "vfb stuttgart": ["ger.1", "134"], // VfB Stuttgart <- vfb stuttgart (شتوتغارت)
   "villarreal": ["esp.1", "102"], // Villarreal <- villarreal (فياريال)
   "werder bremen": ["ger.1", "137"], // Werder Bremen <- werder bremen (فيردر بريمن)
+  // ESPN displayName aliases (w70-F01): ESPN's
+  // competitors[].team.displayName does not always key to the canonical
+  // table key (built from MATCH_TEAMS_EN Latin forms), so espnFixturesVs
+  // skipped fixtures between two such teams. Each alias maps to the same
+  // [league, id] as its canonical key; the subject side is unchanged (no
+  // Arabic id's longest Latin form keys to an alias).
+  "tsg hoffenheim": ["ger.1", "7911"], // TSG Hoffenheim (alias of hoffenheim)
+  "hamburg sv": ["ger.1", "127"], // Hamburg SV (alias of hamburger sv)
+  "mainz": ["ger.1", "2950"], // Mainz (alias of fsv mainz 05)
+  "internazionale": ["ita.1", "110"], // Internazionale (alias of internazionale milano)
+  "lyon": ["fra.1", "167"], // Lyon (alias of olympique lyonnais)
+  "marseille": ["fra.1", "176"], // Marseille (alias of olympique marseille)
+  "nice": ["fra.1", "2502"], // Nice (alias of ogc nice)
+  "racing": ["arg.1", "15"], // Racing Club (alias of racing avellaneda)
+  "san lorenzo": ["arg.1", "18"], // San Lorenzo (alias of san lorenzo almagro)
+  "sporting cp": ["por.1", "2250"], // Sporting CP (alias of sporting lisbon)
+  "benfica": ["por.1", "1929"], // Benfica (alias of sl benfica)
 };
 
 // Key for ESPN_TEAM_IDS: lowercase, accents stripped, punctuation
@@ -12073,13 +12090,24 @@ async function espnTeamSchedules(env, latin) {
 function espnFixturesVs(events, subjectId, oppKey, pubTs) {
   const out = [];
   const floor = pubTs - 90 * 86400000;
+  // w70-F01: match the opponent by ESPN team id when the opponent key
+  // resolves in ESPN_TEAM_IDS. ESPN's displayName ("Nice") and the
+  // table's canonical key ("ogc nice") are different strings for the
+  // same team, so the raw key comparison below skipped fixtures
+  // between two such teams (Lyon–Nice resolved in neither direction).
+  // Falls back to the raw key comparison when the opponent is
+  // unmapped (old behaviour, unchanged).
+  const oppEnt = ESPN_TEAM_IDS[oppKey];
+  const oppId = oppEnt ? String(oppEnt[1]) : null;
   for (const e of events) {
     if (!e.finished || e.dateMs > pubTs || e.dateMs < floor) continue;
     const subjHome = e.homeId === subjectId;
     const subjAway = e.awayId === subjectId;
     if (!subjHome && !subjAway) continue;
     const oppName = subjHome ? e.awayName : e.homeName;
-    if (espnTeamKey(oppName) !== oppKey) continue;
+    if (oppId !== null) {
+      if (String(subjHome ? e.awayId : e.homeId) !== oppId) continue;
+    } else if (espnTeamKey(oppName) !== oppKey) continue;
     out.push({ dateMs: e.dateMs, subjGoals: subjHome ? e.homeGoals : e.awayGoals, oppGoals: subjHome ? e.awayGoals : e.homeGoals, id: e.id || null, venue: subjHome ? "home" : "away" });
   }
   return out;

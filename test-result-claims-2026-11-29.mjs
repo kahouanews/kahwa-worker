@@ -13,6 +13,7 @@ import {
   checkResultClaims, extractFormClaims, extractManagerClaims,
   stripResultClaims, espnTeamKey, ESPN_TEAM_IDS, gradeSlotDiag,
   arToLatinTeamMap, resultFactsBlock, resultRetryEligible,
+  checkClaimVsFixtures, espnFixturesVs, unparsedNumberIn,
 } from "./worker.js";
 
 let pass = 0, fail = 0;
@@ -106,7 +107,7 @@ const N1_B = "انضم المهاجم النرويجي يورغن ستراند �
     ["TSG Hoffenheim", "tsg hoffenheim"], ["1. FC Köln", "koln"], ["Real Madrid CF", "madrid"],
   ];
   for (const [latin, key] of keys) check(`espnTeamKey ${latin} -> ${key}`, espnTeamKey(latin) === key, espnTeamKey(latin));
-  check("table has 130 entries", Object.keys(ESPN_TEAM_IDS).length === 130, String(Object.keys(ESPN_TEAM_IDS).length));
+  check("table has 141 entries", Object.keys(ESPN_TEAM_IDS).length === 141, String(Object.keys(ESPN_TEAM_IDS).length));
   const m = arToLatinTeamMap();
   for (const [ar, want] of [["مانشستر سيتي", ["eng.1", "382"]], ["الهلال", ["ksa.1", "929"]], ["ليفربول", ["eng.1", "364"]], ["بايرن ميونخ", ["ger.1", "132"]], ["ريال مدريد", ["esp.1", "86"]], ["باريس سان جيرمان", ["fra.1", "160"]], ["ليل", ["fra.1", "166"]]]) {
     const got = ESPN_TEAM_IDS[espnTeamKey(m.get(ar))];
@@ -440,6 +441,38 @@ const N1_B = "انضم المهاجم النرويجي يورغن ستراند �
   resetCfg();
   const r = await gate("", "فاز مانشستر سيتي على ليفربول بثلاثة أهداف وربع.");
   check("v2 unparsed claim carries score facts (TQ3)", r.ok === false && r.reason === "unparsed_result_claim" && r.facts && r.facts.kind === "score" && r.facts.score_for === 3 && resultRetryEligible(r) === true, JSON.stringify(r));
+}
+
+
+// ---------- w70-F01: ESPN displayName aliases ----------
+{
+  const aliases = [
+    ["TSG Hoffenheim", "tsg hoffenheim", "hoffenheim", ["ger.1", "7911"]],
+    ["Hamburg SV", "hamburg sv", "hamburger sv", ["ger.1", "127"]],
+    ["Mainz", "mainz", "fsv mainz 05", ["ger.1", "2950"]],
+    ["Internazionale", "internazionale", "internazionale milano", ["ita.1", "110"]],
+    ["Lyon", "lyon", "olympique lyonnais", ["fra.1", "167"]],
+    ["Marseille", "marseille", "olympique marseille", ["fra.1", "176"]],
+    ["Nice", "nice", "ogc nice", ["fra.1", "2502"]],
+    ["Racing Club", "racing", "racing avellaneda", ["arg.1", "15"]],
+    ["San Lorenzo", "san lorenzo", "san lorenzo almagro", ["arg.1", "18"]],
+    ["Sporting CP", "sporting cp", "sporting lisbon", ["por.1", "2250"]],
+    ["Benfica", "benfica", "sl benfica", ["por.1", "1929"]],
+  ];
+  for (const [display, alias, canon, want] of aliases) {
+    check(`w70-F01 alias ${display} -> ${alias}`, espnTeamKey(display) === alias && JSON.stringify(ESPN_TEAM_IDS[alias]) === JSON.stringify(want), espnTeamKey(display));
+    check(`w70-F01 alias ${alias} pairs with ${canon}`, JSON.stringify(ESPN_TEAM_IDS[alias]) === JSON.stringify(ESPN_TEAM_IDS[canon]), JSON.stringify(ESPN_TEAM_IDS[alias]));
+  }
+  // Lyon vs Nice, 2026-10-18 (real FT fixture): resolvable in BOTH
+  // directions now. The oppKeys here are the REAL caller shape —
+  // verifyScoreClaim passes espnTeamKey(longest Latin), i.e. the
+  // canonical keys "ogc nice" / "olympique lyonnais" — while the event
+  // carries ESPN's displayNames ("Nice" / "Lyon"). The id comparison
+  // is what resolves them; the raw key comparison returned 0 both ways.
+  const lyonNice = [{ id: "lyon-nice-2026-10-18", dateMs: Date.parse("2026-10-18T18:45:00Z"), homeId: "167", awayId: "2502", homeGoals: 2, awayGoals: 1, homeName: "Lyon", awayName: "Nice", finished: true }];
+  const pubTs = Date.parse("2026-11-30T17:00:00Z");
+  check("w70-F01 Lyon-as-subject finds Nice", espnFixturesVs(lyonNice, "167", "ogc nice", pubTs).length === 1, JSON.stringify(espnFixturesVs(lyonNice, "167", "ogc nice", pubTs)));
+  check("w70-F01 Nice-as-subject finds Lyon", espnFixturesVs(lyonNice, "2502", "olympique lyonnais", pubTs).length === 1, JSON.stringify(espnFixturesVs(lyonNice, "2502", "olympique lyonnais", pubTs)));
 }
 
 restoreFetch();
