@@ -1,6 +1,8 @@
 // test-fix-w18-w22-f01.mjs — fix-everything slice w18, brief kahwa-worker-w22-F01:
 // AR_TRANSFER_RE must not fire on تضم/يضم ("the squad list includes");
 // انضم (joined) and standalone ضم must keep triggering.
+// Follow-up (round 3, #156 review note 7316978770): مضموم ("included in
+// the squad") must not fire either — guard extended to (?<![تيم]).
 // Run: node test-fix-w18-w22-f01.mjs
 import { checkTransferWindow } from "./worker.js";
 
@@ -13,6 +15,10 @@ const t1 = checkTransferWindow("القائمة تضم النجم في نوفمب
 check("تضم draft + next-summer source passes", t1.ok === true, JSON.stringify(t1));
 const t1b = checkTransferWindow("القائمة يضم النجم في نوفمبر الجاري", "", item("The star will be available next summer"));
 check("يضم draft + next-summer source passes", t1b.ok === true, JSON.stringify(t1b));
+
+// مضموم (included in the squad) must not trigger either — follow-up to #156
+const t1c = checkTransferWindow("اللاعب مضموم إلى قائمة الفريق في نوفمبر الجاري", "", item("The star will be available next summer"));
+check("مضموم draft + next-summer source passes", t1c.ok === true, JSON.stringify(t1c));
 
 // انضم must still trigger the guard
 const t2 = checkTransferWindow("انضم النجم إلى الفريق في نوفمبر الجاري", "", item("The star will be available next summer"));

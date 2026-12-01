@@ -3562,9 +3562,10 @@ function stripFactDateUnsupported(headline, body, item) {
 // repair).
 // Bare "ضم" matched inside "تضم"/"يضم" ("the squad list includes"),
 // refusing non-transfer drafts. The ضم alternative now requires the
-// ض not to be preceded by ت/ي, so تضم/يضم/ستضم no longer trigger
-// while انضم (joined) and standalone ضم / "يرغب في ضم" still do.
-const AR_TRANSFER_RE = /التعاقد|يتعاقد|يسعى للتعاقد|يريد التعاقد|(?<![تي])ضم|انتقال|ينتقل|صفقة|التوقيع|يرغب في ضم|التعاقد مع/;
+// ض not to be preceded by ت/ي/م, so تضم/يضم/ستضم and مضموم
+// ("included in the squad") no longer trigger while انضم (joined)
+// and standalone ضم / "يرغب في ضم" still do.
+const AR_TRANSFER_RE = /التعاقد|يتعاقد|يسعى للتعاقد|يريد التعاقد|(?<![تيم])ضم|انتقال|ينتقل|صفقة|التوقيع|يرغب في ضم|التعاقد مع/;
 const TRANSFER_WINDOW_SRC = [
   { label: "summer-2027", re: /summer\s+(?:of\s+)?2027|2027\s+summer|next summer|صيف\s*2027|الصيف المقبل/i },
   { label: "stays-this-season", re: /finish(?:es|ing)? the season at|going to finish the season|will stay at|staying at|ينهي الموسم|سيبقى حتى نهاية الموسم|البقاء حتى نهاية الموسم/i },
