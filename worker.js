@@ -2828,6 +2828,36 @@ function enDatesIn(t) {
   }
   return out;
 }
+function enNumericDatesIn(s) {
+  // -> [{day, month}] for ISO "2026-10-21" and numeric "21/10/2026"
+  // (DD/MM) or "11/28/2026" (MM/DD when the second group is 13-31).
+  // enDatesIn reads month NAMES only, so an ISO or numeric source
+  // date was invisible to checkEventDate — a wrong October date passed
+  // a November draft (N1/N2). The dmy rule (N3): month is the second
+  // group while it is 1-12 (DD/MM reading kept for the ambiguous
+  // both-<=12 case); when the second group is 13-31 the date must be
+  // MM/DD, so the month is the first group; anything else yields
+  // nothing (no impossible month 28). Same rule is applied inline in
+  // enDateClaim's dmy branch.
+  const out = [];
+  const str = String(s || "");
+  let m;
+  const iso = /(\d{4})-(\d{1,2})-(\d{1,2})/g;
+  while ((m = iso.exec(str))) {
+    const mo = +m[2], day = +m[3];
+    if (mo >= 1 && mo <= 12 && day >= 1 && day <= 31) out.push({ day, month: mo, start: m.index, end: m.index + m[0].length });
+  }
+  const dmy = /\b(\d{1,2})\/(\d{1,2})\/(\d{4})\b/g;
+  while ((m = dmy.exec(str))) {
+    const a = +m[1], b = +m[2];
+    const mo = b >= 1 && b <= 12 ? b : (b >= 13 && b <= 31 && a >= 1 && a <= 12 ? a : null);
+    if (mo === null) continue;
+    const day = mo === b ? a : b;
+    if (day < 1 || day > 31) continue;
+    out.push({ day, month: mo, start: m.index, end: m.index + m[0].length });
+  }
+  return out;
+}
 const SRC_RESULT_WORD_RE = /\b(?:beat|beats|defeated|won|lost|win|victory|draw|drew|scored|goal)\b|فاز|خسر|تعادل|انتهت|انتهى|سجل|هدف|فوز|هزيمة/i;
 function sourceSentenceLinks(sentence, draftClause, draftTeamIds) {
   // Same scoreline, or same teams + a result word. The result-word
@@ -2856,19 +2886,28 @@ function checkEventDate(headline, body, item) {
     if (!claims.length) continue;
     const clTeams = arTeamPositions(cl).map((t) => t.id);
     for (const dc of claims) {
+      // Aggregate dates across ALL linked sentences first, then decide
+      // (w20-F05): the event may be dated in a different sentence from
+      // the one that links first — failing on the first linked sentence
+      // lost the November sentence when October came first. Fail only
+      // when NO linked sentence supports the draft month; the bad
+      // string lists distinct months seen (identical to before for a
+      // single linked sentence).
+      const sDates = [];
       for (const sent of sentences) {
         if (!sourceSentenceLinks(sent, cl, clTeams)) continue;
-        const sDates = [
+        sDates.push(
           ...enDatesIn(sent),
+          ...enNumericDatesIn(sent),
           ...dateMentionsIn(sent).filter((d) => d.month !== null).map((d) => ({ day: d.day, month: d.month })),
           ...bareMonthsIn(sent).map((b) => ({ day: null, month: b.month })),
-        ];
-        if (!sDates.length) continue;
-        if (!sDates.some((d) => d.month === dc.month)) return { ok: false, bad: [`event-date:${dc.month}vs${sDates.map((d) => d.month).join(",")}`] };
-        if (dc.day !== null) {
-          const sameMonth = sDates.filter((d) => d.month === dc.month && d.day !== null);
-          if (sameMonth.length && !sameMonth.some((d) => d.day === dc.day)) return { ok: false, bad: [`event-date:${dc.day}/${dc.month}vs${sameMonth.map((d) => d.day).join(",")}/${dc.month}`] };
-        }
+        );
+      }
+      if (!sDates.length) continue;
+      if (!sDates.some((d) => d.month === dc.month)) return { ok: false, bad: [`event-date:${dc.month}vs${[...new Set(sDates.map((d) => d.month))].join(",")}`] };
+      if (dc.day !== null) {
+        const sameMonth = sDates.filter((d) => d.month === dc.month && d.day !== null);
+        if (sameMonth.length && !sameMonth.some((d) => d.day === dc.day)) return { ok: false, bad: [`event-date:${dc.day}/${dc.month}vs${[...new Set(sameMonth.map((d) => d.day))].join(",")}/${dc.month}`] };
       }
     }
   }
@@ -2927,14 +2966,17 @@ const BG_CONNECTIVES = ["جاء ذلك بعد", "وكان قد", "كان قد", 
 const BG_NEWS_EVENT_NOUNS = ["مباراة", "هدف", "فوز", "فاز", "خسارة", "خسر", "هزيمة", "تعادل", "انتقال", "صفقة", "حملة", "مقابلة", "تصريح", "إعلان", "مؤتمر", "سجل", "أحرز", "تقدم"];
 const SEASON_MONTHS = { spring: [3, 4, 5], summer: [6, 7, 8], autumn: [9, 10, 11], fall: [9, 10, 11], winter: [12, 1, 2] };
 function enSeasonsIn(s) {
-  // -> [{word, months}] for "in the spring" / "this fall" / "last winter".
-  // A bare verb ("fall to defeat") must not read as a season, so a
-  // determiner (in the / this / last) is required. Never a licence,
-  // only a contradiction (see checkFactDate).
+  // -> [{word, months}] for "in the spring" / "in spring" / "in early
+  // spring" / "this fall" / "last winter". A bare verb ("fall to
+  // defeat") must not read as a season, so a determiner (in the / in /
+  // this / last, optionally followed by early/mid/late) is required.
+  // Never a licence, only a contradiction (see checkFactDate).
+  // "in fall" now reads as a season (accepted trade-off: the bare
+  // "in" form is needed for "in spring", w20-F03/N4).
   const low = String(s || "").toLowerCase();
   const out = [];
   for (const [w, months] of Object.entries(SEASON_MONTHS)) {
-    if (new RegExp(`\\b(?:in the|this|last)\\s+${w}\\b`).test(low)) out.push({ word: w, months });
+    if (new RegExp(`\\b(?:in the|this|last|in)\\s+(?:early\\s+|mid\\s+|late\\s+)?${w}\\b`).test(low)) out.push({ word: w, months });
   }
   return out;
 }
@@ -2944,7 +2986,8 @@ function enDateClaim(sent, pubDate) {
   // relative-date resolution against the SOURCE pubDate.
   // -> { kind, months:Set, contradictsYear } where kind is
   // "date" (explicit month/day or numeric/ISO) | "relative" ("last
-  // month"/"this month"/"today"/"last night"/"on Friday"/"this week")
+  // month"/"this month"/"today"/"yesterday"/"last night"/"on Friday"/
+  // "last Friday"/"this week")
   // | "season" | "year" ("this year"/"last year"/"in 2026": no month)
   // | "none". A year that differs from the pub year contradicts the
   // claim even when the month matches ("November 2025" is not "this
@@ -2955,7 +2998,14 @@ function enDateClaim(sent, pubDate) {
   const iso = /(\d{4})-(\d{1,2})-(\d{1,2})/.exec(s);
   if (iso) months.add(+iso[2]);
   const dmy = /\b(\d{1,2})\/(\d{1,2})\/(\d{4})\b/.exec(s);
-  if (dmy) months.add(+dmy[2]);
+  if (dmy) {
+    // N3: same rule as enNumericDatesIn — second group is the month
+    // while 1-12; 13-31 means MM/DD (month = first group); otherwise
+    // nothing, never an impossible month like 28.
+    const a = +dmy[1], b = +dmy[2];
+    if (b >= 1 && b <= 12) months.add(b);
+    else if (b >= 13 && b <= 31 && a >= 1 && a <= 12) months.add(a);
+  }
   const pubMs = Date.parse(pubDate || "");
   const pubYear = Number.isNaN(pubMs) ? null : new Date(pubMs).getUTCFullYear();
   const yearM = /\b(?:19|20)\d{2}\b/.exec(s);
@@ -2968,14 +3018,23 @@ function enDateClaim(sent, pubDate) {
     const pub = new Date(pubMs);
     const pubMonth = pub.getUTCMonth() + 1;
     if (/\bthis month\b/.test(low)) months.add(pubMonth);
-    else if (/\blast month\b/.test(low)) months.add(pubMonth === 1 ? 12 : pubMonth - 1);
+    if (/\blast month\b/.test(low)) months.add(pubMonth === 1 ? 12 : pubMonth - 1);
     if (/\btoday\b/.test(low)) months.add(pubMonth);
+    if (/\byesterday\b/.test(low)) months.add(new Date(pubMs - 86400000).getUTCMonth() + 1);
     if (/\blast night\b/.test(low)) months.add(new Date(pubMs - 86400000).getUTCMonth() + 1);
     if (/\bthis week\b/.test(low)) months.add(pubMonth);
     const wdM = /\bon (sunday|monday|tuesday|wednesday|thursday|friday|saturday)\b/.exec(low);
     if (wdM) {
       const wd = { sunday: 0, monday: 1, tuesday: 2, wednesday: 3, thursday: 4, friday: 5, saturday: 6 }[wdM[1]];
       const back = (pub.getUTCDay() - wd + 7) % 7;
+      months.add(new Date(pubMs - back * 86400000).getUTCMonth() + 1);
+    }
+    // N6: "last Friday" — the most recent such weekday strictly before
+    // the pub day (back is never 0: same-weekday means 7 days back).
+    const lastWdM = /\blast (sunday|monday|tuesday|wednesday|thursday|friday|saturday)\b/.exec(low);
+    if (lastWdM) {
+      const wd = { sunday: 0, monday: 1, tuesday: 2, wednesday: 3, thursday: 4, friday: 5, saturday: 6 }[lastWdM[1]];
+      const back = ((pub.getUTCDay() - wd + 7) % 7) || 7;
       months.add(new Date(pubMs - back * 86400000).getUTCMonth() + 1);
     }
     if (months.size) return { kind: "relative", months, contradictsYear: false };
