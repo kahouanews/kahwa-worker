@@ -582,9 +582,10 @@ function extractMatchTeams(text, lang) {
 // sentence covers, instead of failing on the 3+ teams the whole
 // article names. Returns "idA|idB" (sorted) or null.
 function extractMatchKey(text, lang) {
-  if (!text || !isMatchStory(text, lang)) return null;
+  if (!text) return null;
   const parts = String(text).split(/[\n.!؟;؛]+/).map((s) => s.trim()).filter(Boolean);
   for (const part of parts) {
+    if (!isMatchStory(part, lang)) continue; // the result marker must be in the SAME sentence as the pair (a marker elsewhere keyed "Arsenal want Chelsea star. Liverpool beat Everton 2-0." as Arsenal|Chelsea)
     const teams = extractMatchTeams(part, lang);
     if (teams) return teams[0] + "|" + teams[1];
   }
@@ -601,8 +602,17 @@ async function loadPostedMatches(env, page) {
 }
 async function savePostedMatches(env, page, arr) {
   const cutoff = Date.now() - KV_TTL_MATCH_S * 1000;
-  const pruned = (Array.isArray(arr) ? arr : []).filter((e) => e && typeof e.m === "string" && typeof e.ts === "number" && e.ts > cutoff);
-  await env.KAHWA_STATE.put(postedMatchesKey(page), JSON.stringify(pruned), { expirationTtl: KV_TTL_MATCH_S }).catch(() => {});
+  // Re-read and merge before writing: loadPostedMatches fails open to [] on a KV read error, so a caller's load->push->save
+  // used to write back a one-entry array and wipe the registry. A read that fails HERE skips the write instead.
+  let raw;
+  try { raw = await env.KAHWA_STATE.get(postedMatchesKey(page)); } catch (e) { log("posted_matches_save_skip", { page, reason: "kv read failed" }); return; }
+  let cur = [];
+  try { cur = raw ? JSON.parse(raw) : []; } catch { cur = []; }
+  const valid = (e) => e && typeof e.m === "string" && typeof e.ts === "number" && e.ts > cutoff;
+  const merged = new Map();
+  for (const e of [...(Array.isArray(cur) ? cur : []), ...(Array.isArray(arr) ? arr : [])]) if (valid(e)) { const p = merged.get(e.m); if (!p || e.ts > p.ts) merged.set(e.m, e); }
+  const pruned = [...merged.values()];
+  await env.KAHWA_STATE.put(postedMatchesKey(page), JSON.stringify(pruned), { expirationTtl: KV_TTL_MATCH_S }).catch((e) => log("posted_matches_write_fail", { page, reason: String(e?.name || e).slice(0, 80) }));
 }
 
 // ------------------------------------------------------------------
@@ -721,7 +731,7 @@ function rewriteFeedImageUrl(url) {
   const ichef = url.match(/^(https:\/\/ichef\.bbci\.co\.uk\/ace\/[^/]+\/)(\d+)(\/.*)$/);
   if (ichef) {
     const before = parseInt(ichef[2], 10);
-    if (before > 0 && before !== 1024) return { url: ichef[1] + "1024" + ichef[3], scale: 1024 / before };
+    if (before > 0 && before < 1024) return { url: ichef[1] + "1024" + ichef[3], scale: 1024 / before }; // upgrade only: a /1920/ rendition was rewritten DOWN to 1024
     return { url, scale: 1 };
   }
   // Guardian Guim is deliberately NOT rewritten: the ?s= param is an
