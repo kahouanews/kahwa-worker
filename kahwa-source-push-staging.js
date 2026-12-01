@@ -58,7 +58,7 @@ export async function handle(req,env) {
     if(url.pathname==='/healthz') {
       need(req.method==='GET' && !url.search,400);
       let databaseReady=false,configurationReady=false;
-      try {need(env.NAMESPACE==='kahwa-sports' && env.DB,503);const row=await env.DB.prepare('SELECT COUNT(*) AS n FROM capacity WHERE (trust=? AND cap=1000) OR (trust=? AND cap=100)').bind('verified','unverified').first();databaseReady=Number(row?.n)===2;}catch {}
+      try {need(env.NAMESPACE==='kahwa-sports' && env.DB,503);const vRow=await env.DB.prepare('SELECT 1 AS ok FROM capacity WHERE trust=? AND cap=?').bind('verified',1000).first();const uRow=await env.DB.prepare('SELECT 1 AS ok FROM capacity WHERE trust=? AND cap=?').bind('unverified',100).first();databaseReady=!!(vRow&&uRow);}catch {}
       try {config(env);configurationReady=true;}catch {}
       const ready=databaseReady && configurationReady;
       return response({namespace:'kahwa-sports',stage:'isolated-staging',database_ready:databaseReady,configuration_ready:configurationReady,receiving_enabled:ready,publication_authorized:false},ready?200:503);
