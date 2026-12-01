@@ -4144,10 +4144,15 @@ function checkGoallessContradiction(headline, body, item) {
 // source is unverifiable). Grade C (re-pick, never repair). nowMs is
 // an optional post-time override (tests);
 // production callers omit it and the gate uses Date.now().
-const WORDED_SCORE_RE = /(بهدف مقابل|بهدفين مقابل|بثلاثة أهداف مقابل|بدون أهداف|دون أهداف|تعادل سلبي|التعادل السلبي|بهدف نظيف|بهدفين نظيفين)/;
+// w6w24: folded (hamza + ة→ه) forms — checkCurrentScoresFreshness normalises
+// the text the same way before testing, so hamza-less / ه-spelled drafts
+// ("حتى الان", "دون اهداف") engage the gate like the hamza/ة spellings.
+// Extended past 3 goals (4–7) + دون رد / دون مقابل / وحيد / لمثله / نظيفة
+// worded scores, which all passed stale before (N4 probes, 1 Dec 2026).
+const WORDED_SCORE_RE = /(بهدف مقابل|بهدفين مقابل|بثلاثه اهداف مقابل|بدون اهداف|دون اهداف|تعادل سلبي|التعادل السلبي|بهدف نظيف|بهدفين نظيفين|باربعه اهداف مقابل|بخمسه اهداف مقابل|بسته اهداف مقابل|بسبعه اهداف مقابل|بهدف دون رد|بهدفين دون رد|بثلاثه اهداف دون رد|بهدف وحيد|بهدف لمثله|بهدفين لمثلهما|بثلاثه اهداف نظيفه|بهدف دون مقابل|بهدفين دون مقابل|بثلاثه اهداف دون مقابل)/;
 function checkCurrentScoresFreshness(headline, body, item, nowMs) {
-  const text = (headline || "") + " " + (body || "");
-  if (!/النتائج الحالية|النتائج حتى الآن/.test(text)) return { ok: true };
+  const text = normTemporalAr((headline || "") + " " + (body || "")).replace(/ة/g, "ه");
+  if (!/النتائج الحاليه|النتائج حتي الان/.test(text)) return { ok: true };
   if (scorePairsIn(text).length === 0 && !WORDED_SCORE_RE.test(text)) return { ok: true };
   const pub = Date.parse(item?.pubDate || "");
   if (Number.isNaN(pub)) return { ok: false, bad: ["stale:current-scores-undated"] };
@@ -4172,7 +4177,10 @@ const CURRENT_STATUS_WORDS = ["حاليا", "الان", "منذ", "اخر", "ي�
 const CURRENT_STATUS_PHRASES = ["هذا الموسم"];
 function checkCurrentSituationCoverage(headline, body) {
   const h = normTemporalAr(headline || "");
-  if (!/الحالية|وضعيته/.test(h)) return { ok: true };
+  // w6w24: masculine "الحالي" (e.g. "الوضع الحالي") and "وضعه"/"وضعها" are the
+  // same present-tense promise as feminine "الحالية"/"وضعيته" — all were
+  // missed before, so a history-only body passed under them.
+  if (!/الحالي|وضعيته|وضعه|وضعها/.test(h)) return { ok: true };
   const text = normTemporalAr(body || "");
   if (CURRENT_STATUS_PHRASES.some((p) => text.includes(p))) return { ok: true };
   const words = text.split(/[^\u0600-\u06FF]+/).filter(Boolean).map(stripArPrefix);
@@ -4189,10 +4197,12 @@ function checkCurrentSituationCoverage(headline, body) {
 // or Arabic "نصف طائرة"). A genuine half-volley story passes.
 // Grade C (re-pick, never repair) via the fact-check path.
 function checkTechnicalTermGrounding(headline, body, item) {
-  const out = normTemporalAr((headline || "") + " " + (body || ""));
-  if (!out.includes("نصف طائرة")) return { ok: true };
-  const src = normTemporalAr((item?.title || "") + "\n" + slotSourceText(item || {})).toLowerCase();
-  if (src.includes("half-volley") || src.includes("half volley") || src.includes("halfvolley") || src.includes("نصف طائرة")) return { ok: true };
+  // w6w24: ة→ه fold on both sides — "نصف طائره" (ه) evaded the check and a
+  // source spelling it "طائره" failed to ground a correct "طائرة" draft.
+  const out = normTemporalAr((headline || "") + " " + (body || "")).replace(/ة/g, "ه");
+  if (!out.includes("نصف طائره")) return { ok: true };
+  const src = normTemporalAr((item?.title || "") + "\n" + slotSourceText(item || {})).toLowerCase().replace(/ة/g, "ه");
+  if (src.includes("half-volley") || src.includes("half volley") || src.includes("halfvolley") || src.includes("نصف طائره")) return { ok: true };
   return { ok: false, bad: ["term:نصف-طائرة"] };
 }
 
@@ -4231,15 +4241,20 @@ const bpNorm = (s) => String(s || "").replace(/[\u064B-\u0652\u0670\u0640]/g, ""
 // التواء/جراحة/عملية/علاج/تعاف/غياب) — "ركبة" in a non-injury clause
 // is fail-open.
 const BODY_PARTS = [
-  { key: "thigh", ar: ["فخذ"], en: ["thigh"] },
+  // w6w24: broken-plural stems added (w28-F02 source side + N5 draft side —
+  // "الأكتاف"/"المرافق"/"الأرساغ"/"الأذرع"/"الأفخاذ"/"الكواحل"/"العضلات
+  // الخلفية" contain no singular stem, so ungrounded plural claims passed
+  // unchecked and plural sources failed to ground). Caveat: "مرافق" also
+  // means "facilities" ("مرافق النادي") — a re-pick, never a bad post.
+  { key: "thigh", ar: ["فخذ", "افخاذ"], en: ["thigh"] },
   { key: "knee", ar: ["ركب"], en: ["knee"] },
-  { key: "ankle", ar: ["كاحل"], en: ["ankle"] },
-  { key: "shoulder", ar: ["كتف"], en: ["shoulder"] },
-  { key: "hamstring", ar: ["العضله الخلفيه", "عضله خلفيه"], en: ["hamstring"] },
+  { key: "ankle", ar: ["كاحل", "كواحل"], en: ["ankle"] },
+  { key: "shoulder", ar: ["كتف", "اكتاف"], en: ["shoulder"] },
+  { key: "hamstring", ar: ["العضله الخلفيه", "عضله خلفيه", "عضلات الخلفيه", "عضلات خلفيه"], en: ["hamstring"] },
   { key: "cruciate", ar: ["صليبي"], en: ["cruciate", "acl"] },
-  { key: "wrist", ar: ["رسغ"], en: ["wrist"] },
-  { key: "elbow", ar: ["مرفق"], en: ["elbow"] },
-  { key: "arm", ar: ["ذراع"], en: ["arm"] },
+  { key: "wrist", ar: ["رسغ", "ارساغ"], en: ["wrist"] },
+  { key: "elbow", ar: ["مرفق", "مرافق"], en: ["elbow"] },
+  { key: "arm", ar: ["ذراع", "اذرع"], en: ["arm"] },
 ];
 const INJURY_MARKER_STEMS = ["اصاب", "اصيب", "مصاب", "الم", "كسر", "تمزق", "التواء", "جراح", "عملي", "علاج", "تعاف", "غياب"];
 // Token-based, like causeTokenMatches: a 3-letter stem ("الم", "كسر")
@@ -4248,16 +4263,32 @@ const INJURY_MARKER_STEMS = ["اصاب", "اصيب", "مصاب", "الم", "كس
 // NOT mark a clause as an injury clause.
 function clauseHasInjuryMarker(clause) {
   const toks = [...String(clause || "").matchAll(/[\u0600-\u06FF]+/g)].map((m) => bpNorm(stripArPrefix(m[0])));
-  for (const t of toks) {
+  // w6w24: also test the bpNorm'd token WITHOUT prefix-stripping. The draft
+  // is pre-normalised (bare "ألم" arrives as "الم"), and stripArPrefix then
+  // eats the "ال", leaving "م" — so "ألم" never registered as a marker.
+  // The raw form only adds matches where stripping destroyed the word.
+  const rawToks = [...String(clause || "").matchAll(/[\u0600-\u06FF]+/g)].map((m) => bpNorm(m[0]));
+  for (const t of [...toks, ...rawToks]) {
     for (const stem of INJURY_MARKER_STEMS) {
-      if (stem.length <= 3 ? (t === stem || t.endsWith(stem)) : t.startsWith(stem)) return true;
+      // w6w24 (w28-F06): "الم" endsWith must be the تألم verb family — the
+      // char before "الم" is "ت" ("تألم"/"يتألم"/"متألم"). "سالم"/"العالم"/
+      // "ظالم"/"حالم" end in "الم" but are a name / the world / unjust /
+      // a dreamer, not pain.
+      if (stem === "الم") {
+        if (t === stem || (t.endsWith(stem) && t.length > 3 && t[t.length - 4] === "ت")) return true;
+      } else if (stem.length <= 3 ? (t === stem || t.endsWith(stem)) : t.startsWith(stem)) return true;
     }
   }
   return false;
 }
 function checkBodyPartGrounding(headline, body, item) {
   const draft = bpNorm((headline || "") + "\n" + (body || ""));
-  const clauses = draft.split(/[.!؟؛،\n]+/).map((s) => s.trim()).filter(Boolean);
+  // w6w24 (w28-F01): split on sentence terminators only, NOT the Arabic
+  // comma — "،" joins clauses of one sentence, so a marker before the comma
+  // and the body part after it were never checked together ("تعرض لإصابة
+  // قوية، في الركبة" passed with an ungrounded knee). Longer clauses can
+  // only add re-picks (Grade C), never publish a bad post.
+  const clauses = draft.split(/[.!؟؛\n]+/).map((s) => s.trim()).filter(Boolean);
   if (!clauses.some((c) => clauseHasInjuryMarker(c))) return { ok: true };
   const srcAr = bpNorm((item?.title || "") + "\n" + slotSourceText(item || {}));
   const srcEn = ((item?.title || "") + " " + slotSourceText(item || {})).toLowerCase();
@@ -4267,7 +4298,9 @@ function checkBodyPartGrounding(headline, body, item) {
     for (const part of BODY_PARTS) {
       if (!part.ar.some((stem) => cl.includes(stem))) continue;
       const groundedAr = part.ar.some((stem) => srcAr.includes(stem));
-      const groundedEn = part.en.some((e) => srcEnWords.has(e));
+      // w6w24 (w28-F02 EN side): accept the plural too ("knees",
+      // "shoulders", "thighs", "hamstrings" all failed to ground before).
+      const groundedEn = part.en.some((e) => srcEnWords.has(e) || srcEnWords.has(e + "s") || srcEnWords.has(e + "es"));
       if (!groundedAr && !groundedEn) return { ok: false, bad: ["bodypart:" + part.key] };
     }
   }
