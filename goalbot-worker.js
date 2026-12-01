@@ -2442,7 +2442,7 @@ function tagify(msg, extra = [], kind = "post") {
   const topic = [];
   for (const t of [...tags, ...extra]) {
     const k = t.replace(/[_\s]+$/, "");
-    if (!k || k === "#" || GENERIC_TAGS.has(k.toLowerCase()) || topic.includes(k)) continue;
+    if (!k || k === "#" || GENERIC_TAGS.has(k.toLowerCase()) || topic.includes(k) || TG_BANNED.test(tgNorm(k))) continue; // banned terms never survive into published tags: same ban the v2 path applies (tgChoose)
     if (topic.length < 3) topic.push(k);
   }
   return guardText(`${body}\n\n${[...STD_TAGS, ...topic, BRAND_TAG].join(" ")}`).text;
@@ -4517,6 +4517,7 @@ const GOALBOT = {
       if (await env.STATE.get(key)) return Response.json({ dup: true, via: await env.STATE.get(key) });
       let via = "";
       b.message = tagify(b.message || "", [], "reel"); // video bulletin = reel: <= 3 tags (hashtag method v2)
+      if (isBanned(b.message)) return Response.json({ via: "banned" }); // the one tagify call site with no downstream isBanned check: a banned term (e.g. in the body text, which tagify never filters) must never reach bufferPost/Make
       if (!b.dry) {
         const bp = await bufferPost(env, b.message, "", b.video);
         if (bp === true) via = "buffer"; // any chain provider published (Buffer/Zernio/WoopSocial/ShapelessAI/Hermoso); exact one in "provider"
