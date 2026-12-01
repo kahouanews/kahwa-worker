@@ -1168,7 +1168,7 @@ const titleCase = (s) => s.toLowerCase().replace(/(^|[\s-])(\p{L})/gu, (m, a, b)
 function ytParseTeams(title) {
   for (const seg of title.split("|").map((x) => x.replace(/LIVE\s*🔴|🔴/g, "").trim())) {
     if (/[!?]/.test(seg)) continue;
-    const m = seg.match(/^(.{3,40}?)\s*(?:(\d+)\s*-\s*(\d+)|\s-\s|-|\svs\.?\s)\s*(.{3,40})$/i);
+    const m = seg.match(/^(.{3,40}?)\s*(?:(\d+)\s*-\s*(\d+)|\s-\s|\svs\.?\s)\s*(.{3,40})$/i); // wg15-F03: no bare "-" separator — it split hyphenated names ("Paris Saint-Germain" -> "Paris Saint" / "Germain vs Real Madrid"); an unspaced "A-B" title now returns null (skipped) instead of posting garbled teams
     if (!m) continue;
     const a = m[1].trim(), b = m[4].trim();
     if (a.split(/\s+/).length > 4 || b.split(/\s+/).length > 4 || /\d/.test(a + b)) continue;
