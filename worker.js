@@ -1861,8 +1861,9 @@ async function callOpenAIChat(env, endpoint, apiKey, model, item, reasoning, sys
     return validLlmText(text, bannedCheck)
       ? { ok: true, text }
       : { ok: false, status: 200, invalidText: true };
-  } catch {
+  } catch (e) {
     // Timeout (abort) or network error: transient, no daily signal.
+    log("llm_error", { status: 0, model, aborted: e?.name === "AbortError", err: String(e?.message || e).slice(0, 120) });
     return { ok: false, status: 0 };
   } finally {
     clearTimeout(timer);
@@ -1891,6 +1892,11 @@ async function callOpenAIChain(env, leg, item, systemPrompt, bannedCheck) {
     }
     last = res;
     if (chained) log("nim_model_fail", { leg: leg.id, model: m, status: res.status || 0 });
+    // Key-level failures (daily quota exhausted, bad/forbidden key) are a
+    // property of leg.key, not of the model: the remaining models cannot
+    // succeed, and `last` would overwrite the dailyExhausted/resetAt/
+    // retryAfter signal the caller needs to open the breaker.
+    if (res.dailyExhausted || res.status === 401 || res.status === 403) return res;
   }
   return last;
 }
@@ -1918,9 +1924,28 @@ async function callGemini(env, apiKey, model, item, systemPrompt, bannedCheck) {
       }),
     });
     if (!res.ok) {
-      const dailyExhausted = res.status === 429;
-      log("llm_error", { leg: "gemini", status: res.status, dailyExhausted });
-      return { ok: false, status: res.status, retryAfter: 0, dailyExhausted, resetAt: dailyExhausted ? nextMidnightPacificMs(Date.now()) : 0 };
+      let dailyExhausted = false;
+      let retryAfter = 0;
+      if (res.status === 429) {
+        // 429 RESOURCE_EXHAUSTED covers per-minute (RPM/TPM) and per-day
+        // (RPD) quotas. Only a PerDay quotaId means a midnight-Pacific reset;
+        // per-minute limits carry RetryInfo.retryDelay (e.g. "39s"). An
+        // unreadable body keeps the old daily assumption.
+        let details = null;
+        try { details = (await res.json())?.error?.details; } catch {}
+        if (!Array.isArray(details)) {
+          dailyExhausted = true;
+        } else {
+          dailyExhausted = details.some((d) => Array.isArray(d?.violations) && d.violations.some((v) => /PerDay/i.test(String(v?.quotaId || ""))));
+          if (!dailyExhausted) {
+            const delay = details.find((d) => typeof d?.retryDelay === "string")?.retryDelay;
+            const secs = delay ? Math.ceil(parseFloat(delay)) : NaN;
+            retryAfter = Number.isFinite(secs) && secs > 0 ? secs : 60;
+          }
+        }
+      }
+      log("llm_error", { leg: "gemini", status: res.status, dailyExhausted, retryAfter });
+      return { ok: false, status: res.status, retryAfter, dailyExhausted, resetAt: dailyExhausted ? nextMidnightPacificMs(Date.now()) : 0 };
     }
     const j = await res.json();
     const text = (j?.candidates?.[0]?.content?.parts?.map((p) => p.text || "").join("") || "").trim();
@@ -1969,7 +1994,7 @@ async function callWorkersAI(env, model, item, fallbacks, systemPrompt, bannedCh
       last = { ok: false, status: 200, invalidText: true };
     } catch (e) {
       const msg = String(e?.message || e);
-      const dailyExhausted = /3036|429|limit/i.test(msg);
+      const dailyExhausted = /\b3036\b|account limited|daily free allocation/i.test(msg);
       last = { ok: false, status: dailyExhausted ? 429 : 0, dailyExhausted, resetAt: dailyExhausted ? nextMidnightUtcMs(Date.now()) : 0 };
       if (dailyExhausted) break;
     }
