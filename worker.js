@@ -9585,6 +9585,16 @@ function glueAuth(request, env) {
   return { ok: true };
 }
 
+// Strict integer params (w77-F02, 1 Dec 2026): Number() coerces JSON
+// booleans/arrays (true -> 1, [5] -> 5), so a caller bug silently runs
+// the wrong slot/count. Only real numbers and numeric strings pass;
+// anything else is NaN and fails the caller's integer check (400).
+function strictIntegerParam(value) {
+  if (typeof value === "number") return value;
+  if (typeof value === "string" && value.trim() !== "" && Number.isFinite(Number(value))) return Number(value);
+  return NaN;
+}
+
 function parseSlotParams(url, nowMs = Date.now()) {
   // date = Algiers date of the slot (GLUE.md §1.2), slot 1..SLOT_COUNT,
   // page is REQUIRED and is the GLUE page name (news|sports|haya).
@@ -13166,7 +13176,7 @@ export default {
       const body = await request.json().catch(() => null);
       if (!body || typeof body !== "object") return Response.json({ ok: false, error: "invalid JSON body" }, { status: 400 });
       const date = typeof body.date === "string" ? body.date : "";
-      const slot = Number(body.slot);
+      const slot = strictIntegerParam(body.slot);
       const page = typeof body.page === "string" ? body.page.toLowerCase() : "";
       const status = typeof body.status === "string" ? body.status : "";
       if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return Response.json({ ok: false, error: "date must be YYYY-MM-DD" }, { status: 400 });
@@ -13285,7 +13295,7 @@ export default {
       if (!body || typeof body !== "object") return Response.json({ ok: false, error: "invalid JSON body" }, { status: 400 });
       const page = typeof body.page === "string" ? body.page.toLowerCase() : "";
       const date = typeof body.date === "string" ? body.date : algiersDate(new Date());
-      const wanted = Number(body.count);
+      const wanted = strictIntegerParam(body.count);
       if (!PAGES.includes(page)) return Response.json({ ok: false, error: "page must be news|sports|haya" }, { status: 400 });
       if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return Response.json({ ok: false, error: "date must be YYYY-MM-DD" }, { status: 400 });
       if (!Number.isInteger(wanted) || wanted < 1) return Response.json({ ok: false, error: "count must be a positive integer" }, { status: 400 });
@@ -13356,7 +13366,7 @@ export default {
         return Response.json({ ok: false, error: "unauthorized" }, { status: 401 });
       }
       const body = await request.json().catch(() => ({}));
-      const slot = Number(body.slot);
+      const slot = strictIntegerParam(body.slot);
       const page = typeof body.page === "string" ? body.page.toLowerCase() : "news";
       if (!Number.isInteger(slot) || slot < 1 || slot > SLOT_COUNT) {
         return Response.json({ ok: false, error: "slot must be 1.." + SLOT_COUNT }, { status: 400 });
@@ -13390,7 +13400,8 @@ export default {
       // Normalize to OpenAI shape for the leg callers ("model" -> "assistant").
       const norm = messages.map((m) => ({ role: m.role === "model" ? "assistant" : (m.role || "user"), content: m.content }));
       let maxTokens = LLM_CHAT_MAX_TOKENS_DEFAULT;
-      if (Number.isFinite(Number(body.maxTokens)) && Number(body.maxTokens) > 0) maxTokens = Math.min(LLM_CHAT_MAX_TOKENS_MAX, Math.floor(Number(body.maxTokens)));
+      const maxTokensRaw = strictIntegerParam(body.maxTokens);
+      if (Number.isFinite(maxTokensRaw) && maxTokensRaw > 0) maxTokens = Math.min(LLM_CHAT_MAX_TOKENS_MAX, Math.floor(maxTokensRaw));
       let temperature = 0.4;
       if (typeof body.temperature === "number" && Number.isFinite(body.temperature)) temperature = Math.min(1, Math.max(0, body.temperature));
       // Eval-only leg probe (2026-11-22): POST /chat with {"evalLeg":"nim"}
