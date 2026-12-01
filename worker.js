@@ -5752,6 +5752,7 @@ function validChatText(t) {
 // the slot when the LLM is down, slow, rate-limited or key-dead.
 function templateText(item) {
   const body = firstSentence(item.description, 220) || item.title;
+  if (!body || arabicRatio(body) < 0.7) return "";
   return body;
 }
 
@@ -5825,9 +5826,9 @@ async function postToFacebook(env, category, message, link) {
 // it has no key/endpoint/webhook configured, or its breaker is OPEN.
 // Rank 0 is the Graph API direct post (postToFacebook above — the
 // Worker already posts this way; scheduled posts live on Facebook's
-// own servers, so the buffer IS the first failover). Ranks 1–8 are
+// own servers, so the buffer IS the first failover). Ranks 1–14 are
 // the scheduler tools that hold/queue a post for a future time.
-// Ranks 9–10 are manual-only LAST-RESORT legs (no call shape — no
+// Ranks 15–16 are manual-only LAST-RESORT legs (no call shape — no
 // API on Free, so they cannot be automated; a human queues while
 // the Graph API buffer covers the outage). They are used ONLY if
 // all automated legs fail (owner decision 2026-11-08: if the manual
@@ -5846,7 +5847,7 @@ async function postToFacebook(env, category, message, link) {
 // free, unlimited Facebook posts, 2 social accounts on Free — only
 // the pages connected in WoopSocial are covered (currently Kahwa
 // sports only; connect a 2nd page in the WoopSocial dashboard to
-// cover it). Buffer's key expires 2026-11-27; WoopSocial takes over
+// cover it). Buffer's key expires 2027-11-11; WoopSocial takes over
 // as the effective rank-1 scheduler leg when Buffer is skipped.
 // ------------------------------------------------------------------
 
@@ -5859,12 +5860,25 @@ async function postToFacebook(env, category, message, link) {
 // latenode, albato_news, albato_sports, albato_haya, ifttt.
 // FastHook is deliberately NOT in the JSON (its
 // Page token is a placeholder and its workflow is a Draft — its leg
-// stays unwired until a real token exists). A malformed JSON parses
-// to {} (all 5 legs skipped, logged) — the other legs still work.
+// stays unwired until a real token exists). A malformed JSON or a non-object JSON value degrades to {}
+// (all 5 legs skipped, logged) — the other legs still work.
 // Individual env vars (e.g. OTTOKIT_WEBHOOK_URL) are still honoured
 // as a fallback if present.
 function schedWebhooks(env) {
-  try { return JSON.parse(env.SCHED_WEBHOOKS || "{}"); } catch { return {}; }
+  // Q-003 P2-5 (wave 6 w6w34): a valid non-object JSON value (null, 42, or
+  // a bare string) used to return null/non-object and crash schedulerLegs on
+  // the first wh.* read, losing EVERY leg with no log. Degrade to {} and log
+  // the shape only — NEVER the value: SCHED_WEBHOOKS holds webhook URLs.
+  // Arrays pass through (benign: wh.* reads on an array are undefined).
+  try {
+    const v = JSON.parse(env.SCHED_WEBHOOKS || "{}");
+    if (v && typeof v === "object") return v;
+    log("sched_webhooks_bad", { got: v === null ? "null" : typeof v });
+    return {};
+  } catch {
+    log("sched_webhooks_bad", { reason: "parse" });
+    return {};
+  }
 }
 
 // Ordered scheduler leg table — BEST → WEAKEST. Statuses:
@@ -5884,7 +5898,7 @@ function schedulerLegs(env) {
     // to ~0; see the 100/day research).
     { id: "graph-api", rank: 0, status: "proven", kind: "graph" },
     // Rank 1 — Buffer Free (stays rank 1 until its key expires
-    // 2026-11-27 or it fails; key regeneration is a human step,
+    // 2027-11-11 or it fails; key regeneration is a human step,
     // then it auto-returns). 3 channels, 10 scheduled per channel
     // at a time (refillable queue — posts publish, slots free up;
     // NOT a monthly cap). API on Free via GraphQL since 27 May 2026
@@ -5907,7 +5921,7 @@ function schedulerLegs(env) {
     // are vars WOOPSOCIAL_ACCOUNT_ID_<PAGE> (sports:
     // 193159089465851904, the WoopSocial social account ID for Kahwa
     // sports). The Buffer replacement: when Buffer's key expires
-    // 2026-11-27, this leg becomes the effective rank-1 scheduler.
+    // 2027-11-11, this leg becomes the effective rank-1 scheduler.
     // Do NOT flip the flag until a live API test passes (a DRAFT post
     // via the API, verified in the WoopSocial dashboard, then
     // deleted — see callWoopSocial). API docs:
@@ -12656,3 +12670,7 @@ export {
 // Man City result-claims gate (2026-11-29): test-only named exports
 // for test-result-claims-2026-11-29.mjs. No runtime behaviour.
 export { checkResultClaims, extractFormClaims, extractManagerClaims, stripResultClaims, stripManagerName, espnTeamKey, espnParseEvent, espnFixturesVs, espnLastN, espnFormOf, checkClaimVsFixtures, claimWinner, claimMonthIn, unparsedNumberIn, ESPN_TEAM_IDS, MANAGER_CLUB_VERIFIED, resultFactsBlock, resultRetryEligible };
+
+// Wave 6 w6w34 (2026-12-01): test-only exports for the template/scheduler
+// regression test (test-w6w34-template-sched-2026-12-01.mjs). No runtime behaviour.
+export { templateText, schedWebhooks, schedulerLegs };
