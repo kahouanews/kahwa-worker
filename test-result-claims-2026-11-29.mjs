@@ -521,6 +521,16 @@ const N1_B = "انضم المهاجم النرويجي يورغن ستراند �
   check("w71-F02 draw outside the claimed month is a month mismatch", r4.ok !== true && r4.reason === "result_month_mismatch", JSON.stringify(r4));
 }
 
+
+// ---------- w72-F01: fraction words that name a knockout round ----------
+{
+  check("w72-F01 semi-final name is not a number", unparsedNumberIn("فاز مانشستر سيتي على ليفربول وتأهل إلى نصف النهائي") === null, JSON.stringify(unparsedNumberIn("فاز مانشستر سيتي على ليفربول وتأهل إلى نصف النهائي")));
+  check("w72-F01 quarter-final name is not a number", unparsedNumberIn("فاز مانشستر سيتي على ليفربول في ربع النهائي") === null, JSON.stringify(unparsedNumberIn("فاز مانشستر سيتي على ليفربول في ربع النهائي")));
+  check("w72-F01 fraction after a goal count is still caught", unparsedNumberIn("فاز مانشستر سيتي على ليفربول بثلاثة أهداف وربع") !== null, JSON.stringify(unparsedNumberIn("فاز مانشستر سيتي على ليفربول بثلاثة أهداف وربع")));
+  check("w72-F01 control (no number) stays null", unparsedNumberIn("فاز مانشستر سيتي على ليفربول") === null, JSON.stringify(unparsedNumberIn("فاز مانشستر سيتي على ليفربول")));
+  check("w72-F01 prefixed round name stays null", unparsedNumberIn("فاز مانشستر سيتي على ليفربول وتأهل لنصف النهائي") === null, JSON.stringify(unparsedNumberIn("فاز مانشستر سيتي على ليفربول وتأهل لنصف النهائي")));
+}
+
 restoreFetch();
 console.log(`${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);
