@@ -229,6 +229,32 @@ installStub();
   check("e failed slot: only other put is the pre-existing sched-breaker save",
     keys.length === 3 && keys.includes("kahwa:sched-breakers"), JSON.stringify(keys));
 }
+// ---------- (f) w75-F01: failed lane-counter put is logged, post still ships ----------
+{
+  stubCfg = { feeds: "breaking", llm: "breaking", graph: "ok" };
+  const env = makeEnv();
+  const kv = env.KAHWA_STATE;
+  const realPut = kv.put.bind(kv);
+  kv.put = async (key, value, opts) => {
+    if (/^brk:(count|flex|major):/.test(key)) throw new Error("KV put down (simulated)");
+    return realPut(key, value, opts);
+  };
+  const lines = [];
+  const realLog = console.log;
+  console.log = (...a) => { lines.push(a.join(" ")); realLog(...a); };
+  let body, status;
+  try {
+    const req = new Request("https://worker/breaking-check?t=adminkey", { method: "GET" });
+    const res = await worker.fetch(req, env, {});
+    status = res.status; body = await res.json();
+  } finally {
+    console.log = realLog;
+  }
+  const logged = lines.filter((l) => l.includes("breaking_lane_count_fail"));
+  check("w75-F01 lane put fails: post still ships", status === 200 && body.ok === true && body.posted === true, JSON.stringify(body));
+  check("w75-F01 lane put fails: breaking_lane_count_fail logged", logged.length === 1, JSON.stringify(logged));
+  check("w75-F01 lane put fails: log names the lane key", logged.length === 1 && /brk:(count|flex|major):/.test(logged[0]), logged[0] || "");
+}
 restoreFetch();
 
 console.log(`\n${pass} passed, ${fail} failed`);
