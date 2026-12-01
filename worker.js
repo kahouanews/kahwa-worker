@@ -5071,7 +5071,7 @@ function extractSourceRatings(text) {
 const AWARD_TOTW_SRC_RE = /team of the (?:week|month|round|season)/i;
 function extractSourceXi(item) {
   const src = (item?.title || "") + " " + slotSourceText(item || {});
-  const isTotwSrc = AWARD_TOTW_SRC_RE.test(src) || /تشكيله/.test(normTemporalAr(src));
+  const isTotwSrc = AWARD_TOTW_SRC_RE.test(src) || /تشكيل[ةه]/.test(normTemporalAr(src));
   if (!isTotwSrc) return null;
   const byNorm = new Map();
   for (const n of extractAwardLatinNames(item)) byNorm.set(normLatin(n), n);
