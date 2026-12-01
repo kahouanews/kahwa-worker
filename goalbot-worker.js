@@ -1138,13 +1138,23 @@ async function run__0(env, dry = false) {
           await env.STATE.delete("aptest");
           await env.STATE.put(apk, String(parseInt((await env.STATE.get(apk)) || "0") + 1), { expirationTtl: 3456000 });
           await env.STATE.put("aplast", JSON.stringify({ t: new Date().toISOString(), message: ar.slice(0, 120) }), { expirationTtl: 604800 });
-          await fetch(env.AP_WEBHOOK, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ message: ar, image }) });
+          // wg15-F01: an unchecked AP post counted as posted even on HTTP failure, and a throw aborted the whole tick (remaining actors + HWM + stories lost) — check the status, release the ev claim, refund the day-cap slot, never throw
+          let apRes = null;
+          try { apRes = await fetch(env.AP_WEBHOOK, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ message: ar, image }) }); } catch { await guardLog(env, "ap_fetch_fail", ar, [actor]); }
+          if (!apRes || !apRes.ok) { if (apRes) await guardLog(env, "ap_http_" + apRes.status, ar, [actor]); await capUndo(env); if (evK) await unclaim(env, evK); continue; }
           continue;
         }
         if (n >= parseInt(env.MONTHLY_CAP || "480")) { await capUndo(env); continue; } // Make free = 1000 ops/month, 2 ops per post
         await env.STATE.put(mon, String(n + 1), { expirationTtl: 3456000 });
-        await fetch(env.MAKE_WEBHOOK, { method: "POST", headers: { "content-type": "application/json" },
-          body: JSON.stringify({ message: ar, image, source: p.uri }) });
+        // wg15-F01: same as the AP leg above — a failed Make post must not consume the monthly cap, queue the story, or hold the ev claim
+        let mkRes = null;
+        try { mkRes = await fetch(env.MAKE_WEBHOOK, { method: "POST", headers: { "content-type": "application/json" },
+          body: JSON.stringify({ message: ar, image, source: p.uri }) }); } catch { await guardLog(env, "make_fetch_fail", ar, [actor]); }
+        if (!mkRes || !mkRes.ok) {
+          if (mkRes) await guardLog(env, "make_http_" + mkRes.status, ar, [actor]);
+          try { const cur = parseInt((await env.STATE.get(mon)) || "0"); if (!Number.isNaN(cur) && cur > 0) await env.STATE.put(mon, String(cur - 1), { expirationTtl: 3456000 }); } catch {} // refund the monthly-cap slot this post just took
+          await capUndo(env); if (evK) await unclaim(env, evK); continue;
+        }
         if (storyable) STORY_AFTER.push({ kind, text: ar.split("\n")[0], card: image });
       }
     }
@@ -1221,7 +1231,15 @@ async function ytRun(env, dry = false) {
         const c = parseInt((await env.STATE.get(mon)) || "0");
         if (c >= parseInt(env.MONTHLY_CAP2 || "450")) continue;
         await env.STATE.put(mon, String(c + 1), { expirationTtl: 3456000 });
-        await fetch(env.MAKE_WEBHOOK2, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ message: msg, link: e.link }) });
+        // wg15-F01: an unchecked Make post counted as posted on HTTP failure, and a throw aborted ytRun (lineup + cup ticks skipped) — check the status, refund the cap, release the dedupe keys so a later tick can retry, never throw
+        let ytRes = null;
+        try { ytRes = await fetch(env.MAKE_WEBHOOK2, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ message: msg, link: e.link }) }); } catch { await guardLog(env, "make_fetch_fail", msg, ["yt"]); }
+        if (!ytRes || !ytRes.ok) {
+          if (ytRes) await guardLog(env, "make_http_" + ytRes.status, msg, ["yt"]);
+          try { const cur = parseInt((await env.STATE.get(mon)) || "0"); if (!Number.isNaN(cur) && cur > 0) await env.STATE.put(mon, String(cur - 1), { expirationTtl: 3456000 }); } catch {} // refund the monthly-cap slot
+          try { await env.STATE.delete(mk); await env.STATE.delete("yt:" + e.id); } catch {} // nothing went out — release the dedupe keys so a later tick retries
+          continue;
+        }
       }
     }
   }
