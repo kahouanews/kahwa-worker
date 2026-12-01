@@ -8484,6 +8484,15 @@ async function runBurst(env, page, date, planned) {
     log("burst_skip", { ...base, reason: "news-no-publish" });
     return { posted: 0, reason: "news-no-publish" };
   }
+  // Sports stop (owner order 30 Nov 2026 00:46 CET) — mirrors the News
+  // gate above. SPORTS_POST_ENABLED "false" = the Worker never posts
+  // for Sports via /burst. Default "false" (FAIL-CLOSED, goalbot B1
+  // strictness): an unset var stops Sports too. Flip back to "true"
+  // only on the owner's order.
+  if (page === "sports" && (env.SPORTS_POST_ENABLED || "false") !== "true") {
+    log("burst_skip", { ...base, reason: "sports-no-publish" });
+    return { posted: 0, reason: "sports-no-publish" };
+  }
   const cap = dailyTextCap(env);
   const startCount = await getDailyTextCount(env, page, date);
   const postedHashes = new Set(); // hashes posted by THIS call (not yet in KV)
@@ -8671,6 +8680,17 @@ async function runSlot(env, page, slot, attempt, dateOverride) {
   if (page === "news" && (env.NEWS_POST_ENABLED || "true") !== "true") {
     log("slot_skip", { ...base, reason: "news-no-publish" });
     return { ok: false, reason: "news-no-publish" };
+  }
+
+  // 3d. Sports stop (owner order 30 Nov 2026 00:46 CET) — mirrors the
+  // News gate above. SPORTS_POST_ENABLED "false" = the Worker never
+  // posts for Sports (slots, /slot-check, sweep, /run, manual).
+  // Default "false" (FAIL-CLOSED, goalbot B1 strictness): an unset
+  // var stops Sports too. Flip back to "true" only on the owner's
+  // order.
+  if (page === "sports" && (env.SPORTS_POST_ENABLED || "false") !== "true") {
+    log("slot_skip", { ...base, reason: "sports-no-publish" });
+    return { ok: false, reason: "sports-no-publish" };
   }
 
   // 4+5. Pick the next fresh, clean story (shared core — see
@@ -12069,6 +12089,15 @@ async function runBreaking(env, opts = {}) {
     log("breaking_skip", { ...base, reason: "BREAKING_ENABLED off" });
     return { ok: false, reason: "breaking disabled" };
   }
+  // Sports stop (owner order 30 Nov 2026 00:46 CET): breaking posts to
+  // the Sports page too, so the same fail-closed gate applies here.
+  // Preview mode does not post, so it bypasses this gate exactly like
+  // BREAKING_ENABLED above. Flip back to "true" only on the owner's
+  // order.
+  if (!preview && (env.SPORTS_POST_ENABLED || "false") !== "true") {
+    log("breaking_skip", { ...base, reason: "sports-no-publish" });
+    return { ok: false, reason: "sports-no-publish" };
+  }
   // Budget (cap-exhaustion fix): the cap check happens AFTER the
   // pick, not before — a MAJOR story must be found even on a tick
   // where the ordinary budget is exhausted, so the tick always
@@ -12575,7 +12604,7 @@ export { checkAwardNames, checkDuplicatedWords, checkDevelopingStoryFreshness, s
 // F2 test surface (2026-11-21): named exports for the node test harness
 // (test-f2-arabic-ladder.mjs) only. The Worker entrypoint is the default
 // export above; these add no runtime behaviour.
-export { diagnoseSlotLlm, gradeSlotDiag, parseSlotLlm, validArabicText, arabicRatio, repairLegs, repairSlotLlm, slotLadder, postPickedItem, runSlot, pickFreshItem, searchKeenable, searchSerper, parseSerperDate, searchYoucom, parseYoucomSSE, mapYoucomResults, callLLM, llmLegs, loadBreakers, LLM_SLOT_PROMPT, LLM_SLOT_PROMPT_HAYA, LLM_REPAIR_PROMPT, LLM_SYSTEM_PROMPT_SPORTS, SLOT_LADDER_DEADLINE_MS, scoreSlotItem, hasConcreteFact, fnv1a, guardianArticlePhotoFromHtml, fetchGuardianArticlePhoto, upgradeGuardianPhotos, isGuardianItem, checkSlotFacts, checkRestorationVerbs, checkRestorationContext, checkStaleFraming, checkWriterMeaning, isRestorationStory, isDecisionRestoration, normArTokens, slotSourceText, checkArabicTypos, extractMatchKey, extractMatchTeams, isMatchStory, loadPostedMatches, savePostedMatches, normArKey, normLatin, stripArTeamPrefix, arTeamTokens, canonicalizeArNames, checkGenderAgreement, finalizeSlotText, isWomensStory, AR_NAME_FIXES, extractScorerClaims, applyClaimVerdicts, crosscheckBreakingScorers, tokenOverlap, eventMatchesTitle, readBreakingEvents, readBreakingEventsWindow, recordBreakingEvent, claimBreakingEvent, prevAlgiersDate, breakingLatinTeams, fmFindMatch, fmScorerCounts, fmTeamKey, arNameSkeleton, latinNameSkeleton, scorerNamesMatch, foreignScriptLetters, checkScriptPurity, correctNearMissTeamNames, editDistIsOne, checkNationalTeamCountry, detectSourceCountries, checkWomensQualifier, checkYouthLabel, checkGoallessContradiction, checkPointsDeduction, checkBreakingText, checkLiveMatchFacts, extractScoreClaims, wordedScoreIn, liveGoalsCount, goalCountClaimIn, fmFindMatchEntry, fmHalfTimeScore, checkBareMonths, checkResultDirection, checkEventDate, checkTransferWindow, checkCurrentScoresFreshness, checkCurrentSituationCoverage, checkTechnicalTermGrounding, checkResultHasScore, checkAppointmentRecency, scoreFraming, writerUserMessage, arToLatinTeamMap, isRoundupDraft, extractStoryIdentity, storyClasses, storyEntity, extractStoryTeams, storySubject, latinTeamTokens, storyEventMatches, isLiveStoryEvent, storyEventAgeMs, readStoryEvents, readStoryEventsStrict, readStoryEventsWindow, readStoryEventsWindowStrict, readStoryEventsForPick, recordStoryEvent, claimStoryEvent, storyEventsKey, STORY_EVENT_MAX_AGE_MS, STORY_EVENTS_MAX };
+export { diagnoseSlotLlm, gradeSlotDiag, parseSlotLlm, validArabicText, arabicRatio, repairLegs, repairSlotLlm, slotLadder, postPickedItem, runSlot, runBurst, runBreaking, pickFreshItem, searchKeenable, searchSerper, parseSerperDate, searchYoucom, parseYoucomSSE, mapYoucomResults, callLLM, llmLegs, loadBreakers, LLM_SLOT_PROMPT, LLM_SLOT_PROMPT_HAYA, LLM_REPAIR_PROMPT, LLM_SYSTEM_PROMPT_SPORTS, SLOT_LADDER_DEADLINE_MS, scoreSlotItem, hasConcreteFact, fnv1a, guardianArticlePhotoFromHtml, fetchGuardianArticlePhoto, upgradeGuardianPhotos, isGuardianItem, checkSlotFacts, checkRestorationVerbs, checkRestorationContext, checkStaleFraming, checkWriterMeaning, isRestorationStory, isDecisionRestoration, normArTokens, slotSourceText, checkArabicTypos, extractMatchKey, extractMatchTeams, isMatchStory, loadPostedMatches, savePostedMatches, normArKey, normLatin, stripArTeamPrefix, arTeamTokens, canonicalizeArNames, checkGenderAgreement, finalizeSlotText, isWomensStory, AR_NAME_FIXES, extractScorerClaims, applyClaimVerdicts, crosscheckBreakingScorers, tokenOverlap, eventMatchesTitle, readBreakingEvents, readBreakingEventsWindow, recordBreakingEvent, claimBreakingEvent, prevAlgiersDate, breakingLatinTeams, fmFindMatch, fmScorerCounts, fmTeamKey, arNameSkeleton, latinNameSkeleton, scorerNamesMatch, foreignScriptLetters, checkScriptPurity, correctNearMissTeamNames, editDistIsOne, checkNationalTeamCountry, detectSourceCountries, checkWomensQualifier, checkYouthLabel, checkGoallessContradiction, checkPointsDeduction, checkBreakingText, checkLiveMatchFacts, extractScoreClaims, wordedScoreIn, liveGoalsCount, goalCountClaimIn, fmFindMatchEntry, fmHalfTimeScore, checkBareMonths, checkResultDirection, checkEventDate, checkTransferWindow, checkCurrentScoresFreshness, checkCurrentSituationCoverage, checkTechnicalTermGrounding, checkResultHasScore, checkAppointmentRecency, scoreFraming, writerUserMessage, arToLatinTeamMap, isRoundupDraft, extractStoryIdentity, storyClasses, storyEntity, extractStoryTeams, storySubject, latinTeamTokens, storyEventMatches, isLiveStoryEvent, storyEventAgeMs, readStoryEvents, readStoryEventsStrict, readStoryEventsWindow, readStoryEventsWindowStrict, readStoryEventsForPick, recordStoryEvent, claimStoryEvent, storyEventsKey, STORY_EVENT_MAX_AGE_MS, STORY_EVENTS_MAX };
 
 // N1 fact-date gate (PR #91)
 export {

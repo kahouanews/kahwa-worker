@@ -40,6 +40,8 @@ function makeEnv() {
     KAHWA_STATE: makeKV(),
     PUBLISHING_ENABLED: "true", DRY_RUN: "false", TEXT_ONLY: "true",
     HAYA_POST_ENABLED: "true", NEWS_POST_ENABLED: "true",
+    SPORTS_POST_ENABLED: "true", // Sports gate 2026-12-01 is fail-closed:
+    // an env that models "publishing on" must declare the flag, like HAYA/NEWS.
     BREAKING_ENABLED: "true",
     GEMINI_API_KEY: "test-key",
     FB_PAGE_ID_TECH: "1001", FB_PAGE_TOKEN_TECH: "tok-tech",
