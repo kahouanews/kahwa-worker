@@ -43,8 +43,8 @@ check("F02 NBA scoreline control unchanged (112-98)",
   eq(score("Lakers beat Celtics 112-98 in overtime"), 55, ["score", "result-verb", "digit"]));
 check("F02 spaced scoreline still fires (2 - 1)",
   eq(score("Real Madrid 2 - 1 Barcelona"), 45, ["score", "digit", "club-team"]));
-check("F02 RESIDUAL (trio question): '10-12 ديسمبر' date range still scores 50",
-  eq(score("مؤتمر صحفي 10-12 ديسمبر"), 50, ["score", "event-noun", "digit"]));
+check("F02 residual FIXED (fix-everything w07): '10-12 ديسمبر' date range no longer scores (was 50)",
+  eq(score("مؤتمر صحفي 10-12 ديسمبر"), 20, ["event-noun", "digit"]));
 check("F02 facts gate still passes an ISO-date title via the digit branch",
   hasConcreteFact({ title: "مباراة 2026-11-30 في الملعب", description: "" }) === true);
 
