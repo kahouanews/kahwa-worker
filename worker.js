@@ -5531,12 +5531,20 @@ function repairLegs(env, overrides) {
 // the plain-text callers are used instead. Breakers are NOT touched
 // here: the main walk already records quality failures (§2e(i)); a
 // repair miss just falls through to re-pick.
-async function repairSlotLlm(env, picked, draftText) {
+async function repairSlotLlm(env, picked, draftText, deadlineMs) {
   const overrides = await loadModelOverrides(env);
   const breakers = await loadBreakers(env);
   const legs = repairLegs(env, overrides);
   const item = { title: picked.title, description: draftText, sourceName: picked.sourceName };
   for (const leg of legs) {
+    // 2026-12-01 (wave 6 w6w31, w35-F01): honour the whole-slot LLM
+    // deadline (SLOT_LADDER_DEADLINE_MS) — stop between legs once it
+    // is past, so a repair started inside the budget cannot overrun
+    // it by whole extra leg calls. deadlineMs is optional; a call
+    // without it walks as before. (A single leg call can still run
+    // past the deadline — each leg has its own 8 s cap, except
+    // workers-ai, which PR #117 bounds — the walk itself is bounded.)
+    if (deadlineMs != null && Date.now() >= deadlineMs) { log("llm_repair_skip", { leg: leg.id, reason: "slot deadline passed" }); return null; }
     if (leg.testFlag && (env[leg.testFlag] || "false") !== "true") { log("llm_repair_skip", { leg: leg.id, reason: "test-first flag off" }); continue; }
     if (leg.kind === "none") { log("llm_repair_skip", { leg: leg.id, reason: "no call shape" }); continue; }
     if (leg.kind === "workers-ai") {
@@ -5855,7 +5863,7 @@ async function slotLadder(env, page, date, picked, seen, base, attempt, extraMat
     log("slot_grade", { ...base, pick: p + 1, grade, reason: diag.reason, ratio: +ratio.toFixed(2) });
     if (grade === "B" && llmText && repairs < SLOT_LADDER_MAX_REPAIRS && Date.now() < deadline && !retryFailedThisPick) {
       repairs++;
-      const rep = await repairSlotLlm(env, cur, llmText);
+      const rep = await repairSlotLlm(env, cur, llmText, deadline);
       if (rep && rep.text) {
         // Man City gate v2 (TQ4/TQ5): the repaired draft runs the
         // same full chain as a fresh pick (repaired log tag), and
