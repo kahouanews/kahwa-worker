@@ -512,12 +512,15 @@ export default {
       if (/tts/.test(m)) { // per-model daily cap (free tier = 10 req/day/model; 3 videos/day use 3)
         const k = `tts:${today()}:${m}`, n = +(await env.KV.get(k) || 0);
         if (n >= +(env.TTS_DAILY || 8)) return J({ err: "tts daily cap reached in gateway for " + m }, 429);
-        await env.KV.put(k, String(n + 1), { expirationTtl: 172800 });
-        const kt = "tts:" + today(); await env.KV.put(kt, String(+(await env.KV.get(kt) || 0) + 1), { expirationTtl: 172800 });
       }
       const r = await env.VOICE.fetch(`https://voice/raw?t=${env.VOICE_TOKEN}&m=${m}`, {
         method: "POST", headers: { "content-type": "application/json", "user-agent": "curl/8" }, body: await req.text(),
       });
+      if (/tts/.test(m) && r.ok) { // wk-bulletin-gw-F04: count only calls the voice worker actually answered with 2xx — a failed/downstream call no longer burns the day's quota. Residual: plain KV has no atomic increment, so two parallel calls at the exact cap boundary can still both pass; closing that needs a DO-backed counter.
+        const k = `tts:${today()}:${m}`, n = +(await env.KV.get(k) || 0);
+        await env.KV.put(k, String(n + 1), { expirationTtl: 172800 });
+        const kt = "tts:" + today(); await env.KV.put(kt, String(+(await env.KV.get(kt) || 0) + 1), { expirationTtl: 172800 });
+      }
       return new Response(r.body, { status: r.status, headers: { "content-type": "application/json" } });
     }
 
