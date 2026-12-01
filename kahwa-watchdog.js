@@ -26,7 +26,7 @@ function fbClass(s) {
   s = String(s || "");
   if (/api access blocked|cannot call api for app|account confirmation needed|unusual activity/i.test(s)) return "api_blocked";
   if (/(code|#|error)[^0-9]{0,12}368\b|\b368\b.*(block|checkpoint|temporar)|temporarily blocked|checkpoint/i.test(s)) return "checkpoint_368";
-  if (/(code|#|error)[^0-9]{0,12}190\b|\b190\b|oauthexception|session has expired|access token.*(expired|invalid)|error validating access token|token.*(revoked|expired)/i.test(s)) return "dead_token_190";
+  if (/(code|#|error)[^0-9]{0,12}190\b|oauthexception|session has expired|access token.*(expired|invalid)|error validating access token|token.*(revoked|expired)/i.test(s)) return "dead_token_190";
   return "";
 }
 const TOOL = { buffer: "Buffer", zernio: "Zernio", woop: "WoopSocial", shapeless: "ShapelessAI", hermoso: "Hermoso" };
