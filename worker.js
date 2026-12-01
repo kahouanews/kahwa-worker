@@ -13459,9 +13459,23 @@ export default {
       if (storyId.length > 128) return Response.json({ ok: false, error: "story_id must be at most 128 characters" }, { status: 400 });
       // Already posted? A retry with the same key returns the
       // original post_id and posts nothing — even while live.
-      const existing = await env.KAHWA_STATE.get(deskKey(idemKey), "json").catch(() => null);
+      let existing;
+      try {
+        existing = await env.KAHWA_STATE.get(deskKey(idemKey), "json");
+      } catch {
+        // Fail CLOSED (w77-F01): a KV read error must not disable the
+        // dedup — proceeding would risk a second post of the same story.
+        return Response.json({ ok: false, error: "idempotency KV read failed" }, { status: 503 });
+      }
       if (existing && existing.status === "done") {
         return Response.json({ page, date, status: "already-posted", post_id: existing.post_id || null, idempotency_key: idemKey });
+      }
+      // A fresh "claimed" means a concurrent caller is mid-post (w77-F01):
+      // do not post a second copy. A stale claim (older than
+      // CLAIM_STALE_MS) is a crashed attempt — let runDeskPost re-claim
+      // and proceed instead of wedging the key for its 48 h TTL.
+      if (existing && existing.status === "claimed" && Date.now() - (existing.updated_utc || 0) < CLAIM_STALE_MS) {
+        return Response.json({ page, date, status: "already-claimed", post_id: null, idempotency_key: idemKey });
       }
       const r = await runDeskPost(env, page, date, desk || null, message, link, idemKey, editionDate || null, storyId || null);
       return Response.json(r.body, { status: r.http });
