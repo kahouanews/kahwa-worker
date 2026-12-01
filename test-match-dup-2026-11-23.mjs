@@ -107,8 +107,10 @@ check("Entry older than 72 h is pruned on load (raw KV write, bypassing save)",
   await (async () => { store["kahwa:matches:sports"] = JSON.stringify([{ m: "old|pair", ts: now - 73 * 3600 * 1000 }, { m: b1, ts: now }]); return (await loadPostedMatches(fakeEnv, "sports")).length === 1; })());
 check("Entry inside 72 h survives (71 h old)",
   await (async () => { await savePostedMatches(fakeEnv, "sports", [{ m: "fresh|pair", ts: now - 71 * 3600 * 1000 }]); return (await loadPostedMatches(fakeEnv, "sports")).some((e) => e.m === "fresh|pair"); })());
-check("Registry key is per page (sports vs haya isolated)",
-  await (async () => { await savePostedMatches(fakeEnv, "haya", [{ m: b1, ts: now }]); return (await loadPostedMatches(fakeEnv, "sports")).length === 1 && (await loadPostedMatches(fakeEnv, "haya")).length === 1; })());
+check("Registry key is per page (sports vs haya isolated) — merge semantics: a save keeps the still-valid b1, fresh ts wins",
+  await (async () => { await savePostedMatches(fakeEnv, "haya", [{ m: b1, ts: now }]); const s = await loadPostedMatches(fakeEnv, "sports"); const h = await loadPostedMatches(fakeEnv, "haya"); return s.length === 2 && s.some((e) => e.m === b1) && s.some((e) => e.m === "fresh|pair") && h.length === 1 && h[0].m === b1; })());
+check("Merge keeps one entry per pair, fresh ts wins",
+  await (async () => { await savePostedMatches(fakeEnv, "sports", [{ m: b1, ts: now - 3600 * 1000 }]); const s = await loadPostedMatches(fakeEnv, "sports"); const b = s.filter((e) => e.m === b1); return b.length === 1 && b[0].ts === now && s.some((e) => e.m === "fresh|pair"); })());
 check("Corrupt registry JSON fails open (empty, no throw)",
   await (async () => { store["kahwa:matches:sports"] = "{not json"; return (await loadPostedMatches(fakeEnv, "sports")).length === 0; })());
 
