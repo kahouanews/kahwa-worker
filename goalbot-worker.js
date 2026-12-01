@@ -2587,9 +2587,12 @@ async function koPublish(env, ar, image, top, ev) { // run__0's publish tail for
   if (okb === true) { if (top) { try { await postStory(env, { kind: "ko", big: true }, ar.split("\n")[0], image); } catch {} } return { via: "chain:" + (LAST_VIA || "?") }; }
   if (okb) return { via: String(okb) }; // guard_block / dup_block / quota_skip: nothing went out, no Make fallback
   const mon = "count:" + new Date().toISOString().slice(0, 7);
-  const n = parseInt((await env.STATE.get(mon)) || "0");
+  const monRaw = (await env.STATE.get(mon)) || "0", nRaw = parseInt(monRaw), capRaw = parseInt(env.MONTHLY_CAP || "480");
+  const n = Number.isFinite(nRaw) ? nRaw : 0, cap = Number.isFinite(capRaw) ? capRaw : 480;
   const apk = "apcount:" + new Date().toISOString().slice(0, 7);
-  const useAP = env.AP_WEBHOOK && ((await env.STATE.get("aptest")) || (env.AP_OVERFLOW === "true" && n >= parseInt(env.MONTHLY_CAP || "480") && parseInt((await env.STATE.get(apk)) || "0") < 900));
+  const apRaw0 = (await env.STATE.get(apk)) || "0", apRaw = parseInt(apRaw0), ap = Number.isFinite(apRaw) ? apRaw : 0;
+  if (n !== nRaw || cap !== capRaw || ap !== apRaw) { await guardLog(env, "monthly_cap_nan", `count=${monRaw} cap=${env.MONTHLY_CAP} apcount=${apRaw0}`, ["ko"]); if (!Number.isFinite(nRaw)) await env.STATE.put(mon, "0", { expirationTtl: 3456000 }); if (!Number.isFinite(apRaw)) await env.STATE.put(apk, "0", { expirationTtl: 3456000 }); } // corrupt counter/cap: repair to 0/480 instead of silently bypassing the monthly cap — a NaN comparison never fires, and String(NaN+1) self-perpetuates "NaN" (same pattern as send2's monthly_cap_nan)
+  const useAP = env.AP_WEBHOOK && ((await env.STATE.get("aptest")) || (env.AP_OVERFLOW === "true" && n >= cap && ap < 900));
   if (useAP) {
     await env.STATE.delete("aptest");
     await env.STATE.put(apk, String(parseInt((await env.STATE.get(apk)) || "0") + 1), { expirationTtl: 3456000 });
@@ -2597,7 +2600,7 @@ async function koPublish(env, ar, image, top, ev) { // run__0's publish tail for
     await fetch(env.AP_WEBHOOK, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ message: ar, image }) });
     return { via: "activepieces" };
   }
-  if (n >= parseInt(env.MONTHLY_CAP || "480")) return { via: "make_cap" }; // Make free = 1000 ops/month, 2 ops per post
+  if (n >= cap) return { via: "make_cap" }; // Make free = 1000 ops/month, 2 ops per post
   await env.STATE.put(mon, String(n + 1), { expirationTtl: 3456000 });
   await fetch(env.MAKE_WEBHOOK, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ message: ar, image, source: "espn:" + ev.id }) });
   if (top) { try { await postStory(env, { kind: "ko", big: true }, ar.split("\n")[0], image); } catch {} }
