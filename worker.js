@@ -13227,7 +13227,7 @@ export default {
       // Slow work after the response (5-second rule): runSlot does
       // the feeds + LLM + Facebook post in waitUntil.
       ctx.waitUntil(runSlot(env, p.page, p.slot, "slot-check", p.date));
-      const status = live ? "backup-started" : "backup-skipped-dry-run";
+      const status = live ? "backup-started" : "backup-dry-run-started";
       return Response.json({ slot: p.slot, date: p.date, page: p.page, status, leg: "workers", post_id: null });
     }
 
