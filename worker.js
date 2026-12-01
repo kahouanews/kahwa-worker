@@ -1871,6 +1871,7 @@ async function callOpenAIChain(env, leg, item, systemPrompt, bannedCheck) {
   const models = [leg.model, ...(leg.models || [])];
   const chained = models.length > 1;
   let last = { ok: false, status: 0 };
+  let daily = null;
   for (const m of models) {
     const res = await callOpenAIChat(env, leg.endpoint, leg.key, m, item, leg.reasoning, systemPrompt, bannedCheck, leg.maxTokens);
     if (res.ok) {
@@ -1878,9 +1879,18 @@ async function callOpenAIChain(env, leg, item, systemPrompt, bannedCheck) {
       return res;
     }
     last = res;
+    // w6w12 (2026-12-01): keep the daily-exhaustion signal when every model
+    // fails. The chain still tries each model in turn (a 429 can be
+    // per-model), but returning only `last` dropped the account-level
+    // signal when a later model failed differently (e.g. model 1 daily
+    // 429, model 2 404/timeout) — callLLM then never opened the breaker
+    // until resetAt and retried a dead account on 15-min windows instead.
+    // The preserved result is exactly what a single call returns, so the
+    // caller handles it unchanged; the success path is untouched.
+    if (res.dailyExhausted) daily = res;
     if (chained) log("nim_model_fail", { leg: leg.id, model: m, status: res.status || 0 });
   }
-  return last;
+  return daily || last;
 }
 
 // Gemini generateContent call (Google AI Studio). API key in the
@@ -1944,14 +1954,32 @@ function workersAIText(out) {
 async function callWorkersAI(env, model, item, fallbacks, systemPrompt, bannedCheck) {
   let last = { ok: false, status: 0 };
   for (const m of [model, ...(fallbacks || [])]) {
+    // Q-003 P1-2, fixed w6w12 (2026-12-01): this was the only slot-path leg
+    // caller with NO timeout — a hung env.AI.run blocked the slot walker
+    // forever (the 25 s chain budget is checked only between legs).
+    // Each model attempt now races env.AI.run against LLM_TIMEOUT_MS (8 s,
+    // same as the sibling slot legs callOpenAIChat/callGemini), using the
+    // same AbortController race pattern as callWorkersAIRaw. The timer is
+    // fresh per model, not shared across the loop, so a slow primary
+    // cannot starve the fallback's budget (cf. w15-F04 on
+    // callOpenAIChatRaw). A timeout is a transient { ok: false, status: 0 }
+    // like the siblings' abort path, and the loop still tries the next
+    // fallback model; worst case is bounded (3 models x 8 s on the
+    // workers-ai-qwen leg). Promise.race subscribes to the run promise,
+    // so a late settle/reject after a timeout is handled, not unhandled.
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), LLM_TIMEOUT_MS);
     try {
-      const out = await env.AI.run(m, {
-        messages: [
-          { role: "system", content: systemPrompt || LLM_SYSTEM_PROMPT },
-          { role: "user", content: writerUserMessage(item) },
-        ],
-        max_tokens: 150,
-      });
+      const out = await Promise.race([
+        env.AI.run(m, {
+          messages: [
+            { role: "system", content: systemPrompt || LLM_SYSTEM_PROMPT },
+            { role: "user", content: writerUserMessage(item) },
+          ],
+          max_tokens: 150,
+        }),
+        new Promise((_, rej) => ctrl.signal.addEventListener("abort", () => rej(new Error("timeout")), { once: true })),
+      ]);
       const text = workersAIText(out);
       if (validLlmText(text, bannedCheck)) return { ok: true, text };
       last = { ok: false, status: 200, invalidText: true };
@@ -1960,6 +1988,8 @@ async function callWorkersAI(env, model, item, fallbacks, systemPrompt, bannedCh
       const dailyExhausted = /3036|429|limit/i.test(msg);
       last = { ok: false, status: dailyExhausted ? 429 : 0, dailyExhausted, resetAt: dailyExhausted ? nextMidnightUtcMs(Date.now()) : 0 };
       if (dailyExhausted) break;
+    } finally {
+      clearTimeout(timer);
     }
   }
   return last;
