@@ -7623,26 +7623,32 @@ async function hermosoDryRunProbe(env, page) {
 // dedup still protects against a Worker double-post). The needle is
 // the first 80 characters of the title (distinctive, robust to
 // message truncation).
+// Tri-state (w56-F01): true = confirmed on the Page, false =
+// confirmed missing, null = could not verify (no token, short
+// needle, Graph error, network/timeout, unparsable JSON). Callers
+// must NEVER treat null as a miss — a failed check authorises
+// nothing (a Graph blip used to downgrade a live post and re-fire it).
 async function pageFeedHasStory(env, category, storyTitle) {
   const meta = CATEGORY_META[category];
   const pageId = env[meta.pageIdVar];
   const token = env[meta.tokenVar];
-  if (!pageId || !token || !storyTitle) return false;
+  if (!pageId || !token || !storyTitle) return null;
   const needle = String(storyTitle).slice(0, 80);
-  if (needle.length < 10) return false;
+  if (needle.length < 10) return null;
   try {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
     try {
       const res = await fetch(`https://graph.facebook.com/${env.FB_API_VERSION || "v26.0"}/${pageId}/posts?fields=message&limit=25&access_token=${encodeURIComponent(token)}`, { signal: ctrl.signal });
-      if (!res.ok) return false;
+      if (!res.ok) return null;
       const j = await res.json().catch(() => null);
+      if (!j) return null;
       const posts = j?.data || [];
       return posts.some((p) => typeof p.message === "string" && p.message.includes(needle));
     } finally {
       clearTimeout(timer);
     }
-  } catch { return false; }
+  } catch { return null; }
 }
 
 // F3 (2026-11-21): confirm a Graph-API post id really exists on
@@ -9577,7 +9583,15 @@ async function sweepRecover(env, date, jobs) {
     // the title (same behaviour as before for those).
     if (state?.story_hash && (state?.headline || state?.story_title)) {
       const category = pageToCategory(page);
-      if (await pageFeedHasStory(env, category, state.headline || state.story_title)) {
+      const feedCheck = await pageFeedHasStory(env, category, state.headline || state.story_title);
+      if (feedCheck === null) {
+        // w56-F01: the feed check could not verify — hold the slot
+        // (no downgrade, no re-fire). Treating an unverifiable check
+        // as "confirmed missing" re-posts a story that is already live.
+        log("sweep_feed_check_unknown", { date, slot, page });
+        continue;
+      }
+      if (feedCheck) {
         // F3: the post IS on the Page — the record is now verified, so
         // a later sweep trusts it and never re-checks this slot.
         await env.KAHWA_STATE.put(slotKey(page, date, slot), JSON.stringify({ ...state, status: "done", leg: "sweep-verified", verified: "fb-id", updated_utc: Date.now() }), { expirationTtl: KV_TTL_SLOT_S }).catch(() => {});
