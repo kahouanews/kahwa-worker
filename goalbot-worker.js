@@ -1259,13 +1259,23 @@ export class QuotaDO {
     const save = () => this.st.put(key, a);
     const res = (o) => Response.json({ kind: b.kind, max, count: a.length, left: Math.max(0, max - a.length), resetAt: a.length ? new Date(a[0] + QUOTA_WIN).toISOString() : null, last: a.length ? a[a.length - 1] : null, ...o });
     if (b.op === "reserve") {
+      // Idempotency: one reservation id (rid) per attempt. If the DO commits
+      // the slot but the response is lost, the caller's retry with the same
+      // rid replays the SAME timestamp instead of taking a second slot.
+      const rk = "qrid:" + key; let rm = {};
+      if (b.rid) { try { rm = (await this.st.get(rk)) || {}; if (typeof rm !== "object" || Array.isArray(rm)) rm = {}; } catch {} rm = Object.fromEntries(Object.entries(rm).filter(([, t]) => typeof t === "number" && now - t < QUOTA_WIN)); if (rm[b.rid] != null) return res({ ok: true, ts: rm[b.rid], dup: true }); }
       if (a.length >= max) return res({ ok: false });
       let ts = now; while (a.includes(ts)) ts++;
-      a.push(ts); await save(); return res({ ok: true, ts });
+      a.push(ts); await save();
+      if (b.rid) { rm[b.rid] = ts; try { await this.st.put(rk, rm); } catch {} }
+      return res({ ok: true, ts });
     }
     if (b.op === "release") { const t = b.ts ? +b.ts : a[a.length - 1]; const i = a.indexOf(t); if (i >= 0) { a.splice(i, 1); await save(); } return res({ ok: i >= 0 }); }
     if (b.op === "clear") { const n = a.length; a = []; await this.st.delete(key); return res({ ok: true, cleared: n }); }
-    if (b.op === "seed") { for (const t of b.list || []) if (typeof t === "number" && now - t < QUOTA_WIN && !a.includes(t)) a.push(t); a.sort((x, y) => x - y); await save(); return res({ ok: true }); }
+    if (b.op === "seed") { const rk = "qrid:" + key; let rm = {}; try { rm = (await this.st.get(rk)) || {}; if (typeof rm !== "object" || Array.isArray(rm)) rm = {}; } catch {}
+      for (const t of b.list || []) { if (typeof t !== "number" || now - t >= QUOTA_WIN) continue; const rid = b.rids && b.rids[t]; if (rid && rm[rid] != null) continue; // same story already reserved in the DO under another timestamp (commit + lost response, then KV fallback) — do not count it twice
+        if (!a.includes(t)) { a.push(t); if (rid) rm[rid] = t; } }
+      a.sort((x, y) => x - y); await save(); if (b.rids) { try { await this.st.put(rk, rm); } catch {} } return res({ ok: true }); }
     if (a.length !== a0.length) await save(); return res({ ok: true }); // status: write only when entries expired
   }
 }
@@ -1279,13 +1289,15 @@ const quotaStatus = (env, kind, prefix = "q24:", max = QUOTA_MAX) => quotaDO(env
 // fail-open (#27, owner design 2026-11-06 10:05): DO refused (daily free quota / outage) -> the same rolling 24 h counter in KV
 // (STATE qfb:<prefix><kind>, a few writes per story/reel), publishing never stops; when the DO answers again the KV entries are
 // seeded back into it (op seed) and the KV key is deleted.
-async function quotaKV(env, op, kind, prefix, max, ts) {
+async function quotaKV(env, op, kind, prefix, max, ts, rid) {
   const k = "qfb:" + prefix + kind, now = Date.now();
   let a = []; try { a = JSON.parse((await env.STATE.get(k)) || "[]"); } catch {}
   a = a.filter((t) => now - t < QUOTA_WIN).sort((x, y) => x - y);
   const out = (o) => ({ kind, max, count: a.length, left: Math.max(0, max - a.length), fallback: "kv", ...o });
   if (op === "reserve") { if (a.length >= max) return out({ ok: false }); let t = now; while (a.includes(t)) t++; a.push(t);
-    await env.STATE.put(k, JSON.stringify(a), { expirationTtl: 2 * 86400 }).catch(() => {}); return out({ ok: true, ts: t }); }
+    await env.STATE.put(k, JSON.stringify(a), { expirationTtl: 2 * 86400 }).catch(() => {});
+    if (rid) { try { const fk = "qfr:" + prefix + kind; let fm = JSON.parse((await env.STATE.get(fk)) || "{}"); if (typeof fm !== "object" || Array.isArray(fm)) fm = {}; fm = Object.fromEntries(Object.entries(fm).filter(([, x]) => typeof x === "number" && now - x < QUOTA_WIN)); fm[rid] = t; await env.STATE.put(fk, JSON.stringify(fm), { expirationTtl: 2 * 86400 }).catch(() => {}); } catch {} } // record rid -> ts so the resync seed can recognise this entry as the same story the DO already holds
+    return out({ ok: true, ts: t }); }
   if (op === "release") { const i = a.indexOf(+ts); if (i >= 0) { a.splice(i, 1); await env.STATE.put(k, JSON.stringify(a), { expirationTtl: 2 * 86400 }).catch(() => {}); } return out({ ok: i >= 0 }); }
   return out({ ok: true });
 }
@@ -1294,12 +1306,17 @@ async function quotaResync(env, kind, prefix) { // DO is back: move the KV fallb
   if (Date.now() - QFB_SYNC_AT < 600e3) return; QFB_SYNC_AT = Date.now();
   const k = "qfb:" + prefix + kind; let a = null; try { a = JSON.parse((await env.STATE.get(k)) || "null"); } catch {}
   if (!a || !a.length) return;
-  try { await quotaDO(env, { op: "seed", kind, prefix, list: a }); await env.STATE.delete(k); } catch {}
+  let rids = null; try { const fm = JSON.parse((await env.STATE.get("qfr:" + prefix + kind)) || "null"); if (fm && typeof fm === "object") rids = Object.fromEntries(Object.entries(fm).map(([rid, t]) => [t, rid])); } catch {}
+  try { await quotaDO(env, { op: "seed", kind, prefix, list: a, ...(rids ? { rids } : {}) }); await env.STATE.delete(k); await env.STATE.delete("qfr:" + prefix + kind); } catch {}
 }
 async function quotaReserve(env, kind, prefix = "q24:", max = QUOTA_MAX, note = "") {
   if (!QUOTA_KINDS.includes(kind)) return { ok: true, kind, count: 0, max, ungated: true };
-  let r; try { r = await quotaDO(env, { op: "reserve", kind, prefix, max }); if (!r || typeof r.ok !== "boolean") throw new Error("bad DO answer"); await quotaResync(env, kind, prefix); }
-  catch (e) { r = await quotaKV(env, "reserve", kind, prefix, max); }
+  const rid = crypto.randomUUID(); // one id per reservation attempt (see the DO reserve replay above)
+  let r, fromDO = false;
+  try { r = await quotaDO(env, { op: "reserve", kind, prefix, max, rid }); if (!r || typeof r.ok !== "boolean") throw new Error("bad DO answer"); fromDO = true; }
+  catch (e) { try { r = await quotaDO(env, { op: "reserve", kind, prefix, max, rid }); if (!r || typeof r.ok !== "boolean") throw new Error("bad DO answer"); fromDO = true; } // the first attempt may have committed before its response was lost: the same rid replays it instead of taking a second slot
+    catch (e2) { r = await quotaKV(env, "reserve", kind, prefix, max, undefined, rid); } } // DO still refusing: KV fallback, tagged with the same rid so the later resync dedupes it
+  if (fromDO) await quotaResync(env, kind, prefix);
   if (!r.ok) await env.STATE.put(prefix === "q24:" ? "qskip" : "qskip_test", JSON.stringify({ t: new Date().toISOString(), kind, count: r.count, note: String(note).slice(0, 80) }), { expirationTtl: 1209600 });
   return r;
 }
