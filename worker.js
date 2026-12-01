@@ -1119,7 +1119,7 @@ async function fetchFeed(feed, maxItems = MAX_ITEMS_PER_FEED) {
 //   "qwen3-32b" does NOT exist on Groq (qwen3.6-27b was renamed
 //   qwen3.8-27b on 14 Sep 2026). NOTE (2026-11-08): Groq signup is
 //   BLOCKED for the project email (signup_blocked, 4 attempts) —
-//   at deploy the chain skips ranks 7–9 (no key). No public source
+//   at deploy the chain skips ranks 8–10 (no key). No public source
 //   documents the error or a workaround — only route is
 //   support@groq.com / console.groq.com/support.
 // OLD LEGS — last-resort, kept per the owner rule (never delete).
@@ -1355,11 +1355,12 @@ function llmLegs(env, overrides) {
     // maxPromptChars (2026-11-12, Sports pipeline #39): Fanar
     // answered HTTP 413 to the morning-select /chat prompt
     // (thousands of tokens). No published Fanar request-size limit
-    // was found, so the cap is conservative: slot prompts are
-    // < ~1,000 chars and Fanar takes those; above the cap the
-    // /chat walker SKIPS Fanar (never truncates — truncating a
-    // brain prompt that demands ONLY JSON would corrupt the
-    // reply) and the next leg serves the prompt.
+    // was found, so the cap is conservative: it applies ONLY
+    // in the /chat walker — the slot walker never checks it
+    // (the news slot prompt alone is ~4,400 chars, Haya ~1,000);
+    // above the cap the /chat walker SKIPS Fanar (never truncates —
+    // truncating a brain prompt that demands ONLY JSON would corrupt
+    // the reply) and the next leg serves the prompt.
     { id: "fanar", rank: 2, status: "test-first", kind: "openai", testFlag: "FANAR_TEST_ENABLED",
       endpoint: v("LLM_FANAR_ENDPOINT", "https://api.fanar.qa/v1/chat/completions"),
       model: m("fanar", "LLM_FANAR_MODEL", "Fanar-C-2-27B"), key: env.FANAR_API_KEY, maxPromptChars: 4000 },
@@ -1386,7 +1387,7 @@ function llmLegs(env, overrides) {
     // Groq — IF signup ever unblocks. Still the best published
     // free tier (30 RPM / 1,000 RPD / 200k TPD per model); retakes
     // #1 the day a signup succeeds. Signup BLOCKED (signup_blocked,
-    // 4 attempts) — at deploy the chain skips ranks 7–9 (no key).
+    // 4 attempts) — at deploy the chain skips ranks 8–10 (no key).
     // Only documented route: support@groq.com / console.groq.com/support.
     { id: "groq-120b", rank: 8, status: "proven", kind: "openai",
       endpoint: v("LLM_GROQ_ENDPOINT", "https://api.groq.com/openai/v1/chat/completions"),
