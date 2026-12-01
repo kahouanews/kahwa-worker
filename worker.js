@@ -12840,7 +12840,15 @@ function checkClaimVsFixtures(c, fixtures, claimMonth, shootout, source) {
     const latest = fixtures[0];
     return { reason: "result_score_mismatch", bad: ["score:" + c.pair.join("|") + " claimed " + (c.score ? c.score.a + "-" + c.score.b : c.teamGoals + " goals") + " latest " + latest.firstGoals + "-" + latest.otherGoals], facts: scoreFactsFor(c, latest, source) };
   }
-  const ref = matching.length ? matching[0] : fixtures[0];
+  // w71-F01: prefer the score-matching fixture whose month matches the
+  // claimed month (same Opus #6 principle as the month check below) — the
+  // newest score-matching fixture can be the WRONG meeting when two
+  // same-scoreline fixtures vs the same opponent have opposite winners.
+  // Falls back to the newest when none matches; no-month behaviour is
+  // unchanged.
+  const ref = (claimMonth && matching.length
+    ? matching.find((f) => monthMatches(f.dateMs, claimMonth)) || matching[0]
+    : matching.length ? matching[0] : fixtures[0]);
   const claimedWinner = claimWinner(c);
   if (claimedWinner !== undefined) {
     const other = c.pair.find((id) => id !== c.firstId);
