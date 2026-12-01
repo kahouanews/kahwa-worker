@@ -240,13 +240,15 @@ async function slotDay(env, ctx, st, sl, d, start, end) {
   else { rec.dispErr = r.s; I[`gh_dispatch_${sl.key}`] = { msg: `GitHub refused the ${sl.wf} dispatch (HTTP ${r.s}): ${JSON.stringify(r.j).slice(0, 160)}`, human: false }; }
   st.ghs[sl.key] = rec; ctx.changed = true;
 }
-// run-only slot (no gateway key): closed by one green run (any conclusion when sl.any) created in the window; never-started -> dispatch
+// run-only slot (no gateway key): closed by one green run created in the window; a failed/cancelled/
+// timed-out run never closes it (falls through to re-dispatch, then a human issue at the cut-off);
+// never-started -> dispatch
 async function runSlot(env, ctx, st, sl, d, start, end, rec) {
   const { I, dry, now } = ctx, out = (ctx.bulletins = ctx.bulletins || {})[sl.key] = {};
   const runs = await gh(env, `/actions/workflows/${sl.wf}/runs?per_page=20&created=%3E%3D${iso0(start).slice(0, 19)}`);
   const list = runs.s === 200 ? runs.j?.workflow_runs || [] : null;
   if (!list) { out.gh = `runs list HTTP ${runs.s}`; return; }
-  const good = list.find((r) => r.status === "completed" && (sl.any ? r.conclusion !== "startup_failure" : r.conclusion === "success"));
+  const good = list.find((r) => r.status === "completed" && r.conclusion === "success");
   if (good) { rec.closed = "ran"; st.ghs[sl.key] = rec; ctx.changed = true; out.ok = good.id; return; }
   if (now > end) { rec.closed = "cutoff"; st.ghs[sl.key] = rec; ctx.changed = true;
     I[`slot_${sl.key}_never_ran`] = { human: true, msg: `${sl.wf} had no ${sl.any ? "" : "green "}run on ${d} in its window (${rec.n || 0} watchdog dispatches). GitHub schedule + dispatch both failed: check Actions minutes / outage.` }; return; }
