@@ -552,6 +552,18 @@ const N1_B = "انضم المهاجم النرويجي يورغن ستراند �
   check("w72-F02 one win", oc(one) === JSON.stringify([["wins", 1, 7]]), oc(one));
 }
 
+
+// ---------- w72-F03: number-less dual/singular windows ----------
+{
+  const H = "مانشستر سيتي يواصل التألق";
+  const oc = (cs) => JSON.stringify(cs.map((f) => [f.outcome, f.count, f.window]));
+  check("w72-F03 dual window is wins 2/2", oc(extractFormClaims(H, "فاز مانشستر سيتي في آخر مباراتين")) === JSON.stringify([["wins", 2, 2]]), oc(extractFormClaims(H, "فاز مانشستر سيتي في آخر مباراتين")));
+  check("w72-F03 singular window is wins 1/1", oc(extractFormClaims(H, "فاز مانشستر سيتي في آخر مباراة")) === JSON.stringify([["wins", 1, 1]]), oc(extractFormClaims(H, "فاز مانشستر سيتي في آخر مباراة")));
+  check("w72-F03 'آخر المباراة' is not a window", oc(extractFormClaims(H, "سجل مانشستر سيتي هدفاً في آخر المباراة")) === JSON.stringify([]), oc(extractFormClaims(H, "سجل مانشستر سيتي هدفاً في آخر المباراة")));
+  check("w72-F03 numeral window still works", oc(extractFormClaims(H, "حقق مانشستر سيتي ثلاثة انتصارات في آخر سبع مباريات")) === JSON.stringify([["wins", 3, 7]]), oc(extractFormClaims(H, "حقق مانشستر سيتي ثلاثة انتصارات في آخر سبع مباريات")));
+  check("w72-F03 no win verb, no claim invented", oc(extractFormClaims(H, "لم يفز مانشستر سيتي في آخر مباراتين")) === JSON.stringify([]), oc(extractFormClaims(H, "لم يفز مانشستر سيتي في آخر مباراتين")));
+}
+
 restoreFetch();
 console.log(`${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);
