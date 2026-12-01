@@ -6705,7 +6705,8 @@ async function saveSchedBreakers(env, map) {
 async function publishViaScheduler(env, page, category, message, storyHash, mediaUrl) {
   // mediaUrl: a photo URL for this post, threaded through to legs
   // that can carry a photo (Voholabs, Shapeless, Hermoso). When a
-  // photo is present the photo legs are tried FIRST — the old order
+  // photo is present the photo legs ranked ahead of the best non-photo
+  // leg are tried FIRST (w40-F02) — the old order
   // let the text-only Graph leg win and "succeed" before any photo
   // leg was tried, so a photo post could never happen. Callers pass
   // undefined for posts that are allowed text-only: breaking posts,
@@ -6714,8 +6715,31 @@ async function publishViaScheduler(env, page, category, message, storyHash, medi
   // here unless TEXT_ONLY bypasses that gate).
   const legs = schedulerLegs(env);
   const PHOTO_LEGS = new Set(["voholabs", "shapeless", "hermoso"]);
+  // w40-F02 (round-3 w06): rank order inside the photo group. The old
+  // code hoisted ALL photo legs ahead of every non-photo leg, so
+  // Hermoso (rank 9, 5 posts/month TOTAL, "a near-emergency spare,
+  // not volume") was tried on EVERY photo post, and Shapeless (rank 5,
+  // "placed after Activepieces on purpose") jumped ahead of
+  // Activepieces. Opus's minimal fix (Q-004 pass 1): hoist only the
+  // photo legs ranked ahead of the best non-photo leg — read here as
+  // the best non-photo leg ranked after the first photo leg
+  // (Activepieces, rank 4, the LIVE fallback; the direct graph leg is
+  // the one the photo-first reorder exists to beat, and Buffer is
+  // skipped live with no channel var). In this table that is Voholabs
+  // (rank 3) alone: it still beats the text-only graph leg, so a photo
+  // post can happen, while Shapeless keeps its rank-5 place after
+  // Activepieces and Hermoso fires only after the legs ranked ahead
+  // of it fail or skip. LATENT today (TEXT_ONLY is on, so mediaUrl is
+  // undefined on the slot path) — one flag flip away from burning
+  // the scarce legs.
   const orderedLegs = mediaUrl
-    ? [...legs.filter((l) => PHOTO_LEGS.has(l.id)), ...legs.filter((l) => !PHOTO_LEGS.has(l.id))]
+    ? (() => {
+        const firstPhotoRank = Math.min(...legs.filter((l) => PHOTO_LEGS.has(l.id)).map((l) => l.rank));
+        const bestNonPhotoAfter = Math.min(...legs.filter((l) => !PHOTO_LEGS.has(l.id) && l.rank > firstPhotoRank).map((l) => l.rank));
+        const hoisted = legs.filter((l) => PHOTO_LEGS.has(l.id) && l.rank < bestNonPhotoAfter);
+        const rest = legs.filter((l) => !hoisted.includes(l));
+        return [...hoisted, ...rest];
+      })()
     : legs;
   const breakers = await loadSchedBreakers(env);
   const t0 = Date.now();
