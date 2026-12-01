@@ -7513,18 +7513,24 @@ async function callHermoso(env, page, message, dueAtMs, mediaUrl) {
 
 // Dry-run probes (mirror the goalbot's ?ptest=sched shapes, which are
 // live-proven): a far-future 2027 post/draft is created, read back,
-// then deleted — nothing public. Each runs at most once per marker
+// then deleted — nothing public. Each page runs at most once per marker
 // TTL (7 days Shapeless, 30 days Hermoso — the Hermoso proof costs
 // 1 of the 5 monthly posts IF the provider counts drafts, so it is
 // monthly at most). Never blocks the slot. The probes do NOT touch
 // the shared-budget counters (a probe is not a published post).
-const SHAPELESS_PROBE_MARKER = "kahwa:shapeless_probe_done";
-const HERMOSO_PROBE_MARKER = "kahwa:hermoso_probe_done";
+// Probe markers are PER PAGE (w44-F03): the connection/page binding
+// a probe proves is per page (SHAPELESS_CONN_<PAGE>, hermosoPageIdFor),
+// but the old marker was one global key, so whichever page ran first
+// set it and the other two pages never probed their connections for
+// the whole TTL window. (The old global keys are left to expire; they
+// are never read again.)
+const shapelessProbeMarker = (page) => "kahwa:shapeless_probe_done:" + page;
+const hermosoProbeMarker = (page) => "kahwa:hermoso_probe_done:" + page;
 const LEG_PROBE_DATE_ISO = "2027-06-01T10:00:00Z";
 
 async function shapelessDryRunProbe(env, page) {
   let done = null;
-  try { done = await env.KAHWA_STATE.get(SHAPELESS_PROBE_MARKER); } catch { /* marker read failed: probe anyway */ }
+  try { done = await env.KAHWA_STATE.get(shapelessProbeMarker(page)); } catch { /* marker read failed: probe anyway */ }
   if (done) return;
   const key = env.SHAPELESS_KEY;
   const conn = shapelessConnFor(env, page);
@@ -7548,7 +7554,7 @@ async function shapelessDryRunProbe(env, page) {
     const gd = await g.json().catch(() => ({}));
     const x = await fetchWithTimeout("https://shapelessai.com/api/posts/" + encodeURIComponent(d.id), { method: "DELETE", headers: AH });
     log("shapeless_probe", { leg: "shapeless", postId: String(d.id), readBack: g.status, readStatus: (gd?.post?.status || gd?.status || ""), deleted: x.ok, deleteStatus: x.status });
-    if (x.ok) await env.KAHWA_STATE.put(SHAPELESS_PROBE_MARKER, "1", { expirationTtl: 7 * 24 * 3600 }).catch(() => {});
+    if (x.ok) await env.KAHWA_STATE.put(shapelessProbeMarker(page), "1", { expirationTtl: 7 * 24 * 3600 }).catch(() => {});
   } catch (e) {
     log("shapeless_probe_failed", { leg: "shapeless", code: "network", detail: String(e?.name || e).slice(0, 80) });
   }
@@ -7556,7 +7562,7 @@ async function shapelessDryRunProbe(env, page) {
 
 async function hermosoDryRunProbe(env, page) {
   let done = null;
-  try { done = await env.KAHWA_STATE.get(HERMOSO_PROBE_MARKER); } catch { /* marker read failed: probe anyway */ }
+  try { done = await env.KAHWA_STATE.get(hermosoProbeMarker(page)); } catch { /* marker read failed: probe anyway */ }
   if (done) return;
   const key = env.HERMOSO_KEY;
   const pageId = hermosoPageIdFor(env, page);
@@ -7580,7 +7586,7 @@ async function hermosoDryRunProbe(env, page) {
     const gd = await g.json().catch(() => ({}));
     const x = await fetchWithTimeout("https://app.hermoso.ai/v1/posts/" + encodeURIComponent(d.id), { method: "DELETE", headers: AH });
     log("hermoso_probe", { leg: "hermoso", postId: String(d.id), readBack: g.status, readStatus: (gd?.status || ""), deleted: x.ok, deleteStatus: x.status });
-    if (x.ok) await env.KAHWA_STATE.put(HERMOSO_PROBE_MARKER, "1", { expirationTtl: 30 * 24 * 3600 }).catch(() => {});
+    if (x.ok) await env.KAHWA_STATE.put(hermosoProbeMarker(page), "1", { expirationTtl: 30 * 24 * 3600 }).catch(() => {});
   } catch (e) {
     log("hermoso_probe_failed", { leg: "hermoso", code: "network", detail: String(e?.name || e).slice(0, 80) });
   }
@@ -8708,7 +8714,7 @@ async function postPickedItem(env, page, date, picked, seen, recordKey, base, at
       await vohoDryRunPhotoProbe(env, page, picked.image).catch(() => {});
     }
     // Dry-run leg proofs (Shapeless/Hermoso): a far-future 2027 post/
-    // draft is created + read back + deleted — nothing public. Each
+    // draft is created + read back + deleted — nothing public. Each page
     // runs at most once per marker TTL (7 days Shapeless, 30 days
     // Hermoso — the Hermoso proof costs 1 of the 5 monthly posts IF
     // the provider counts drafts, so it is monthly at most). Never
