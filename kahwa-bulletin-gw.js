@@ -169,7 +169,7 @@ async function zernioPost(env, text, image, video, fbType) {
     pid = d?.post?._id; let st = fb(d?.post).status, err = fb(d?.post).errorMessage;
     if (r.status === 409 && d?.details?.existingPostId) {
       const r2 = await fetch(`${api}/${d.details.existingPostId}`, { headers: H, signal: T(10000) });
-      st = fb((await r2.json().catch(() => ({})))?.post).status; ok = st === "published"; why = "409 dup " + st;
+      st = fb((await r2.json().catch(() => ({})))?.post).status; ok = st !== "failed" && st !== "cancelled"; why = "409 dup " + st; // wk-bulletin-gw-F02: a 409 means Zernio already holds this content — only terminal states fail; processing/scheduled/queued/absent is assumed published (same rule as zernioFind), so chain() never falls through to Buffer with the same content
     } else if (r.status === 429) {
       const ra = Math.max(60, Math.min(3600, parseInt(r.headers.get("retry-after") || "300") || 300));
       await G(env).put("zskip", "429", { expirationTtl: ra }); why = "429";
