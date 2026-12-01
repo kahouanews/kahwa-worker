@@ -5692,8 +5692,13 @@ const CAUSE_LEXICON = [
   { key: "financial-crisis", ar: ["ازمه", "ماليه"], en: ["financial", "crisis"] },
   { key: "red-card", ar: ["طرد"], en: ["red", "sent", "dismiss"] },
   { key: "rain", ar: ["امطار"], en: ["rain"] },
-  { key: "suspension", ar: ["ايقاف"], en: ["suspens", "ban"] },
-  { key: "illness", ar: ["مرض"], en: ["ill", "sick"] },
+  // w33-F02: the common English forms were missing — "banned" never
+  // matched 3-letter stem "ban" (exact-only), "suspended" never matched
+  // "suspens" (s/d diverge at the 7th letter), "illness" never matched
+  // 3-letter "ill". Explicit forms added (a blanket prefix rule for
+  // short stems would false-positive: "bank" for ban, "illegal" for ill).
+  { key: "suspension", ar: ["ايقاف"], en: ["suspens", "suspend", "ban", "banned"] },
+  { key: "illness", ar: ["مرض"], en: ["ill", "illness", "sick"] },
   { key: "absence", ar: ["غياب"], en: ["absen", "missing", "unavailable"] },
   { key: "crowd-trouble", ar: ["شغب"], en: ["violence", "trouble", "clash"] },
   { key: "referee-decision", ar: ["قرار", "حكم"], en: ["decision", "referee"] },
