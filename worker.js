@@ -2550,11 +2550,11 @@ function foreignScriptLetters(t) {
   for (const ch of String(t || "")) {
     // Letters AND combining marks: U+0C47 (Telugu vowel sign) is a
     // mark, not a letter — the live "موتسపే" carries one of each.
-    // Arabic marks (tashkeel U+064B–U+0652, U+0670) sit inside the
+    // Arabic marks (tashkeel U+064B–U+065F, U+0670) sit inside the
     // allowed ranges and stay allowed; Latin combining marks
     // (U+0300–U+036F, e.g. a decomposed é) stay allowed too.
     if (!/[\p{L}\p{M}]/u.test(ch)) continue;
-    if (/[\u0621-\u064A\u0671\u064B-\u0652\u0654-\u0655\u0670\u06D6-\u06ED\uFB50-\uFDFF\uFE70-\uFEFFA-Za-z\u00C0-\u024F\u0300-\u036F\u1E00-\u1EFF]/.test(ch)) continue;
+    if (/[\u0621-\u064A\u0671\u064B-\u065F\u0670\u06D6-\u06ED\uFB50-\uFDFF\uFE70-\uFEFFA-Za-z\u00C0-\u024F\u0300-\u036F\u1E00-\u1EFF]/.test(ch)) continue;
     if (!out.includes(ch)) out.push(ch);
   }
   return out;
@@ -2589,7 +2589,7 @@ const FILLER_OPENERS = ["ستستعرض", "تشير تقارير", "تستعرض
 // returns {ok:true, headline, body, headlineRatio, bodyRatio} or
 // {ok:false, reason, headline, body, headlineRatio, bodyRatio} with
 // reason in unparseable | headline-ratio | headline-latin-run |
-// body-ratio | body-latin-run | body-filler | body-short. Pure function,
+// body-ratio | body-latin-run | body-filler | body-short | script-purity. Pure function,
 // same thresholds and same check order as the old parseSlotLlm (headline
 // first, then body, then filler). Length buckets: a headline outside
 // 8–120 maps to headline-ratio, a body over 600 chars to body-ratio
@@ -2598,7 +2598,7 @@ const FILLER_OPENERS = ["ستستعرض", "تشير تقارير", "تستعرض
 function diagnoseSlotLlm(text, opts = {}) {
   if (!text) return { ok: false, reason: "unparseable", headline: "", body: "", headlineRatio: 0, bodyRatio: 0 };
   let headline = "", body = "";
-  const blocks = String(text).split(/\n\s*\n/);
+  const blocks = String(text).split(/\n\s*\n/).map((s) => s.trim()).filter(Boolean);
   if (blocks.length >= 2) {
     headline = blocks[0].trim();
     body = blocks.slice(1).join("\n").trim();
@@ -2614,18 +2614,20 @@ function diagnoseSlotLlm(text, opts = {}) {
   const fail = (reason) => ({ ok: false, reason, headline, body, headlineRatio, bodyRatio });
   if (!headline || headline.length < 8 || headline.length > 120) return fail("headline-ratio");
   if (headlineRatio < 0.7) return fail("headline-ratio");
-  if (latinRunLen(headline) >= 16) return fail("headline-ratio");
+  if (latinRunLen(headline) >= 16) return fail("headline-latin-run");
+  // 2026-11-25 (Sports post 122114067741518080): 2 Telugu letters
+  // inside "موتسيبي" sailed through the ratio gate. Script purity is
+  // a separate fail — Grade C, re-pick, never repair (the repair
+  // preserves names literally, so it would keep the garbled name).
+  // Checked FIRST (before the B-eligible body reasons) so a garbled
+  // name can never be masked as a repairable body failure (w17-F01).
+  const sp = checkScriptPurity(headline, body);
+  if (!sp.ok) return fail("script-purity");
   if (!body || body.length < 40) return fail("body-short");
   if (body.length > 600) return fail("body-ratio");
   if (bodyRatio < 0.7) return fail("body-ratio");
   if (latinRunLen(body) >= 16) return fail("body-latin-run");
   if (opts.strictFiller !== false && FILLER_OPENERS.some((o) => body.startsWith(o))) return fail("body-filler");
-  // 2026-11-25 (Sports post 122114067741518080): 2 Telugu letters
-  // inside "موتسيبي" sailed through the ratio gate. Script purity is
-  // a separate fail — Grade C, re-pick, never repair (the repair
-  // preserves names literally, so it would keep the garbled name).
-  const sp = checkScriptPurity(headline, body);
-  if (!sp.ok) return fail("script-purity");
   return { ok: true, headline, body, headlineRatio, bodyRatio };
 }
 
