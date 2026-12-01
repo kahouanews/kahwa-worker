@@ -10200,7 +10200,12 @@ const STORY_EVENT_CLASSES = [
 // taken from the English title only (Arabic has no capitalisation);
 // an Arabic-titled second signing by the same club is over-blocked
 // once, which is the documented fail-closed cost of no subject.
-const STORY_PERSON_CLASSES = new Set(["transfer", "contract", "injury", "retirement", "sacking", "resignation"]);
+// w58-F03: ban/arrest/award are person-centric too — two bans for
+// one club in a week (two red cards in a matchweek) are two stories,
+// not one. Caveat (as for the other classes): only English-titled
+// stories gain a subject; Arabic-titled stories keep the current
+// behaviour, the documented fail-closed cost of no subject.
+const STORY_PERSON_CLASSES = new Set(["transfer", "contract", "injury", "retirement", "sacking", "resignation", "ban", "arrest", "award"]);
 
 // Organisations / competitions that generate non-match news, with
 // English + Arabic aliases. Bare "afc" is deliberately NOT an
