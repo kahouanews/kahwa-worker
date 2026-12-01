@@ -3250,7 +3250,27 @@ function enDateClaim(sent, pubDate) {
   const pubYear = Number.isNaN(pubMs) ? null : new Date(pubMs).getUTCFullYear();
   const yearM = /\b(?:19|20)\d{2}\b/.exec(s);
   if (months.size) {
-    if (yearM && pubYear !== null && +yearM[0] !== pubYear) return { kind: "date", months: new Set(), contradictsYear: true };
+    // w20-F01: bind the year to the month it qualifies — only a year
+    // adjacent to a month name (or part of an ISO/numeric date)
+    // contradicts. A stray year elsewhere in the sentence (title year,
+    // founding year, "two years after the 2025 title") must not veto a
+    // correctly-dated month; which year appears first is not evidence.
+    if (yearM && pubYear !== null) {
+      const monthNames = Object.keys(EN_MONTHS).sort((a, b) => b.length - a.length).join("|");
+      const spans = [];
+      for (const mm of s.matchAll(new RegExp(`\\b(${monthNames})\\b`, "gi"))) spans.push([mm.index, mm.index + mm[0].length]);
+      const isoM = /(\d{4})-(\d{1,2})-(\d{1,2})/.exec(s);
+      if (isoM) spans.push([isoM.index, isoM.index + isoM[0].length]);
+      const dmyM = /\b(\d{1,2})\/(\d{1,2})\/(\d{4})\b/.exec(s);
+      if (dmyM) spans.push([dmyM.index, dmyM.index + dmyM[0].length]);
+      let boundContradicts = false;
+      for (const ym of s.matchAll(/\b(?:19|20)\d{2}\b/g)) {
+        if (+ym[0] === pubYear) continue;
+        const ys = ym.index, ye = ym.index + ym[0].length;
+        if (spans.some(([a, b]) => Math.max(a - ye, ys - b, 0) <= 20)) { boundContradicts = true; break; }
+      }
+      if (boundContradicts) return { kind: "date", months: new Set(), contradictsYear: true };
+    }
     return { kind: "date", months, contradictsYear: false };
   }
   const low = s.toLowerCase();

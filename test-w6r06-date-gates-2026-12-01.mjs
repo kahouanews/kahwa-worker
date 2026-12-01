@@ -159,10 +159,10 @@ const NOV_H = "جاء ذلك بعد تشخيص إصابة والده في نوف
 }
 
 // ---------- §8 PINNED UNCHANGED: trio briefs NOT fixed here ----------
-// w20-F01 (unbound year) and w20-F02 (BG noun misclassification) stay as
-// trio briefs by design. w19-F03 (modal/verb phantom months) is FIXED in
-// this PR (phase 2 slice w02) — its PIN below now asserts the fixed
-// behaviour. The other PINs still pin today's behaviour so any future
+// w20-F02 (BG noun misclassification) stays as a trio brief by design.
+// w19-F03 (modal/verb phantom months) and w20-F01 (unbound year) are
+// FIXED in phase 2 slice w02 — their PINs below now assert the fixed
+// behaviour. The other PIN still pins today's behaviour so any future
 // trio fix updates this file deliberately instead of silently changing it.
 {
   const r = checkEventDate(NOV_DRAFT, "", { title: "Arsenal beat Chelsea 2-0 and Saka may return next week", pubDate: PUB });
@@ -170,7 +170,7 @@ const NOV_H = "جاء ذلك بعد تشخيص إصابة والده في نوف
 }
 {
   const r = enDateClaim("He was diagnosed in November, two years after the 2025 title", PUB);
-  check("PIN w20-F01 unbound year still contradictsYear (trio brief)", r.contradictsYear === true, JSON.stringify(monthsOf(r)));
+  check("PIN w20-F01 unbound year no longer contradictsYear (fixed in phase 2 slice w02)", r.contradictsYear === false && JSON.stringify(monthsOf(r)) === "[11]", JSON.stringify(r));
 }
 {
   const r = checkFactDate(
