@@ -9679,11 +9679,21 @@ async function runDeskPost(env, page, date, desk, message, link, idemKey, editio
       await env.KAHWA_STATE.put("kahwa:fb_block", JSON.stringify({ reason: "error 368", until: now + KV_TTL_FB_BLOCK_S * 1000 }), { expirationTtl: KV_TTL_FB_BLOCK_S }).catch(() => {});
       log("fb_block_set", { ...base, code: fb.code });
     }
-    await env.KAHWA_STATE.put(recordKey, JSON.stringify(record("failed")), { expirationTtl: KV_TTL_SLOT_S }).catch(() => {});
+    await env.KAHWA_STATE.put(recordKey, JSON.stringify(record("failed")), { expirationTtl: KV_TTL_SLOT_S }).catch(() => { log("desk_failed_record_fail", { ...base, code: fb.code || fb.reason }); });
     log("desk_failed", { ...base, code: fb.code || fb.reason, detail: fb.detail });
     return { http: 502, body: { page, date, status: "failed", code: fb.code || fb.reason, detail: fb.detail, idempotency_key: idemKey } };
   }
-  await env.KAHWA_STATE.put(recordKey, JSON.stringify(record("done", { post_id: fb.postId })), { expirationTtl: KV_TTL_SLOT_S }).catch(() => {});
+  // w53-F03 (1 Dec 2026): the done write must not fail silently — the
+  // post is already on Facebook, so a lost done record + a 502 would
+  // make the desks caller retry into a DUPLICATE post. Log loudly and
+  // still return posted (with the post_id) so the caller never retries.
+  // The record stays "claimed"; a same-key retry is held by the route's
+  // fresh-claimed guard (open PR #162, w77-F01) while the claim is fresh.
+  try {
+    await env.KAHWA_STATE.put(recordKey, JSON.stringify(record("done", { post_id: fb.postId })), { expirationTtl: KV_TTL_SLOT_S });
+  } catch {
+    log("desk_done_record_fail", { ...base, postId: fb.postId });
+  }
   const fresh = await getDeskCount(env, page, date);
   await env.KAHWA_STATE.put(deskCountKey(page, date), String(Math.max(fresh, count + 1)), { expirationTtl: KV_TTL_SLOT_S }).catch(() => {});
   log("desk_posted", { ...base, postId: fb.postId });
@@ -13912,3 +13922,7 @@ export { isNonSoccerSports, NON_SOCCER_SPORTS };
 // Round-3 w08 (1 Dec 2026): test-only exports for the w48-F03/w49-F03
 // dedup regression test. No runtime behaviour.
 export { dedupCandidatePool, dedupKeyFor, normDedupUrl, normDedupTitle };
+
+// Round-3 w08 (1 Dec 2026): test-only export for the w53-F03 desk-post
+// regression test. No runtime behaviour.
+export { runDeskPost };
