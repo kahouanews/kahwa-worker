@@ -3208,7 +3208,7 @@ async function onThisDayRun(env, dry = false) {
     const h = line.match(/^==\s*([^=]+?)\s*==\s*$/); if (h) { sec = h[1]; continue; }
     if (!/^(أحداث|مواليد)$/.test(sec) || !line.startsWith("*")) continue;
     const y = line.match(/^\*\s*\[\[(\d{3,4})\]\]/); if (y) year = y[1]; else if (!line.startsWith("**")) continue;
-    if (!/كرة القدم|كرة قدم|كأس العالم|فيفا|كأس الأمم|دوري أبطال/.test(line)) continue;
+    if (!/كرة القدم|كرة قدم|كأس العالم|فيفا|كأس الأمم|دوري أبطال|كأس العرب/.test(line)) continue; // wg34-F01: the Arab Cup is a FIFA tournament of the same class as كأس العالم / كأس الأمم — its 2021 kick-off was the only football event on 30 Nov and was filtered out
     const link = (line.replace(/^\*+\s*(\[\[\d{3,4}\]\])?\s*[-–]?\s*/, "").match(/\[\[([^|\]]+)/) || [])[1];
     const text = wclean(line.replace(/^\*+\s*(\[\[\d{3,4}\]\])?\s*[-–]?\s*/, ""));
     if (link && year) cands.push({ sec, year, link, text });
