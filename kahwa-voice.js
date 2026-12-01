@@ -59,7 +59,8 @@ export default {
       return new Response(txt, { status: r.status, headers: { 'content-type': 'application/json', 'x-kahwa-model': used } });
     }
     if (u.pathname === '/tts' && req.method === 'POST') {
-      const b = await req.json();
+      let b; try { b = await req.json(); } catch { return new Response(JSON.stringify({ error: 'invalid JSON body' }), { status: 400, headers: { 'content-type': 'application/json' } }); }
+      if (!b || typeof b.text !== 'string' || !b.text.trim()) return new Response(JSON.stringify({ error: 'missing text' }), { status: 400, headers: { 'content-type': 'application/json' } });
       const model = b.model || 'gemini-3.8-flash-tts';
       const r = await fetch(`${G}/models/${model}:generateContent`, {
         method: 'POST', headers: { 'x-goog-api-key': env.GEMINI_KEY, 'content-type': 'application/json' },
