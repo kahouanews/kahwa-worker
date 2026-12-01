@@ -7204,6 +7204,7 @@ async function vohoDeletePost(base, key, postId) {
 // Voholabs library (one orphaned test image; the scheduled post — the
 // part that matters — is deleted). The image URL is never logged.
 const VOHO_PROBE_MARKER = "kahwa:voho_probe_done";
+const VOHO_PROBE_ORPHAN_KEY = "kahwa:voho_probe_orphan";
 const VOHO_PROBE_DATE_MS = Date.parse("2027-06-01T00:00:00Z");
 async function vohoDryRunPhotoProbe(env, page, imageUrl) {
   let done = null;
@@ -7213,6 +7214,35 @@ async function vohoDryRunPhotoProbe(env, page, imageUrl) {
     // KV read failed: probe anyway (the marker is set only on success).
   }
   if (done) return;
+  const base = (env.VOHO_API_BASE || "").replace(/\/$/, "");
+  // w41-F01 (round-3 w06): retry a previously orphaned probe post
+  // BEFORE scheduling another one. A failed delete used to leave the
+  // "[TEST — Kahwa]" post scheduled with its id persisted nowhere, and
+  // the unset marker made the next probe schedule a second post. The
+  // orphan id is persisted in KV (below) when a delete fails, so a
+  // later run can delete it; a successful retry proves the probe and
+  // sets the done marker without scheduling anything new.
+  let orphanId = null;
+  try {
+    const orphanRaw = await env.KAHWA_STATE.get(VOHO_PROBE_ORPHAN_KEY);
+    if (orphanRaw) {
+      try { orphanId = JSON.parse(orphanRaw).postId || null; } catch { orphanId = String(orphanRaw) || null; }
+    }
+  } catch {
+    // KV read failed: proceed with the normal probe (the orphan, if
+    // any, is retried on a later run).
+  }
+  if (orphanId && base && env.VOHO_API_KEY) {
+    const redel = await vohoDeletePost(base, env.VOHO_API_KEY, orphanId);
+    if (redel.ok) {
+      try { await env.KAHWA_STATE.delete(VOHO_PROBE_ORPHAN_KEY); } catch {}
+      log("voho_photo_probe_orphan_deleted", { leg: "voholabs", postId: orphanId });
+      await env.KAHWA_STATE.put(VOHO_PROBE_MARKER, "1", { expirationTtl: 7 * 24 * 3600 }).catch(() => {});
+      return;
+    }
+    log("voho_photo_probe_orphan_still_live", { leg: "voholabs", postId: orphanId, deleteStatus: redel.status || 0 });
+    return;
+  }
   const channelId = env["VOHO_CHANNEL_ID_" + page.toUpperCase()] || "";
   if (!channelId) {
     log("voho_photo_probe_skip", { leg: "voholabs", reason: "no channel for page" });
@@ -7227,11 +7257,17 @@ async function vohoDryRunPhotoProbe(env, page, imageUrl) {
     log("voho_photo_probe_failed", { leg: "voholabs", status: 200, code: "no_post_id" });
     return;
   }
-  const base = (env.VOHO_API_BASE || "").replace(/\/$/, "");
   const del = await vohoDeletePost(base, env.VOHO_API_KEY, res.postId);
   log("voho_photo_probe", { leg: "voholabs", postId: res.postId, deleted: !!del.ok, deleteStatus: del.status || 0 });
   if (del.ok) {
     await env.KAHWA_STATE.put(VOHO_PROBE_MARKER, "1", { expirationTtl: 7 * 24 * 3600 }).catch(() => {});
+  } else {
+    // w41-F01: persist the orphaned post id so a later probe run can
+    // delete it instead of scheduling a second test post. The done
+    // marker stays unset (as before) so the probe is retried. The
+    // 180-day TTL covers the probe's due date (see vohoProbeDateMs).
+    log("voho_probe_orphan", { leg: "voholabs", postId: res.postId, deleteStatus: del.status || 0 });
+    await env.KAHWA_STATE.put(VOHO_PROBE_ORPHAN_KEY, JSON.stringify({ postId: res.postId }), { expirationTtl: 180 * 24 * 3600 }).catch(() => {});
   }
 }
 
