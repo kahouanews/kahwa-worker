@@ -4688,7 +4688,19 @@ function minuteWordsAlt() {
   return [...minuteWordMap().keys()].sort((a, b) => b.length - a.length).join("|");
 }
 function extractDraftMinutes(text) {
-  const t = normDigitsStr(normTemporalAr(text || ""));
+  let t = normDigitsStr(normTemporalAr(text || ""));
+  // w28-F04 (compound-tens half): fold compound tens ordinals to digits
+  // in a minute context ONLY, before re1/re2 — "الخامسة والعشرون" -> 25,
+  // "الحادي والعشرون" -> 21. Anchored to الدقيقة / بعد (مرور) so
+  // "الجولة الخامسة والعشرون" is untouched. Oblique -ين tens
+  // ("والعشرين", the common press form after في) fold the same way.
+  // (Normalized spelling: normTemporalAr maps أإآٱ->ا, ى->ي; ة is kept.)
+  const compoundUnits = { "اولي": 1, "حادية": 1, "اول": 1, "حادي": 1, "ثانية": 2, "ثاني": 2, "ثالثة": 3, "ثالث": 3, "رابعة": 4, "رابع": 4, "خامسة": 5, "خامس": 5, "سادسة": 6, "سادس": 6, "سابعة": 7, "سابع": 7, "ثامنة": 8, "ثامن": 8, "تاسعة": 9, "تاسع": 9 };
+  const compoundTens = { "عشرون": 20, "ثلاثون": 30, "اربعون": 40, "خمسون": 50, "ستون": 60, "سبعون": 70, "ثمانون": 80, "تسعون": 90, "عشرين": 20, "ثلاثين": 30, "اربعين": 40, "خمسين": 50, "ستين": 60, "سبعين": 70, "ثمانين": 80, "تسعين": 90 };
+  const compoundUnitAlt = Object.keys(compoundUnits).sort((a, b) => b.length - a.length).join("|");
+  const compoundTensAlt = Object.keys(compoundTens).sort((a, b) => b.length - a.length).join("|");
+  t = t.replace(new RegExp(`(الدقيق[ةه]\\s+(?:ال)?|بعد\\s+(?:مرور\\s+)?)(?:ال)?(${compoundUnitAlt})\\s+و\\s*(?:ال)?(${compoundTensAlt})`, "g"),
+    (_, ctx, u, ten) => `${ctx}${compoundUnits[u] + compoundTens[ten]}`);
   const words = minuteWordsAlt();
   const out = [];
   const num = (tok) => /^\d+$/.test(tok) ? +tok : minuteWordMap().get(tok);
@@ -5981,11 +5993,28 @@ async function runSlotPickChain(env, cur, base, pickNo, text, repaired, matchSta
     if (!wm.ok && wm.reason === "fact-date-unsupported") {
       // 2026-11-29 (audit Pass C N1): unsupported background month —
       // delete the marker deterministically and re-run the gate; the
-      // post ships stripped, it is never dropped for this.
+      // post ships stripped unless the re-run fails a later check.
       const stripped = stripFactDateUnsupported(diag.headline, diag.body, cur);
       if (stripped) {
         log("fact_date_stripped", { ...base, pick: pickNo, bad: (wm.bad || []).join(",").slice(0, 120), ...tag });
         diag = { ...diag, headline: stripped.headline, body: stripped.body };
+        // w36-F01 (round-3 w06): re-run the FULL writer gate on the
+        // stripped text. checkWriterMeaning short-circuits on the first
+        // failing sub-check, and checkFactDate sits before the four
+        // later checks (transfer-window, stale-framing,
+        // stale-current-scores, headline-body-current), so a draft
+        // carrying both an unsupported month AND a second, later defect
+        // would otherwise ship stripped with no gate left to catch it.
+        // Same strip-and-rerun shape as the result-claims path below
+        // (wm2) and the breaking path (checkBreakingText). The News/Haya
+        // single-call path has the identical strip-without-rerun shape
+        // and is NOT touched here (out of this brief's range).
+        const wm2 = checkWriterMeaning(diag.headline, diag.body, cur);
+        if (!wm2.ok) {
+          log(wm2.reason === "stale-framing" || wm2.reason === "stale-current-scores" ? "slot_stale_fail" : wm2.reason === "headline-body-current" ? "slot_current_fail" : wm2.reason === "fact-date" ? "slot_fact_date_fail" : "slot_restoration_fail", { ...base, pick: pickNo, bad: (wm2.bad || []).join(",").slice(0, 120), ...tag });
+          diag = { ...diag, ok: false, reason: wm2.reason };
+          failedAt = "writer";
+        }
       } else {
         log("slot_fact_date_fail", { ...base, pick: pickNo, bad: (wm.bad || []).join(",").slice(0, 120), ...tag });
         diag = { ...diag, ok: false, reason: wm.reason };
@@ -7283,7 +7312,13 @@ async function callAmpli(env, page, message, storyHash, dueAtMs) {
       return { ok: false, status: res.status };
     }
     const id = j?.id || j?.data?.id || null;
-    return { ok: true, postId: id ? String(id) : null };
+    // A 2xx with no post id is a failure, not a success (w43-F01):
+    // the dispatcher would otherwise log sched_ok and clear the leg's
+    // breaker with no provider post id to audit or verify against —
+    // the same fail-closed shape WoopSocial / Shapeless / Hermoso
+    // already use ("<leg>: no post id returned").
+    if (!id) return { ok: false, status: 200, detail: "ampli: no post id returned" };
+    return { ok: true, postId: String(id) };
   } catch (e) {
     return { ok: false, code: "network", detail: String(e?.name || e).slice(0, 80) };
   } finally {
@@ -9595,6 +9630,16 @@ function glueAuth(request, env) {
   return { ok: true };
 }
 
+// Strict integer params (w77-F02, 1 Dec 2026): Number() coerces JSON
+// booleans/arrays (true -> 1, [5] -> 5), so a caller bug silently runs
+// the wrong slot/count. Only real numbers and numeric strings pass;
+// anything else is NaN and fails the caller's integer check (400).
+function strictIntegerParam(value) {
+  if (typeof value === "number") return value;
+  if (typeof value === "string" && value.trim() !== "" && Number.isFinite(Number(value))) return Number(value);
+  return NaN;
+}
+
 function parseSlotParams(url, nowMs = Date.now()) {
   // date = Algiers date of the slot (GLUE.md §1.2), slot 1..SLOT_COUNT,
   // page is REQUIRED and is the GLUE page name (news|sports|haya).
@@ -10260,7 +10305,7 @@ const STORY_ORGS_AR = [
 
 // Subject stopwords: capitalised words that are not person names
 // (months, weekdays, countries, cities, generic football nouns).
-const STORY_SUBJECT_STOP = new Set(["the", "a", "an", "in", "on", "at", "for", "of", "and", "to", "from", "with", "club", "team", "star", "player", "deal", "move", "signing", "official", "confirmed", "breaking", "news", "report", "reports", "sources", "source", "window", "summer", "winter", "season", "league", "cup", "final", "match", "game", "football", "soccer", "years", "year", "old", "former", "new", "world", "champions", "premier", "europa", "transfer", "contract", "injury", "january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday", "france", "england", "spain", "italy", "germany", "brazil", "argentina", "portugal", "netherlands", "belgium", "scotland", "wales", "london", "madrid", "paris", "munich", "milan", "turin", "barcelona", "manchester", "liverpool"]);
+const STORY_SUBJECT_STOP = new Set(["the", "a", "an", "in", "on", "at", "for", "of", "and", "to", "from", "with", "club", "team", "star", "player", "deal", "move", "signing", "official", "confirmed", "breaking", "news", "report", "reports", "sources", "source", "window", "summer", "winter", "season", "league", "cup", "final", "match", "game", "football", "soccer", "years", "year", "old", "former", "new", "world", "champions", "premier", "europa", "transfer", "contract", "injury", "january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday", "france", "england", "spain", "italy", "germany", "brazil", "argentina", "portugal", "netherlands", "belgium", "scotland", "wales", "london", "madrid", "paris", "munich", "milan", "turin", "barcelona", "manchester", "liverpool", "doha", "cairo", "rome", "amsterdam", "seville", "naples"]);
 
 // All event classes whose patterns match the text (sorted).
 function storyClasses(text) {
@@ -13176,7 +13221,7 @@ export default {
       const body = await request.json().catch(() => null);
       if (!body || typeof body !== "object") return Response.json({ ok: false, error: "invalid JSON body" }, { status: 400 });
       const date = typeof body.date === "string" ? body.date : "";
-      const slot = Number(body.slot);
+      const slot = strictIntegerParam(body.slot);
       const page = typeof body.page === "string" ? body.page.toLowerCase() : "";
       const status = typeof body.status === "string" ? body.status : "";
       if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return Response.json({ ok: false, error: "date must be YYYY-MM-DD" }, { status: 400 });
@@ -13295,7 +13340,7 @@ export default {
       if (!body || typeof body !== "object") return Response.json({ ok: false, error: "invalid JSON body" }, { status: 400 });
       const page = typeof body.page === "string" ? body.page.toLowerCase() : "";
       const date = typeof body.date === "string" ? body.date : algiersDate(new Date());
-      const wanted = Number(body.count);
+      const wanted = strictIntegerParam(body.count);
       if (!PAGES.includes(page)) return Response.json({ ok: false, error: "page must be news|sports|haya" }, { status: 400 });
       if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return Response.json({ ok: false, error: "date must be YYYY-MM-DD" }, { status: 400 });
       if (!Number.isInteger(wanted) || wanted < 1) return Response.json({ ok: false, error: "count must be a positive integer" }, { status: 400 });
@@ -13366,7 +13411,7 @@ export default {
         return Response.json({ ok: false, error: "unauthorized" }, { status: 401 });
       }
       const body = await request.json().catch(() => ({}));
-      const slot = Number(body.slot);
+      const slot = strictIntegerParam(body.slot);
       const page = typeof body.page === "string" ? body.page.toLowerCase() : "news";
       if (!Number.isInteger(slot) || slot < 1 || slot > SLOT_COUNT) {
         return Response.json({ ok: false, error: "slot must be 1.." + SLOT_COUNT }, { status: 400 });
@@ -13400,7 +13445,8 @@ export default {
       // Normalize to OpenAI shape for the leg callers ("model" -> "assistant").
       const norm = messages.map((m) => ({ role: m.role === "model" ? "assistant" : (m.role || "user"), content: m.content }));
       let maxTokens = LLM_CHAT_MAX_TOKENS_DEFAULT;
-      if (Number.isFinite(Number(body.maxTokens)) && Number(body.maxTokens) > 0) maxTokens = Math.min(LLM_CHAT_MAX_TOKENS_MAX, Math.floor(Number(body.maxTokens)));
+      const maxTokensRaw = strictIntegerParam(body.maxTokens);
+      if (Number.isFinite(maxTokensRaw) && maxTokensRaw > 0) maxTokens = Math.min(LLM_CHAT_MAX_TOKENS_MAX, Math.floor(maxTokensRaw));
       let temperature = 0.4;
       if (typeof body.temperature === "number" && Number.isFinite(body.temperature)) temperature = Math.min(1, Math.max(0, body.temperature));
       // Eval-only leg probe (2026-11-22): POST /chat with {"evalLeg":"nim"}
