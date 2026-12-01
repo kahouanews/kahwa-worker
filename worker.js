@@ -501,9 +501,20 @@ function stripArTeamPrefix(tok, teamTokens) {
 // clubs ("Arsenal want Chelsea's star") yields no key and can never
 // block a later real match post. Bare "هدف" is deliberately NOT a
 // marker (any goal mention would qualify); match reports always
-// carry فوز/خسارة/تعادل/أهداف or a score word.
-const MATCH_RESULT_EN = /\b\d+\s*[-–—]\s*\d+\b|\b(beat|beats|beaten|defeat|defeats|defeated|draw|drew|win|wins|won|lost|lose|loses|victory|thrash|thrashes|thrashed|edge|edges|edged|stun|stuns|stunned|rout|routs|routed|comeback)\b/i;
-const MATCH_RESULT_AR = /[٠-٩0-9]+\s*[-–—]\s*[٠-٩0-9]+|أهداف|فوز|فاز|خسر|خسارة|تعادل|انتصار|رباعية|ثلاثية|ثنائية|خماسية|سداسية|برباعية|بثلاثية|بثنائية|سقط|تغلب|هزيمة|فازت|خسرت|تعادلا|فازا|اكتسح|اكتساح|سحق|تعادلت/;
+// carry فوز/خسارة/تعادل/أهداف or a score word. Season year ranges are
+// NOT scores: "2024-2025" / "2024-25" / "٢٠٢٤-٢٠٢٥" must never fire the
+// gate, or a season preview naming two clubs mints a phantom match key
+// and blocks the real result post for 72 h (w6w06, 1 Dec 2026 —
+// node-proven: the preview key equalled the real result key). The
+// guard skips ONLY a 4-digit first number: no scoreline in any sport
+// starts with 4 digits (max real score is 3 digits, NBA 112-98), so
+// no real result is eaten. Two-digit years ("24-25") are deliberately
+// NOT guarded — they are indistinguishable from real handball/basketball
+// scores. EN relies on \b to block mid-number starts; AR has no \b
+// (plain \b is wrong for Arabic terms), so it also needs the lookbehind
+// — otherwise the engine matches "٢٤-٢٠٢٥" inside "٢٠٢٤-٢٠٢٥".
+const MATCH_RESULT_EN = /(?!\d{4}\s*[-–—]\s*\d{2,4}\b)\b\d+\s*[-–—]\s*\d+\b|\b(beat|beats|beaten|defeat|defeats|defeated|draw|drew|win|wins|won|lost|lose|loses|victory|thrash|thrashes|thrashed|edge|edges|edged|stun|stuns|stunned|rout|routs|routed|comeback)\b/i;
+const MATCH_RESULT_AR = /(?<![٠-٩0-9])(?![٠-٩0-9]{4}\s*[-–—]\s*[٠-٩0-9]{2,4})[٠-٩0-9]+\s*[-–—]\s*[٠-٩0-9]+|أهداف|فوز|فاز|خسر|خسارة|تعادل|انتصار|رباعية|ثلاثية|ثنائية|خماسية|سداسية|برباعية|بثلاثية|بثنائية|سقط|تغلب|هزيمة|فازت|خسرت|تعادلا|فازا|اكتسح|اكتساح|سحق|تعادلت/;
 function isMatchStory(text, lang) {
   if (!text) return false;
   return lang === "ar" ? MATCH_RESULT_AR.test(text) : MATCH_RESULT_EN.test(text);

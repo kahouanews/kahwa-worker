@@ -121,5 +121,36 @@ check("extractMatchTeams returns a sorted 2-team array or null",
   && extractMatchKey("Arsenal want Chelsea's star", "en") === null
   && extractMatchTeams("Just one team: Liverpool win", "en") === null);
 
+// ---------- (8) season year ranges are NOT scores (w6w06, 1 Dec 2026) ----------
+// A season preview naming two clubs used to mint the SAME match key as
+// the real result ("2024-2025 season, Arsenal and Chelsea meet" ->
+// ارسنال|تشيلسي), so the preview could block the real result post for
+// 72 h. The guard skips only a 4-digit first number: no scoreline in
+// any sport starts with 4 digits (max real score is 3 digits, NBA
+// 112-98). Two-digit years stay unguarded — "24-25" is also a real
+// handball/basketball score. Sibling: trio brief w19-F02 (scorePairsIn
+// "2026-27") covers a different function/guard, not this one.
+check("EN season preview 2024-2025 yields no key",
+  extractMatchKey("Looking ahead to the 2024-2025 season, Arsenal and Chelsea meet in the opener.", "en") === null);
+check("EN season preview 2024-25 (2-digit second year) yields no key",
+  extractMatchKey("The 2024-25 season kicks off with Arsenal and Chelsea meeting in the opener.", "en") === null);
+check("EN year range in one sentence, pair in the next, still yields no key",
+  extractMatchKey("The 2024-2025 season is here. Arsenal and Chelsea meet in the opener.", "en") === null);
+check("EN isMatchStory: year ranges false, real scores true",
+  !isMatchStory("Looking ahead to the 2024-2025 season.", "en") && !isMatchStory("Season 2026-27 fixtures out.", "en")
+  && !isMatchStory("Back in 1999-2000, things were different.", "en") && !isMatchStory("The 2024–2025 season.", "en")
+  && isMatchStory("Leeds United 4-1 Chelsea", "en") && isMatchStory("Final score 112-98", "en") && isMatchStory("Final score 24-25", "en"));
+check("EN real result in the same text as a year range still yields its key",
+  extractMatchKey("Season 2024-2025: Arsenal beat Chelsea 2-1.", "en") === "ارسنال|تشيلسي");
+check("AR season preview 2024-2025 yields no key",
+  extractMatchKey("موسم 2024-2025: الأهلي والزمالك يلتقيان في الافتتاح.", "ar") === null);
+check("AR season preview with Arabic-Indic year ٢٠٢٤-٢٠٢٥ yields no key",
+  extractMatchKey("موسم ٢٠٢٤-٢٠٢٥: الأهلي والزمالك يلتقيان في الافتتاح.", "ar") === null);
+check("AR isMatchStory: year ranges false, real scores true",
+  !isMatchStory("موسم 2024-2025 ينطلق في أغسطس", "ar") && !isMatchStory("موسم ٢٠٢٤-٢٠٢٥ ينطلق اليوم", "ar")
+  && isMatchStory("فاز الأهلي على الزمالك 2-1", "ar") && isMatchStory("فاز الأهلي على الزمالك ٢-١", "ar"));
+check("AR real result still yields its key",
+  extractMatchKey("فاز الأهلي على الزمالك 2-1 في القمة.", "ar") === "الاهلي|السمالك");
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);
