@@ -1,6 +1,11 @@
 // Pass-through relay to api.github.com for account monobb558-pixel only.
+// Caller auth (wk-ghrelay-F01): header x-kahwa-key must equal env.KAHWA_KEY
+// (same shared secret as the kahwa-bulletin-gw gateway). Fail-closed: an
+// unset KAHWA_KEY denies every caller. Deploy must set the secret and the
+// consumer must send the header, or the relay stays closed.
 export default {
-  async fetch(req) {
+  async fetch(req, env) {
+    if (!env || !env.KAHWA_KEY || req.headers.get("x-kahwa-key") !== env.KAHWA_KEY) return new Response('forbidden', { status: 403 }); // wk-ghrelay-F01: unauthenticated callers must not spend the Worker's egress / GitHub quota or launder origins
     const u = new URL(req.url);
     const p = u.pathname;
     const okPath = p === '/user' || p === '/user/repos' || p.startsWith('/repos/monobb558-pixel/');
