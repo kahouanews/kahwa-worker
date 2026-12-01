@@ -5645,8 +5645,14 @@ function checkDevelopingStoryFreshness(picked, candidates, nowMs, maxAgeMin = 24
   const pub = Date.parse(picked?.pubDate || "");
   if (Number.isNaN(pub)) return { ok: true }; // undated pick: the age check owns it
   const now = nowMs === undefined ? Date.now() : nowMs;
+  // w49-F03 (1 Dec 2026): the pool holds the pick's ORIGINAL while
+  // `picked` is a spread copy, so `c === picked` never fires for the
+  // pick's own cross-leg twin. Same normalised URL = same article:
+  // a twin (later crawl time, same story) is not a newer update.
+  const pickKey = dedupKeyFor(picked);
   for (const c of candidates || []) {
     if (c === picked) continue;
+    if (pickKey && pickKey.startsWith("u:") && dedupKeyFor(c) === pickKey) continue;
     const cp = Date.parse(c?.pubDate || "");
     if (Number.isNaN(cp)) continue;
     if (cp <= pub + 5 * 60000) continue; // not newer (5-min grace for same-wire re-posts)
@@ -8479,11 +8485,46 @@ function reorderFreshestTop(ordered, nowMs) {
 // pool unions feeds + search legs, so the same article can appear
 // twice (feed 1 + a search leg). Dedup by guid/link/title, keeping
 // first-seen order.
+// w48-F03 (1 Dec 2026): cross-leg dedup key — the same article arrives
+// from a feed and a search leg with different byte strings (casing,
+// tracking params, trailing slash, feed guid vs search URL), so the
+// raw guid||link||title key never matched. Normalise: URL identity
+// (lowercased host/path, no scheme/www/trailing slash, tracking
+// params dropped, remaining query sorted) wins when a guid/link
+// exists; otherwise a normalised title (lowercased, diacritics and
+// punctuation folded, whitespace collapsed).
+function normDedupUrl(raw) {
+  const u = String(raw || "").trim();
+  if (!u) return "";
+  try {
+    const p = new URL(/^https?:\/\//i.test(u) ? u : "https://" + u);
+    const host = p.hostname.toLowerCase().replace(/^www\./, "");
+    // Path is case-folded too: feed and search legs report the same
+    // article with different path casing (paths are case-sensitive
+    // per RFC, but a dedup false-positive here only drops a pool
+    // twin from the freshness re-check, never a publish).
+    const path = (p.pathname.toLowerCase().replace(/\/+$/, "") || "/");
+    const keep = [...p.searchParams.entries()]
+      .filter(([k]) => !/^(utm_[a-z_]*|fbclid|gclid|mc_cid|mc_eid|igshid|vero_id|vero_conv|_ga|_gl)$/i.test(k))
+      .map(([k, v]) => k + "=" + v).sort();
+    return host + path + (keep.length ? "?" + keep.join("&") : "");
+  } catch { return u.toLowerCase(); }
+}
+function normDedupTitle(t) {
+  return String(t || "").toLowerCase().replace(/[\u064B-\u0652\u0670]/g, "")
+    .replace(/[^\p{L}\p{N}]+/gu, " ").replace(/\s+/g, " ").trim();
+}
+function dedupKeyFor(it) {
+  const url = normDedupUrl(it?.guid || it?.link || "");
+  if (url) return "u:" + url;
+  const title = normDedupTitle(it?.title || "");
+  return title ? "t:" + title : "";
+}
 function dedupCandidatePool(list) {
   const seenK = new Set();
   const out = [];
   for (const it of list || []) {
-    const k = String(it?.guid || it?.link || it?.title || "").trim();
+    const k = dedupKeyFor(it);
     if (!k || seenK.has(k)) continue;
     seenK.add(k);
     out.push(it);
@@ -13706,3 +13747,7 @@ export { templateText, schedWebhooks, schedulerLegs };
 // whole-word regression test (test-isnonsoccer-whole-word-2026-12-01.mjs).
 // No runtime behaviour.
 export { isNonSoccerSports, NON_SOCCER_SPORTS };
+
+// Round-3 w08 (1 Dec 2026): test-only exports for the w48-F03/w49-F03
+// dedup regression test. No runtime behaviour.
+export { dedupCandidatePool, dedupKeyFor, normDedupUrl, normDedupTitle };
