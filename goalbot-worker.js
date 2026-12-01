@@ -1359,7 +1359,7 @@ async function spHandle(storage, b) {
   const stat = () => ({ day: st.day, n: st.n, cap: st.big ? SP.big : SP.normal, big: st.big, last: st.last ? new Date(st.last).toISOString() : null, queue: st.q.map((x) => ({ kind: x.kind, prio: x.prio, exp: new Date(x.exp).toISOString() })), log: st.log.slice(-15) });
   if (b.op === "sp_status") { const raw0 = await storage.get("sp:plan"); if (JSON.stringify(raw0) !== JSON.stringify(st)) await save(); return { ok: true, ...stat() }; }
   if (b.op === "sp_big") { st.big = true; await save(); return { ok: true, ...stat() }; }
-  if (b.op === "sp_reset") { st = spFresh({}, now); if (b.keys === false) {} await storage.delete("sp:plan"); return { ok: true }; }
+  if (b.op === "sp_reset") { const old = b.keys === false ? spFresh(await storage.get("sp:plan"), now) : null; st = spFresh({}, now); if (old && Object.keys(old.keys).length) { st.keys = old.keys; await save(); } else await storage.delete("sp:plan"); return { ok: true }; }
   if (b.op === "sp_release") { if (st.n > 0) st.n--; if (b.key && b.dropKey) delete st.keys[b.key]; st.log.push({ t: now, k: "release", p: 0 }); await save(); return { ok: true, ...stat() }; }
   if (b.op === "sp_check") {
     const d = spDecide(st, b, now);
