@@ -8,7 +8,7 @@ const ACTORS = [
   "uefa.goalbot.dev", "conmebol.goalbot.dev", "afc.goalbot.dev", "concacaf.goalbot.dev", "worldcup.goalbot.dev",
 ];
 const GOALS_ONLY = true; // user wants goals + kickoff + full time only (2026-10-25)
-const env_kickoff = true; // kickoffs off to save the daily cap
+const env_kickoff = true; // kickoffs ON (TOP matches only — see the volume-rules comment; the daily cap still applies)
 const MAX_AGE_MS = 30 * 60 * 1000; // ignore events older than 30 min (raised 2026-11-14 from 15: busy-day ticks reach late actors after 15 min; dedupe still blocks re-posts)
 const FO_GRACE_MS = 5 * 60 * 1000; // shadow failover: wait 5 min after an event before presuming the live worker dead
 const FO_MAX_PENDING = 20; // cap on the pending-event store
