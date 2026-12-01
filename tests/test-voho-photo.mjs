@@ -265,12 +265,14 @@ test("scheduler forwards mediaUrl to Voholabs (photo) and omits it for text", as
 test("photo success: /posts object shapes still yield a postId", async () => {
   // Regression guard for the shapes the old extraction handled
   // ({id}, {data:{id}}, {postId}); the live shape is the array above.
-  for (const [name, body, expected] of [
+  // w42-F03: a 2xx with no id is now a failure, not a success with
+  // postId null — the "empty array" row expects ok:false.
+  for (const [name, body, expected, expectOk = true] of [
     ["object id", { id: "post-obj" }, "post-obj"],
     ["data.id", { data: { id: "post-data" } }, "post-data"],
     ["object postId", { postId: "post-plain" }, "post-plain"],
     ["array element id", [{ id: "post-arr-id", integration: CHANNEL }], "post-arr-id"],
-    ["empty array", [], null],
+    ["empty array", [], null, false],
   ]) {
     const calls = installFetch({
       [BASE + "/upload-from-url"]: { status: 201, body: { id: "media-1", path: "https://pub.example.dev/img.jpg", status: "ready" } },
@@ -278,8 +280,9 @@ test("photo success: /posts object shapes still yield a postId", async () => {
       default: { status: 404, body: {} },
     });
     const res = await worker.callVoholabs(makeEnv(), "haya", MSG, DUE, MEDIA_URL);
-    assert.equal(res.ok, true, name);
-    assert.equal(res.postId, expected, name);
+    assert.equal(res.ok, expectOk, name);
+    if (expectOk) assert.equal(res.postId, expected, name);
+    else assert.equal(res.status, 200, name);
     assert.equal(calls.length, 2, name);
   }
 });

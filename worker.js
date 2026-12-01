@@ -7047,7 +7047,16 @@ async function callVoholabs(env, page, message, dueAtMs, mediaUrl) {
     // Without the array case postId came back null, so the dry-run
     // probe never deleted its test post and never set its marker.
     const id = j?.id || j?.data?.id || j?.postId || (Array.isArray(j) && j[0] ? j[0].postId || j[0].id : null) || null;
-    return { ok: true, postId: id ? String(id) : null };
+    // A 2xx with no post id is a failure, not a success (w42-F03): the
+    // sibling legs (WoopSocial, Shapeless, Hermoso) all fail closed
+    // here, and a null-id "success" logs sched_ok with nothing for the
+    // sweep to verify — and leaves the dry-run probe's test post
+    // undeleted. The array case above is already handled, so a null id
+    // now means a genuine no-id response. code: "no_post_id" keeps the
+    // probe's failure taxonomy (vohoDryRunPhotoProbe logs res.code, and
+    // the file already uses "no_post_id" for this condition).
+    if (!id) return { ok: false, status: 200, code: "no_post_id", detail: "voholabs: no post id returned" };
+    return { ok: true, postId: String(id) };
   } catch (e) {
     return { ok: false, code: "network", detail: String(e?.name || e).slice(0, 80) };
   } finally {
