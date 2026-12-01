@@ -268,8 +268,9 @@ async function periodic(env, ctx, st, sl) {
   const runs = await gh(env, `/actions/workflows/${sl.wf}/runs?per_page=3`);
   const list = runs.s === 200 ? runs.j?.workflow_runs || [] : null;
   if (!list) { out.gh = `runs list HTTP ${runs.s}`; return; }
-  const last = list[0]; out.last = last ? last.created_at : null;
-  if (last && now - Date.parse(last.created_at) < 2 * sl.every * 3600e3) return;
+  const last = list[0]; out.last = last ? last.created_at : null; out.lastConclusion = last ? last.conclusion : null;
+  if (last && last.status !== "completed") return; // still running: wait
+  if (last && last.conclusion === "success" && now - Date.parse(last.created_at) < 2 * sl.every * 3600e3) return; // recent green run = alive
   if (rec.n >= (sl.max || 6) || dry) { out.dispatch = dry ? "dry: stale" : "capped"; return; }
   const r = await gh(env, `/actions/workflows/${sl.wf}/dispatches`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ref: "main", inputs: { dry: "false" } }) });
   out.dispatch = `${r.s} stale > ${2 * sl.every} h`; if (r.s === 204) { rec.n++; rec.at = iso0(now); } st.ghs[sl.key] = rec; ctx.changed = true;
