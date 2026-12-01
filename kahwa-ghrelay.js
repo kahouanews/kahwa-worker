@@ -8,7 +8,7 @@ export default {
     if (!env || !env.KAHWA_KEY || req.headers.get("x-kahwa-key") !== env.KAHWA_KEY) return new Response('forbidden', { status: 403 }); // wk-ghrelay-F01: unauthenticated callers must not spend the Worker's egress / GitHub quota or launder origins
     const u = new URL(req.url);
     const p = u.pathname;
-    const okPath = p === '/user' || p === '/user/repos' || p.startsWith('/repos/monobb558-pixel/');
+    const okPath = p.startsWith('/repos/monobb558-pixel/'); // wk-ghrelay-F02: /user and /user/repos served ANY token-holder's identity/repos, not monobb558-pixel's — dropped
     if (!okPath) return new Response('forbidden', { status: 403 });
     const h = new Headers();
     for (const k of ['authorization', 'accept', 'content-type', 'x-github-api-version']) { const v = req.headers.get(k); if (v) h.set(k, v); }
