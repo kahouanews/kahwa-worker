@@ -2391,8 +2391,8 @@ async function tagsRoute(req, env) { // GET /tags (public read-only) | ?selftest
   const u = new URL(req.url), q = u.searchParams;
   if (req.method === "GET") {
     await tagsLoad(env, true);
-    if (q.get("log") === "1") return Response.json({ ok: true, log: JSON.parse((await env.STATE.get("tags:log")) || "[]") });
-    if (q.get("lkg") === "1") return Response.json({ ok: true, dict: JSON.parse((await env.STATE.get("tags:lkg")) || "null") });
+    if (q.get("log") === "1") { let log = []; try { log = JSON.parse((await env.STATE.get("tags:log")) || "[]"); } catch {} return Response.json({ ok: true, log }); } // corrupt tags:log must not 500 the diagnostic read
+    if (q.get("lkg") === "1") { let lkg = null; try { lkg = JSON.parse((await env.STATE.get("tags:lkg")) || "null"); } catch {} return Response.json({ ok: true, dict: lkg }); } // corrupt tags:lkg must not 500 the diagnostic read
     const out = { ok: true, src: TAGS_SRC, version: (TAGS_DIC || {}).version, dict: TAGS_DIC };
     if (q.get("selftest") === "1") { const e = [...tagsValidate(TAGS_DIC), ...tagsSelftest(TAGS_DIC)]; out.ok = !e.length; out.errs = e; }
     return Response.json(out, { headers: { "cache-control": "max-age=300" } });
@@ -2406,7 +2406,9 @@ async function tagsRoute(req, env) { // GET /tags (public read-only) | ?selftest
     return Response.json({ ok: true, rolled_back: true });
   }
   const b = await req.json().catch(() => ({})), d = b.dict;
-  const curRaw = await env.STATE.get("tags:dict"), cur = curRaw ? JSON.parse(curRaw) : TAGS_SEED;
+  const curRaw = await env.STATE.get("tags:dict");
+  let cur = TAGS_SEED; // corrupt tags:dict must not 500 the admin publish path: fall back to the seed, like tagsLoad (the prev-based guards then compare against the seed, fail-closed)
+  try { if (curRaw) cur = JSON.parse(curRaw); } catch {}
   const errs = [...tagsValidate(d, cur), ...tagsSelftest(d)];
   if (errs.length) { await log({ op: "rejected", v: d && d.version, errs: errs.slice(0, 8) }); return Response.json({ ok: false, errs }, { status: 422 }); }
   if (curRaw) await env.STATE.put("tags:lkg", curRaw);
