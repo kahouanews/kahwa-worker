@@ -204,7 +204,7 @@ const NON_SOCCER_SPORTS = [
 ];
 function isNonSoccerSports(text) {
   const t = String(text || "").toLowerCase();
-  return NON_SOCCER_SPORTS.some((w) => t.includes(w));
+  return NON_SOCCER_SPORTS.some((w) => new RegExp("\\b" + w + "\\b").test(t)); // whole-word: "nfl" must not match conflict/influence, "nba" must not match unbalanced
 }
 
 const CATEGORY_META = {
@@ -12587,3 +12587,8 @@ export {
 // Man City result-claims gate (2026-11-29): test-only named exports
 // for test-result-claims-2026-11-29.mjs. No runtime behaviour.
 export { checkResultClaims, extractFormClaims, extractManagerClaims, stripResultClaims, stripManagerName, espnTeamKey, espnParseEvent, espnFixturesVs, espnLastN, espnFormOf, checkClaimVsFixtures, claimWinner, claimMonthIn, unparsedNumberIn, ESPN_TEAM_IDS, MANAGER_CLUB_VERIFIED, resultFactsBlock, resultRetryEligible };
+
+// Wave 6 w6w02 (1 Dec 2026): test-only export for the isNonSoccerSports
+// whole-word regression test (test-isnonsoccer-whole-word-2026-12-01.mjs).
+// No runtime behaviour.
+export { isNonSoccerSports, NON_SOCCER_SPORTS };
