@@ -7155,7 +7155,14 @@ async function callStatus200(env, page, message, storyHash, dueAtMs) {
       if (res.status === 429) {
         const resetsAt = j?.error?.resets_at ? Date.parse(j.error.resets_at) : 0;
         const retryAfter = parseRetryAfter(res.headers.get("retry-after"));
-        return { ok: false, status: 429, retryAfter, dailyExhausted: true, resetAt: Number.isFinite(resetsAt) && resetsAt > 0 ? resetsAt : (retryAfter ? Date.now() + retryAfter * 1000 : 0) };
+        // Only a monthly-limit 429 exhausts the leg until the 1st of next
+        // month (w42-F02): the error must be monthly_limit_reached with
+        // a valid resets_at. A plain rate-limit 429 behaves like the
+        // sibling legs — dailyExhausted:false with retryAfter honoured —
+        // so one transient throttle no longer takes the leg out for weeks.
+        const errCode = j?.error?.code || j?.error?.type || j?.code || "";
+        const monthly = errCode === "monthly_limit_reached" && Number.isFinite(resetsAt) && resetsAt > 0;
+        return { ok: false, status: 429, retryAfter, dailyExhausted: monthly, resetAt: monthly ? resetsAt : (retryAfter ? Date.now() + retryAfter * 1000 : 0) };
       }
       return { ok: false, status: res.status };
     }
