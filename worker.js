@@ -8804,7 +8804,8 @@ function checkPublishFreshness(picked, isBreaking, nowMs, newerItems = []) {
   if (Number.isNaN(pub)) return { ok: false, reason: "publish-stale", bad: ["publish-stale:undated"] };
   const now = nowMs === undefined ? Date.now() : nowMs;
   const ageMin = (now - pub) / 60000;
-  const limitMin = isBreaking ? 30 : 240;
+  // w49-F02 (1 Dec 2026): single source of truth — was literals 30/240.
+  const limitMin = isBreaking ? BREAKING_MAX_AGE_MIN : SLOT_MAX_AGE_MIN;
   if (ageMin < 0 || ageMin > limitMin) return { ok: false, reason: "publish-stale", bad: ["publish-stale:" + Math.round(ageMin) + "min>limit" + limitMin], ageMin };
   // 2026-11-27 (audit E6): a legal-age pick can still be stale when a
   // newer update on the same story is in the candidate pool — prefer
@@ -8825,7 +8826,9 @@ async function postPickedItem(env, page, date, picked, seen, recordKey, base, at
   const isBurstRecord = recordKey.startsWith("burst:");
   const category = pageToCategory(page);
   const meta = CATEGORY_META[category];
-  const live = isLive(env);
+  // w49-F04 (1 Dec 2026): removed dead `const live = isLive(env)` —
+  // never read before the L8685 shadow `const live = await
+  // checkLiveMatchFacts(...)` (a different, block-scoped value).
   // MATCH-DEDUP (2026-11-23): the team pair of the story being
   // posted, recorded in the 72 h registry after a successful
   // publish (see the record block next to the seen write below).
@@ -9121,7 +9124,7 @@ async function postPickedItem(env, page, date, picked, seen, recordKey, base, at
   // retries the slot with a fresh pick instead of publishing stale.
   const pf = checkPublishFreshness(picked, !!opts.breakingRewrite, Date.now(), newerItems || []);
   if (!pf.ok) {
-    log("slot_publish_stale", { ...base, ageMin: pf.ageMin === undefined ? null : Math.round(pf.ageMin * 10) / 10, limitMin: opts.breakingRewrite ? 30 : 240 });
+    log("slot_publish_stale", { ...base, ageMin: pf.ageMin === undefined ? null : Math.round(pf.ageMin * 10) / 10, limitMin: opts.breakingRewrite ? BREAKING_MAX_AGE_MIN : SLOT_MAX_AGE_MIN });
     return { ok: false, reason: "publish-stale" };
   }
 
