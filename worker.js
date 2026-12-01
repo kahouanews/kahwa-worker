@@ -396,11 +396,13 @@ function stripTags(s) {
 
 function decodeEntities(s) {
   return (s || "")
-    .replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">")
+    .replace(/&lt;/g, "<").replace(/&gt;/g, ">")
     .replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&#39;/g, "'")
     .replace(/&#x27;/gi, "'")
+    .replace(/&nbsp;/gi, " ")
     .replace(/&#(\d+);/g, (_, n) => { const c = Number(n); return c > 31 && c < 0x110000 ? String.fromCodePoint(c) : ""; })
-    .replace(/&#x([0-9a-fA-F]+);/g, (_, n) => { const c = parseInt(n, 16); return c > 31 && c < 0x110000 ? String.fromCodePoint(c) : ""; });
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, n) => { const c = parseInt(n, 16); return c > 31 && c < 0x110000 ? String.fromCodePoint(c) : ""; })
+    .replace(/&amp;/g, "&"); // last: decoding &amp; first re-scanned its output ("&amp;lt;&amp;gt;" became a tag and was stripped)
 }
 
 function cleanText(s) {
@@ -410,7 +412,7 @@ function cleanText(s) {
 
 function containsBanned(text) {
   const t = (text || "").toLowerCase();
-  return BANNED.some((w) => t.includes(w.toLowerCase()));
+  return BANNED.some((w) => new RegExp("(?<![a-z0-9])" + w.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "(?![a-z0-9])").test(t)); // whole-word: "mad" must not match madrid, "ils" must not match details
 }
 
 function firstSentence(text, maxLen = 200) {
