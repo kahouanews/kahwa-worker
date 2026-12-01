@@ -79,7 +79,7 @@ export async function handle(req,env) {
     }
     const match=/^\/websub\/(UC[A-Za-z0-9_-]{22})\/([A-Za-z0-9_-]{32,256})$/.exec(url.pathname);
     need(match,404);const channel=match[1],topic=topicFor(channel);
-    need(cfg.channels.includes(channel),404);need(await equal(match[2],env.CALLBACK_TOKEN),404);
+    const tokenOk=await equal(match[2],env.CALLBACK_TOKEN);need(cfg.channels.includes(channel)&&tokenOk,404);
     if(req.method==='GET') {
       for(const key of url.searchParams.keys())need(['hub.mode','hub.topic','hub.challenge','hub.lease_seconds','hub.verify_token'].includes(key) && url.searchParams.getAll(key).length===1);
       const mode=url.searchParams.get('hub.mode'),challenge=url.searchParams.get('hub.challenge'),lease=url.searchParams.get('hub.lease_seconds');
