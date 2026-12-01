@@ -5362,9 +5362,15 @@ function checkAwardNames(headline, body, item) {
     // (4) List-mix: the draft must not attribute the XI to the other list.
     const srcLow = srcEn.toLowerCase();
     const srcHas365 = srcLow.includes("365");
-    const srcOfficial = /uefa|official/.test(srcLow) || /يويفا|رسمي/.test(normTemporalAr(srcEn));
+    // w32-F01: "official" is a substring of "unofficial", and "رسمي" of
+    // "غير رسمي" — a negated official is not official. The EN arm uses a
+    // word boundary so "unofficial" never counts; the AR arm is guarded
+    // by the غير/ليس/ليست negation (same guard as the AWARD_LABEL_RE fix
+    // in open PR #142).
+    const srcUnofficial = /(غير|ليس|ليست)\s+(?:ال)?رسمي/.test(normTemporalAr(srcEn));
+    const srcOfficial = !srcUnofficial && (/uefa|\bofficial/.test(srcLow) || /يويفا|رسمي/.test(normTemporalAr(srcEn)));
     const draftHas365 = draft.includes("365");
-    const draftOfficial = /(يويفا|رسمي)/.test(draft);
+    const draftOfficial = /(يويفا|رسمي)/.test(draft) && !/(غير|ليس|ليست)\s+(?:ال)?رسمي/.test(draft);
     const itemRatingKeys = AWARD_RATING_SOURCES.filter((s) => s.latin.test(srcEn) || s.ar.some((a) => normTemporalAr(srcEn).includes(normTemporalAr(a)))).map((s) => s.key);
     if ((draftHas365 && !srcHas365) || (draftOfficial && srcHas365 && !srcOfficial) || (draftOfficial && !srcOfficial && itemRatingKeys.length > 0)) return { ok: false, reason: "award-list-mix", bad: ["award:list-mix"] };
     // (4b) Ratings-label mix (audit F5): a draft labelled with one
