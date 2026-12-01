@@ -6631,8 +6631,16 @@ async function callSchedulerWebhook(env, url, page, category, message, storyHash
     const pageId = meta ? env[meta.pageIdVar] : "";
     if (!pageId) return { ok: false, code: "missing_page_binding", detail: meta ? meta.pageIdVar : "no category meta" };
     body = JSON.stringify({ page_id: pageId, message, story_hash: storyHash });
-  } else {
+  } else if (payload === "legacy") {
     body = JSON.stringify({ page, message, story_hash: storyHash });
+  } else {
+    // Unknown payload shape: fail closed BEFORE any fetch. The old
+    // catch-all else silently sent the legacy body for any typo'd
+    // shape (e.g. "kahwa-typo"), so a mis-keyed leg published
+    // nothing (or to the wrong page) while the dispatcher recorded
+    // sched_ok. Only "legacy" / "kahwa" / "zapier" exist in
+    // schedulerLegs, so no live leg takes this branch.
+    return { ok: false, code: "unknown_payload", detail: String(payload).slice(0, 40) };
   }
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
