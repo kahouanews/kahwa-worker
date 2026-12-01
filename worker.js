@@ -2887,6 +2887,11 @@ function bareMonthsIn(t) {
     if (/\b(19|20)\d{2}\b/.test(after)) continue; // year-qualified
     const marker = after.match(/الماضي|الماضية|الجاري|الجارية|الحالي|الحالية|المقبل|القادم/);
     if (!marker) continue; // no temporal marker — genuinely ambiguous (March 2026 strip / March 2027 election), fail open
+    // w19-F04: the marker must attach to the month itself (adjacent, or
+    // with only "من" between). "من العام/الموسم الماضي" qualifies العام/
+    // الموسم, not the month — "في سبتمبر من العام الماضي" must not mark
+    // September as past.
+    if (!/^\s*(من\s+)?$/.test(after.slice(0, marker.index))) continue;
     if (/المقبل|القادم/.test(marker[0])) continue; // future month — fail open
     out.push({ month: byName.get(name), name, start, end, past: /الماضي|الماضية/.test(marker[0]) });
   }
