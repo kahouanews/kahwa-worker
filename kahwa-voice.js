@@ -52,6 +52,7 @@ export default {
     }
     if (u.pathname === '/raw' && req.method === 'POST') {
       const m = u.searchParams.get('m'), body = await req.text();
+      if (!m) return new Response(JSON.stringify({ error: 'missing model param m' }), { status: 400, headers: { 'content-type': 'application/json' } });
       let r = await gen(env, m, body), used = m, txt = await r.text();
       if (r.status === 404 || (r.status === 400 && RETIRED.test(txt))) {
         try { // self-heal is best-effort: a failed lookup keeps the original error response
