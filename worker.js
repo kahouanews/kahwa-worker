@@ -9503,6 +9503,13 @@ function parseSlotParams(url, nowMs = Date.now()) {
   const slot = Number(url.searchParams.get("slot"));
   const page = (url.searchParams.get("page") || "").toLowerCase();
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return { ok: false, error: "date must be YYYY-MM-DD" };
+  // w55-F01: the shape regex accepts dates that do not exist
+  // (2026-02-30, 2026-13-01) and Date.UTC silently rolls them over
+  // (slotStartUtcMs maps 2026-02-30 to 2 Mar) — a wrong date must
+  // fail loudly, never silently resolve to the wrong slot.
+  const [calY, calM, calD] = date.split("-").map(Number);
+  const calCheck = new Date(Date.UTC(calY, calM - 1, calD));
+  if (calCheck.getUTCFullYear() !== calY || calCheck.getUTCMonth() !== calM - 1 || calCheck.getUTCDate() !== calD) return { ok: false, error: "date must be YYYY-MM-DD" };
   if (!Number.isInteger(slot) || slot < 1 || slot > SLOT_COUNT) return { ok: false, error: "slot must be 1.." + SLOT_COUNT };
   if (!PAGES.includes(page)) return { ok: false, error: "page must be news|sports|haya" };
   return { ok: true, date, slot, page };
