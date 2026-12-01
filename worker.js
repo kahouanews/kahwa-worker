@@ -6532,10 +6532,10 @@ function schedulerLegs(env) {
     // "@salsalo", platform:"facebook", content:{text}, scheduledFor?}}.
     { id: "status200", rank: 12, status: "proven", kind: "status200",
       endpoint: env.STATUS200_ENDPOINT || "", key: env.STATUS200_API_KEY },
-    // Rank 13 — Ampli (emergency only): free $0, 2 channels, 30
+    // Rank 13 — Ampli (emergency only): free $0, 3 channels, 30
     // published posts/mo, MCP + public API on every plan (1 API key
-    // on Free). Only 2 of the 3 Pages (news 1986, sports 1987;
-    // Haya is not connected — see the guard in publishViaScheduler).
+    // on Free). All 3 Pages (news 1986, sports 1987, Haya 2125 —
+    // connected 2026-11-22, 3/3 channels).
     // Endpoint is a var (AMPLI_ENDPOINT). Shape verified 2026-11-10
     // from useampli.com/docs: POST /api/v1/posts, Bearer <vf_key>,
     // body {socialAccountIds:[id], caption, publishNow:true}.
@@ -6692,8 +6692,8 @@ async function publishViaScheduler(env, page, category, message, storyHash, medi
       continue;
     }
     // Page coverage (verified 2026-11-10): Status 200 Free = 1 profile,
-    // so it can only post to Kahwa news. Ampli Free = 2 accounts
-    // (news 1986, sports 1987); Haya tech is not connected. A leg
+    // so it can only post to Kahwa news. Ampli Free = 3 accounts
+    // (news 1986, sports 1987, Haya 2125 — connected 2026-11-22). A leg
     // that cannot serve this page is SKIPPED, never a failure — the
     // breaker must not open for a page the leg never served.
     if (leg.kind === "status200" && page !== "news") {
@@ -7112,7 +7112,7 @@ async function callWoopSocial(env, page, message, dueAtMs) {
   }
 }
 
-// Flow legs (Activepieces rank 4, Make rank 5, Zapier rank 8):
+// Flow legs (Activepieces rank 4, Make rank 11, Zapier rank 14):
 // one generic webhook POST. The flow runs at call time and
 // publishes immediately — there is no queue inside these legs.
 // Payload carries the story_hash so the flow (or the Worker sweep)
@@ -7184,7 +7184,7 @@ async function callSchedulerWebhook(env, url, page, category, message, storyHash
   }
 }
 
-// Status 200 Uploads (rank 6, emergency): REST API on Free, 30
+// Status 200 Uploads (rank 12, emergency): REST API on Free, 30
 // successful posts/mo. Idempotency-Key = the story_hash (a retry
 // of the same post is a no-op server-side). 429 monthly_limit_reached
 // carries error.resets_at = 1st of next month — honour it.
@@ -7235,9 +7235,9 @@ async function callStatus200(env, page, message, storyHash, dueAtMs) {
   }
 }
 
-// Ampli (rank 6, emergency): free $0, 2 channels, 30 published
-// posts/mo, public API on every plan (1 API key on Free). Only 2 of
-// the 3 Pages. Endpoint is a var (AMPLI_ENDPOINT, empty = skipped)
+// Ampli (rank 13, emergency): free $0, 3 channels, 30 published
+// posts/mo, public API on every plan (1 API key on Free). All 3 Pages.
+// Endpoint is a var (AMPLI_ENDPOINT, empty = skipped)
 // — verify the exact path at deploy.
 // Ampli social account ids (GET /api/v1/accounts, 2026-11-10; Haya connected
 // 2026-11-22, id 2125 — Free plan allows 3 channels, verified live in the
