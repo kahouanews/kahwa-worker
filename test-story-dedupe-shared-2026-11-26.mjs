@@ -173,7 +173,11 @@ const NIGHT_ITEM = {
   const arrestTitle = "Two arrested over FIFA cyberattack";
   const arrestDesc = "Police have arrested two people in connection with the FIFA cyberattack investigation.";
   const arrestId = extractStoryIdentity(arrestTitle, arrestDesc);
-  check("arrests are a new development (identity differs in class)", arrestId === "fifa|arrest+cyberattack", JSON.stringify(arrestId));
+  // w58-F03: "arrest" is person-centric now, so the identity carries
+  // the subject ("two", the sentence-initial number word — a known
+  // storySubject limitation, not a name). The intent is unchanged:
+  // the identity still differs in class from "fifa|cyberattack".
+  check("arrests are a new development (identity differs in class)", arrestId === "fifa|arrest+cyberattack|two", JSON.stringify(arrestId));
   check("arrests pass the title layer too", tokenOverlap(arrestTitle, AP_TITLE) < 0.7, String(tokenOverlap(arrestTitle, AP_TITLE)));
   check("arrests pass the shared matcher (allowed)", storyEventMatches(arrestId, arrestTitle, events, NOW_NIGHT) === false);
   // But the SAME story with a new detail ("limited set", condemnation)
