@@ -367,7 +367,10 @@ async function checkSources(env, ctx, st) {
   ctx.sources = res;
   st.src = st.src || {};
   for (const k of ["espn", "thesportsdb", "youtube"]) { st.src[k] = /^ok/.test(res[k]) ? 0 : (st.src[k] || 0) + 1; if (st.src[k] >= 2) I["source_" + k] = { msg: `${k} probe failed ${st.src[k]} days in a row (${res[k]}) -> endpoint changed? needs a code fix`, human: true }; }
-  if (!newest || now - newest > 6 * 86400e3) I.source_bsky = { msg: `goalbot.dev Bluesky bots silent since ${res.bsky_newest || "?"} -> live goal posts depend on them`, human: true };
+  // Bluesky gets the same consecutive-days debounce as the other sources: a one-day API blip must not page a human.
+  const bskySilent = !newest || now - newest > 6 * 86400e3;
+  st.src.bsky = bskySilent ? (st.src.bsky || 0) + 1 : 0;
+  if (st.src.bsky >= 2) I.source_bsky = { msg: `goalbot.dev Bluesky bots silent since ${res.bsky_newest || "?"} (${st.src.bsky} days in a row) -> live goal posts depend on them`, human: true };
 }
 
 async function checkCloudinary(env, ctx) {
