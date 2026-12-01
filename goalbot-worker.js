@@ -1886,8 +1886,11 @@ async function shapelessPost(env, text, image = "", video = "", fbType = "post")
   if (fbType === "reel" && !video) return false;
   if (await env.STATE.get("sskip")) return false;
   const dayK = "sday:" + new Date().toISOString().slice(0, 10);
-  const n = parseInt((await env.STATE.get(dayK)) || "0");
-  if (n >= parseInt(env.SHAPELESS_DAILY || "10")) return false;
+  const rawN = parseInt((await env.STATE.get(dayK)) || "0", 10);
+  const n = Number.isFinite(rawN) ? rawN : 0; // corrupt sday: clamps to 0 (self-heals; the counted write below overwrites it with "1", never "NaN") — same NaN family as wg20-F01 / g71 F03
+  const rawCap = parseInt(env.SHAPELESS_DAILY || "10", 10);
+  const cap = Number.isFinite(rawCap) ? rawCap : 10; // corrupt SHAPELESS_DAILY falls back to the 10 default, never disables the cap
+  if (n >= cap) return false;
   const base = "https://shapelessai.com/api", conn = env.SHAPELESS_CONN || "1bdd42a2-94c7-495d-879f-1d15d4355de8";
   const A = { authorization: "Bearer " + env.SHAPELESS_KEY.trim(), "user-agent": "kahwa-goalbot" };
   let ok = false, why = "", pid = null, counted = false;
