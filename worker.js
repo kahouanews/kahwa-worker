@@ -7713,6 +7713,10 @@ const SLOT_RESULT_VERBS = ["beat", "beats", "beaten", "win", "wins", "won", "dre
 // "يوقع عقد" (+15 announce +20 transfer on one phrase); "وقّع" dropped — dead entry
 // (text is tashkeel-stripped, the shadda'd term can never match). Bare "وقع" is NOT
 // added: it also means "happened" ("وقع زلزال") and sits inside TRANSFER "وقع عقد".
+// (fix 2026-12-01, fix-everything w07, w45-F01 residual): past-tense signing
+// "وقّع/وقع مع X" still scored 0, so TRANSFER gains the precise phrase "وقع مع "
+// (trailing space: "وقع معه حادث" must NOT fire). Present-tense "يوقع مع X"
+// contains it as a substring, so both tenses earn one +20 transfer signal.
 const SLOT_ANNOUNCE_VERBS = ["announce", "announces", "announced", "confirm", "confirms", "confirmed", "join", "joins", "joined", "agree", "agrees", "agreed", "admits", "admit", "ruled out", "out for", "يعلن", "أعلن", "أعلنت", "تعلن", "ينضم", "انضم", "سيغيب", "يغيب", "يغيب عن", "سيفوت"];
 // Transfer (fix 2026-11-20, scorer-gaps): a signing used to earn only the
 // +15 announce-verb point ("التعاقد"/"تعاقد" sat in SLOT_ANNOUNCE_VERBS),
@@ -7725,7 +7729,7 @@ const SLOT_ANNOUNCE_VERBS = ["announce", "announces", "announced", "confirm", "c
 // word earned both +15 and +20. "signs" lives here instead. Note "يتعاقد" matches
 // "تعاقد" as a substring, and "انتقل إلى" needs the full phrase so a
 // bare "انتقل" (moved on, as in a match report) does not fire.
-const SLOT_TRANSFER_VERBS = ["التعاقد", "تعاقد", "يتعاقد", "وقع عقد", "يوقع عقد", "انتقال", "ينتقل", "انتقل إلى", "signs", "signing", "signed", "transfer", "transfers", "transferred"];
+const SLOT_TRANSFER_VERBS = ["التعاقد", "تعاقد", "يتعاقد", "وقع عقد", "يوقع عقد", "وقع مع ", "انتقال", "ينتقل", "انتقل إلى", "signs", "signing", "signed", "transfer", "transfers", "transferred"];
 // Accusation (fix 2026-11-20, scorer-gaps): the Shevchenko/Mudryk story
 // ("Shevchenko accuses Mudryk camp of 'baseless slander'") scored 0 —
 // "accuses" matched no signal list. A named-person accusation is hard
