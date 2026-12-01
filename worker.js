@@ -8512,7 +8512,11 @@ async function runBurst(env, page, date, planned) {
     // max of the KV counter and our local count — so a concurrent
     // burst's posts are never lost by our write.
     const cur = await env.KAHWA_STATE.get(seenKey(date)).catch(() => null);
-    const merged = new Set(cur ? JSON.parse(cur) : []);
+    // Guarded parse (w53-F02): a corrupt/non-array seen value must not
+    // throw away the end-writes for posts that already published —
+    // treat it as empty, same as a missing key (cf. L582 pattern).
+    let merged = new Set();
+    try { const arr = cur ? JSON.parse(cur) : []; if (Array.isArray(arr)) merged = new Set(arr); } catch { /* corrupt seen value: start empty */ }
     for (const h of postedHashes) merged.add(h);
     await env.KAHWA_STATE.put(seenKey(date), JSON.stringify([...merged]), { expirationTtl: KV_TTL_SEEN_S }).catch(() => {});
     // MATCH-DEDUP batched end-write (2026-11-23): union this call's
@@ -8521,7 +8525,7 @@ async function runBurst(env, page, date, planned) {
     if (postedMatchKeys.size > 0) {
       const curM = await loadPostedMatches(env, page);
       let added = 0;
-      for (const k of postedMatchKeys) if (!curM.some((e) => e.m === k)) { curM.push({ m: k, ts: now }); added++; }
+      for (const k of postedMatchKeys) if (!curM.some((e) => e.m === k)) { curM.push({ m: k, ts: Date.now() }); added++; }
       if (added > 0) await savePostedMatches(env, page, curM);
     }
     const fresh = await getDailyTextCount(env, page, date);
