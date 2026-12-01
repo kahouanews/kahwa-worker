@@ -7216,14 +7216,18 @@ const SLOT_MIN_SCORE = 25;
 // excluding yesterday's stories (the F1 age tests now use 300 min
 // for "stale"). Slots are hourly; breaking keeps its own 30-min gate.
 const SLOT_MAX_AGE_MIN = 240;
-const SLOT_SCORE_RE = /\d+\s*-\s*\d+/; // "2-1"
+const SLOT_SCORE_RE = /(?<![\d-])\d{1,3}\s*-\s*\d{1,3}(?![\d-])/; // "2-1" — bounded so ISO dates / year ranges (2026-11-30, 2024-2026) do not score as results (w6w41, w45-F02 partial; "10-12 ديسمبر" still matches — trio question)
 const SLOT_DIGIT_RE = /[\d\u0660-\u0669\u06F0-\u06F9]/; // Latin + Arabic-Indic digits
 const SLOT_RESULT_VERBS = ["beat", "beats", "beaten", "win", "wins", "won", "drew", "drawn", "lost", "lose", "loses", "return", "returns", "returned", "scores", "scored", "nets", "netted", "sink", "sinks", "thrash", "thrashes", "thrashed", "demolish", "demolishes", "stun", "stuns", "stunned", "seal", "seals", "sealed", "فاز", "فازت", "يفوز", "خسر", "خسرت", "يخسر", "تعادل", "يتعادل", "عاد", "يعود", "يسجل", "سجل", "يهزم", "يتغلب", "يحسم", "حسم"];
 // Scoring verbs (fix 2026-11-21, slot-empty): a result told as
 // "X scores twice" earned nothing — "scores" was no signal. Bare
 // "net"/"edge" are deliberately NOT here: substrings of
 // "internet"/"network" and "knowledge"/"pledges".
-const SLOT_ANNOUNCE_VERBS = ["announce", "announces", "announced", "confirm", "confirms", "confirmed", "join", "joins", "joined", "agree", "agrees", "agreed", "admits", "admit", "ruled out", "out for", "يعلن", "أعلن", "أعلنت", "تعلن", "يوقع", "وقّع", "ينضم", "انضم", "سيغيب", "يغيب", "يغيب عن", "سيفوت"];
+// (fix 2026-12-01, w6w41, w45-F01): "يوقع" dropped — it double-counted with TRANSFER
+// "يوقع عقد" (+15 announce +20 transfer on one phrase); "وقّع" dropped — dead entry
+// (text is tashkeel-stripped, the shadda'd term can never match). Bare "وقع" is NOT
+// added: it also means "happened" ("وقع زلزال") and sits inside TRANSFER "وقع عقد".
+const SLOT_ANNOUNCE_VERBS = ["announce", "announces", "announced", "confirm", "confirms", "confirmed", "join", "joins", "joined", "agree", "agrees", "agreed", "admits", "admit", "ruled out", "out for", "يعلن", "أعلن", "أعلنت", "تعلن", "ينضم", "انضم", "سيغيب", "يغيب", "يغيب عن", "سيفوت"];
 // Transfer (fix 2026-11-20, scorer-gaps): a signing used to earn only the
 // +15 announce-verb point ("التعاقد"/"تعاقد" sat in SLOT_ANNOUNCE_VERBS),
 // so "ريال مدريد يتعاقد مع مبابي" scored 15 + 5 club = 20 and the slot
@@ -7243,7 +7247,9 @@ const SLOT_TRANSFER_VERBS = ["التعاقد", "تعاقد", "يتعاقد", "و
 // present (hasNamedPerson, below). A bare accusation with no named person
 // (e.g. "club accuses referee") scores 20 and still needs a club/digit
 // to reach 25 — deliberately, so rumour-ish claims do not pass alone.
-const SLOT_ACCUSE_VERBS = ["accuses", "accused", "accusation", "اتهام", "يتهم", "اتهم", "اتهمت"];
+// (fix 2026-12-01, w6w41, w46-F04): bare "accuse" added — plural subjects
+// ("Arsenal accuse…") scored 0; "accuses"/"accused" already matched.
+const SLOT_ACCUSE_VERBS = ["accuse", "accuses", "accused", "accusation", "اتهام", "يتهم", "اتهم", "اتهمت"];
 // Reporting verbs / event nouns / news entities / tech launches
 // (fix 2026-11-21, slot-empty): the F1 scorer was English-sports-
 // centric — a plain fresh Arabic hard-news headline scored 0, so
@@ -7268,8 +7274,10 @@ const SLOT_EVENT_NOUNS = ["محادثات", "مفاوضات", "هجوم", "ان�
 const SLOT_NEWS_ENTITIES = ["إيران", "سوريا", "لبنان", "اليمن", "السودان", "ليبيا", "العراق", "فلسطين", "أوكرانيا", "روسيا", "الأمم المتحدة", "الناتو", "البنك المركزي", "Iran", "Syria", "Lebanon", "Yemen", "Sudan", "Libya", "Iraq", "Palestine", "Ukraine", "Russia", "United Nations", "NATO", "central bank"];
 const SLOT_TECH_VERBS = ["يطلق", "تطلق", "يطرح", "launches", "unveils", "releases", "rolls out", "debuts", "ships"];
 // Stopwords for hasNamedPerson: capitalized words that are competitions,
-// outlets or generic title words, not person names.
-const SLOT_NAME_STOPWORDS = new Set(["the", "a", "an", "in", "on", "at", "for", "of", "and", "to", "from", "with", "premier", "league", "cup", "world", "champions", "nations", "europa", "football", "live", "breaking", "uefa", "fifa", "caf"]);
+// outlets, places or generic title words, not person names. (fix 2026-12-01,
+// w6w41, w46-F03: continents/countries/institutions counted as people, so a bare
+// accusation against a place reached 25 on its own.)
+const SLOT_NAME_STOPWORDS = new Set(["the", "a", "an", "in", "on", "at", "for", "of", "and", "to", "from", "with", "premier", "league", "cup", "world", "champions", "nations", "europa", "football", "live", "breaking", "uefa", "fifa", "caf", "europe", "asia", "africa", "america", "australia", "antarctica", "oceania", "iran", "syria", "lebanon", "yemen", "sudan", "libya", "iraq", "palestine", "ukraine", "russia", "nato", "united", "club"]);
 const SLOT_OFFICIAL_MARKERS = ["official", "officially", "رسمي", "رسمياً", "رسميا"];
 const SLOT_KNOCKOUT_MARKERS = ["ربع النهائي", "ربع نهائي", "نصف النهائي", "نصف نهائي", "quarter-final", "semi-final", "knockout"];
 const SLOT_TOP_COMPETITIONS = ["دوري الأمم", "nations league", "كأس الأمم", "afcon", "كأس العالم", "world cup", "دوري أبطال أوروبا", "champions league", "ucl"];
@@ -7290,7 +7298,7 @@ function hasNamedPerson(title) {
   const words = t.replace(/[^A-Za-zÀ-ÿ'’-]/g, " ").split(/\s+/).filter(Boolean);
   let names = 0;
   for (const w of words) {
-    const clean = w.replace(/^['"‘’]+|['"’]+$/g, "");
+    const clean = w.replace(/^['"‘’]+|['"’]+$/g, "").replace(/['’]s$/i, ""); // possessive: "Europe's" must stop like "Europe" (w6w41, w46-F03)
     if (clean.length < 2) continue;
     if (clean[0] === clean[0].toLowerCase()) continue;
     if (SLOT_NAME_STOPWORDS.has(clean.toLowerCase())) continue;
