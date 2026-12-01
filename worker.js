@@ -12814,7 +12814,16 @@ function checkClaimVsFixtures(c, fixtures, claimMonth, shootout, source) {
     // level at FT for penalties to happen — plus the month when given.
     // The tally and the shootout winner are unverified in v1 (the
     // caller logs shootout_tally_unverified).
-    const ref = fixtures[0];
+    // w71-F02: use a draw in the claimed month when one is given (else
+    // any draw), mirroring the matching.some(...) month logic — the newest
+    // fixture can be a league meeting, not the cup tie the claim is about.
+    // Falls back to fixtures[0] when no draw exists, preserving the old
+    // failure shape.
+    const ref = (claimMonth
+      ? fixtures.find((f) => f.firstGoals === f.otherGoals && monthMatches(f.dateMs, claimMonth))
+        || fixtures.find((f) => f.firstGoals === f.otherGoals)
+      : fixtures.find((f) => f.firstGoals === f.otherGoals))
+      || fixtures[0];
     if (ref.firstGoals !== ref.otherGoals) {
       return { reason: "result_score_mismatch", bad: ["shootout:" + c.pair.join("|") + " ft " + ref.firstGoals + "-" + ref.otherGoals + " not a draw"], facts: scoreFactsFor(c, ref, source) };
     }
