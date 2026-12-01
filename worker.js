@@ -8153,10 +8153,20 @@ function mapYoucomResults(result) {
   // an evergreen page about yesterday's event would pass as fresh.
   // web[] items use `date` ONLY (no date → undated → skipped at
   // pick); news[] items keep `page_age || date`. Order unchanged.
-  const all = [...web.map((r) => ({ ...r, _youcomKind: "web" })), ...news.map((r) => ({ ...r, _youcomKind: "news" }))];
+  // Web and news are sliced separately (w47-F01): the old web-first
+  // concat + slice(0, 5) dropped news[] entirely whenever web[] had
+  // 5+ items — even when the web items were undated (skipped later by
+  // the pick's age gate) and the news items were dated and fresh, so
+  // the slot stayed empty although fresh dated news existed. News is
+  // the only source with a precise page_age, so it keeps a reserved
+  // share: up to 3 web + up to 2 news, then leftovers fill to 5.
+  // Order stays web-first and the total cap stays 5.
+  const valid = (rs) => rs.filter((r) => r && r.url && r.title);
+  const webItems = valid(web).map((r) => ({ ...r, _youcomKind: "web" }));
+  const newsItems = valid(news).map((r) => ({ ...r, _youcomKind: "news" }));
+  const all = [...webItems.slice(0, 3), ...newsItems.slice(0, 2)];
+  for (const r of [...webItems.slice(3), ...newsItems.slice(2)]) { if (all.length >= 5) break; all.push(r); }
   return all
-    .filter((r) => r && r.url && r.title)
-    .slice(0, 5)
     .map((r) => ({ title: String(r.title), link: String(r.url), guid: String(r.url),
       description: String(((r.contents && Array.isArray(r.contents.highlights) ? r.contents.highlights.join(" ") : "") || r.description || "")),
       pubDate: String(r._youcomKind === "web" ? (r.date || "") : (r.page_age || r.date || "")),
