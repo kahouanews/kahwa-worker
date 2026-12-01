@@ -4060,6 +4060,31 @@ function countryForms(c) {
   const ar = normCountryAr(c.ar), adj = normCountryAr(c.adj);
   return [ar, adj, adj + "ه"];
 }
+// Arabic country-name match: an optional attached prefix (و/ب/ف/ل/ك),
+// an optional definite article, and — after ل only — the article with
+// its alif elided ("للسنغال" = ل + السنغال, "للمنتخب"). The stored form
+// may itself carry ال ("السنغال") or not ("غينيا", "مصر"), so matching
+// runs on the stem (core) with the article optional: bare "غينيا",
+// "الغينيا" and "بالغينيا" are all Guinea. A name that itself starts
+// with a prefix letter ("ليبيا") is never stripped. Lookarounds are
+// Arabic-letter bounds (plain  is wrong for Arabic terms).
+function countryArRe(w) {
+  const core = String(w || "").replace(/^ال/, "");
+  return new RegExp(`(?<![\\u0600-\\u06FF])(?:[وبفك](?:ال)?|ل(?:ال|ل)?|(?:ال)?)${escapeRegExp(core)}(?![\\u0600-\\u06FF])`);
+}
+// Single-token equality with the same optional attached prefix/article,
+// including the article's alif elided after ل ("للمنتخب", "للسنغال").
+function tokEqCountry(w, f) {
+  if (w === f) return true;
+  const core = f.startsWith("ال") ? f.slice(2) : f;
+  if (/^[وبفلك]/.test(w)) {
+    const rest = w.slice(1);
+    if (rest === f || rest === "ال" + core) return true;
+    if (w[0] === "ل" && rest === "ل" + core) return true;
+  }
+  if (w === "ال" + core) return true;
+  return false;
+}
 // Countries named in the source story (title + description, EN or
 // AR). Returns a Set of Arabic country names. Two disambiguations:
 // "Guinea-Bissau" must not also count as "Guinea", and "South
@@ -4077,21 +4102,20 @@ function detectSourceCountries(item) {
     }
     if (!hit) {
       const forms = countryForms(c);
-      const re = (w) => new RegExp(`(?<![\\u0600-\\u06FF])${escapeRegExp(w)}(?![\\u0600-\\u06FF])`);
-      if (forms.some((f) => re(f).test(srcAr))) hit = true;
+      if (forms.some((f) => countryArRe(f).test(srcAr))) hit = true;
     }
     if (hit) found.add(c.ar);
   }
   if (found.has("غينيا بيساو")) {
     const enLeft = srcEn.replace(/guinea-bissau/g, "");
     const arLeft = srcAr.replace(/غينيا بيساو/g, "");
-    const guineaLeft = /\bguinea(?![-a-z])/.test(enLeft) || /(?<![\u0600-\u06FF])غينيا(?![\u0600-\u06FF])/.test(arLeft);
+    const guineaLeft = /\bguinea(?![-a-z])/.test(enLeft) || countryArRe("غينيا").test(arLeft);
     if (!guineaLeft) found.delete("غينيا");
   }
   if (found.has("جنوب السودان")) {
     const enLeft = srcEn.replace(/south sudan/g, "");
     const arLeft = srcAr.replace(/جنوب السودان/g, "");
-    const sudanLeft = /\bsudan(?![-a-z])/.test(enLeft) || /(?<![\u0600-\u06FF])السودان(?![\u0600-\u06FF])/.test(arLeft);
+    const sudanLeft = /\bsudan(?![-a-z])/.test(enLeft) || countryArRe("السودان").test(arLeft);
     if (!sudanLeft) found.delete("السودان");
   }
   return found;
@@ -4115,13 +4139,14 @@ function checkNationalTeamCountry(headline, body, item) {
   const words = text.split(/[^\u0600-\u06FF]+/).filter(Boolean);
   let bare = false;
   for (let i = 0; i + 1 < words.length; i++) {
-    if (words[i] !== "المنتخب" || words[i + 1] !== "الوطني") continue;
+    if (!tokEqCountry(words[i], "المنتخب") || !tokEqCountry(words[i + 1], "الوطني")) continue;
     const after = words.slice(i + 2, i + 5);
-    const named = NATIONAL_TEAM_COUNTRIES.some((c) => countryForms(c).some((f) => after.includes(f)));
+    const afterText = after.join(" ");
+    const named = NATIONAL_TEAM_COUNTRIES.some((c) => countryForms(c).some((f) => f.includes(" ") ? countryArRe(f).test(afterText) : after.some((t) => tokEqCountry(t, f))));
     if (!named) { bare = true; break; }
   }
   if (!bare) return { ok: true };
-  const namedAny = NATIONAL_TEAM_COUNTRIES.some((c) => countryForms(c).some((f) => words.includes(f)));
+  const namedAny = NATIONAL_TEAM_COUNTRIES.some((c) => countryForms(c).some((f) => f.includes(" ") ? countryArRe(f).test(text) : words.some((t) => tokEqCountry(t, f))));
   if (namedAny) return { ok: true };
   const src = detectSourceCountries(item);
   if (src.size === 1 && src.has("الجزائر")) return { ok: true };
@@ -4138,7 +4163,7 @@ function checkNationalTeamCountry(headline, body, item) {
 function checkWomensQualifier(headline, body, item) {
   if (!isWomensStory(item, headline, body)) return { ok: true };
   const text = (headline || "") + " " + (body || "");
-  if (/للسيدات|السيدات|النسائية|النسائي/.test(text)) return { ok: true };
+  if (/للسيدات|السيدات|النسائية|النسائي|النساء/.test(text)) return { ok: true };
   return { ok: false, bad: ["womens-qualifier"] };
 }
 
@@ -4154,8 +4179,8 @@ function checkWomensQualifier(headline, body, item) {
 // (re-pick, never repair): a repair preserves wording literally and
 // cannot restore a dropped label. Fail open when the source names
 // no youth label.
-const YOUTH_LABEL_SRC_RE = /مواليد\s*\d{4}|الناشئين|الناشئات|تحت\s*\d+|U\s?1[79]|U\s?2[013]/;
-const YOUTH_LABEL_DRAFT_RE = /مواليد\s*\d{4}|الناشئين|الناشئات|الشباب|تحت\s*\d+|U\s?1[79]|U\s?2[013]/;
+const YOUTH_LABEL_SRC_RE = /مواليد\s*\d{4}|الناشئين|الناشئات|تحت\s*\d+|U[\s-]?1[5-9]|U[\s-]?2[0-3]|Under[\s-]?1[5-9]|Under[\s-]?2[0-3]/i;
+const YOUTH_LABEL_DRAFT_RE = /مواليد\s*\d{4}|الناشئين|الناشئات|الشباب|تحت\s*\d+|U[\s-]?1[5-9]|U[\s-]?2[0-3]|Under[\s-]?1[5-9]|Under[\s-]?2[0-3]/i;
 function checkYouthLabel(headline, body, item) {
   const src = (item?.title || "") + "\n" + slotSourceText(item || {});
   if (!YOUTH_LABEL_SRC_RE.test(src)) return { ok: true };
@@ -4189,29 +4214,60 @@ function clauseGoalEvidence(clause) {
   if (GOAL_WORDS_EN.test(clause) || GOAL_WORDS_AR.test(clause)) return true;
   return false;
 }
+// Split text into clauses, remembering whether the separator before each
+// clause was an Arabic comma. A goalless segment that names no teams
+// ("تعادل الفريقان دون أهداف") refers to the pair named in the same
+// sentence just before the comma, so the gate scopes it to that pair
+// instead of failing open; a segment after a full stop never inherits.
+function splitClauses(text) {
+  const parts = String(text || "").split(/([.!؟؛،\n]+)/);
+  const out = [];
+  for (let i = 0; i < parts.length; i += 2) {
+    const s = parts[i].trim();
+    if (!s) continue;
+    out.push({ text: s, commaBefore: i > 0 && parts[i - 1].includes("،") });
+  }
+  return out;
+}
+// Pair-scoping for one clause: the pair it names, or — when it names no
+// teams and follows an Arabic comma — the pair of the clause just before
+// it in the same sentence. Tries each language in order.
+function clausePair(c, prev, langs) {
+  for (const lang of langs) {
+    const p = extractMatchTeams(c.text, lang);
+    if (p) return p;
+  }
+  if (c.commaBefore && prev) {
+    for (const lang of langs) {
+      const p = extractMatchTeams(prev.text, lang);
+      if (p) return p;
+    }
+  }
+  return null;
+}
 function checkGoallessContradiction(headline, body, item) {
   const text = (headline || "") + "\n" + (body || "");
-  const clauses = text.split(/[.!؟؛،\n]+/).map((s) => s.trim()).filter(Boolean);
+  const clauses = splitClauses(text);
   const src = (item?.title || "") + "\n" + slotSourceText(item || {});
-  const srcClauses = src.split(/[.!؟؛،\n]+/).map((s) => s.trim()).filter(Boolean);
+  const srcClauses = splitClauses(src);
   for (let ci = 0; ci < clauses.length; ci++) {
-    const cl = clauses[ci];
+    const cl = clauses[ci].text;
     if (!GOALLESS_RE.test(cl)) continue;
-    if (/الشوط الأول/.test(cl)) continue; // halftime state — exempt
-    const pair = extractMatchTeams(cl, "ar");
+    if (/الشوط ال[أا]?ول/.test(cl)) continue; // halftime state — exempt
+    const pair = clausePair(clauses[ci], clauses[ci - 1], ["ar"]);
     if (!pair) continue; // cannot scope the claim — fail open
     const key = pair[0] + "|" + pair[1];
     // (a) the same clause also reports a goal for the pair, or (b)
     // another clause of the composed text does, or (c) the source does.
-    const goalClauses = clauses.filter((_, i) => i !== ci);
     if (clauseGoalEvidence(cl.replace(GOALLESS_RE, ""))) return { ok: false, bad: ["goalless:" + key] };
-    for (const other of goalClauses) {
-      const op = extractMatchTeams(other, "ar");
-      if (op && op[0] + "|" + op[1] === key && clauseGoalEvidence(other)) return { ok: false, bad: ["goalless:" + key] };
+    for (let oi = 0; oi < clauses.length; oi++) {
+      if (oi === ci) continue;
+      const op = clausePair(clauses[oi], clauses[oi - 1], ["ar"]);
+      if (op && op[0] + "|" + op[1] === key && clauseGoalEvidence(clauses[oi].text)) return { ok: false, bad: ["goalless:" + key] };
     }
-    for (const scl of srcClauses) {
-      const sp = extractMatchTeams(scl, "en") || extractMatchTeams(scl, "ar");
-      if (sp && sp[0] + "|" + sp[1] === key && clauseGoalEvidence(scl)) return { ok: false, bad: ["goalless:" + key] };
+    for (let si = 0; si < srcClauses.length; si++) {
+      const sp = clausePair(srcClauses[si], srcClauses[si - 1], ["en", "ar"]);
+      if (sp && sp[0] + "|" + sp[1] === key && clauseGoalEvidence(srcClauses[si].text)) return { ok: false, bad: ["goalless:" + key] };
     }
   }
   return { ok: true };
