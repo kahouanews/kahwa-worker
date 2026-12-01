@@ -16,7 +16,7 @@ function config(env) {
   let channels,pending;
   try {channels=JSON.parse(env.ALLOWED_CHANNEL_IDS);pending=JSON.parse(env.PENDING_INTENTS||'[]');}catch {throw new HttpError(503);}
   need(Array.isArray(channels) && channels.length>0 && channels.length<=20 && new Set(channels).size===channels.length && channels.every(c=>typeof c==='string' && /^UC[A-Za-z0-9_-]{22}$/.test(c)),503);
-  need(Array.isArray(pending) && pending.length<=20 && new Set(pending.map(p=>p.channel)).size===pending.length && pending.every(p=>channels.includes(p.channel) && ['subscribe','unsubscribe'].includes(p.mode) && Number.isSafeInteger(p.until)),503);
+  need(Array.isArray(pending) && pending.length<=20 && pending.every(p=>p && typeof p==='object' && typeof p.channel==='string' && channels.includes(p.channel) && ['subscribe','unsubscribe'].includes(p.mode) && Number.isSafeInteger(p.until)) && new Set(pending.map(p=>p.channel)).size===pending.length,503);
   const secrets=[env.CALLBACK_TOKEN,env.HUB_SECRET,env.READ_TOKEN,env.ACK_TOKEN];
   need(secrets.every(secret) && new Set(secrets).size===4,503);
   const policy=env.UNSIGNED_POLICY||'reject'; need(['reject','quarantine'].includes(policy),503);
