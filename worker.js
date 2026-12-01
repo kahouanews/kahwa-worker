@@ -10274,9 +10274,28 @@ function firstOrgId(view, padded, orgs) {
   let best = null;
   for (const org of orgs) {
     for (const alias of org.aliases) {
-      const needle = padded ? " " + alias + " " : alias;
-      const idx = view.indexOf(needle);
-      if (idx >= 0 && (best === null || idx < best.idx)) best = { id: org.id, idx };
+      if (!padded) {
+        const idx = view.indexOf(alias);
+        if (idx >= 0 && (best === null || idx < best.idx)) best = { id: org.id, idx };
+        continue;
+      }
+      // w59-F02: a padded alias followed by punctuation (",", ":")
+      // is a match — the old needle (" " + alias + " ") required a
+      // literal trailing space, so "CAF," / "CAF:" never resolved.
+      // Accept when the char after the alias is non-alphanumeric
+      // (punctuation, space, or end of view); keep the earliest hit.
+      const needle = " " + alias;
+      let from = 0;
+      for (;;) {
+        const idx = view.indexOf(needle, from);
+        if (idx < 0) break;
+        const after = view[idx + needle.length];
+        if (after === undefined || !/[A-Za-z0-9]/.test(after)) {
+          if (best === null || idx < best.idx) best = { id: org.id, idx };
+          break;
+        }
+        from = idx + 1;
+      }
     }
   }
   return best ? best.id : null;
