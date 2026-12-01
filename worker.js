@@ -5714,9 +5714,22 @@ function causeEnMatches(word, stems) {
   }
   return false;
 }
-function parseNumToken(tok) {
-  if (/^\d+$/.test(tok)) return +tok;
-  const a = AR_WORD_NUMS[normTemporalAr(tok)];
+// w33-F01 (2nd half): AR_WORD_NUMS keys keep hamza ("أربعة", "أول",
+  // "أحد عشر") but parseNumToken looks the NORMALISED token up in it, so
+  // أ-keys never resolve. The table itself must keep its أ-keys — other
+  // callers (wordNumsIn, extractArDeductionNumber) look raw tokens up in
+  // it — so the normalised-key map is built here, once, for this lookup.
+  let _arWordNumsNorm = null;
+  function arWordNumsNorm() {
+    if (!_arWordNumsNorm) {
+      _arWordNumsNorm = new Map();
+      for (const [k, v] of Object.entries(AR_WORD_NUMS)) _arWordNumsNorm.set(normTemporalAr(k), v);
+    }
+    return _arWordNumsNorm;
+  }
+  function parseNumToken(tok) {
+    if (/^\d+$/.test(tok)) return +tok;
+    const a = arWordNumsNorm().get(normTemporalAr(tok));
   if (a !== undefined) return a;
   const e = EN_WORD_NUMS[String(tok).toLowerCase()];
   return e !== undefined ? e : null;
@@ -5739,8 +5752,11 @@ function extractStartedWithPlayers(srcText) {
   const t = normTemporalAr(s);
   const arAlt = [...minuteWordMap().keys()].sort((a, b) => b.length - a.length).join("|");
   const arRes = [
-    new RegExp(`بدا(?:ت|وا)?\\s+(?:\\S+\\s+){0,3}ب\\s+(?:فقط\\s+)?(\\d+|${arAlt})\\s+لاعب`),
-    new RegExp(`دخل(?:ت)?\\s+(?:\\S+\\s+){0,3}ب\\s+(?:فقط\\s+)?(\\d+|${arAlt})\\s+لاعب`),
+    // w33-F01 (1st half): real Arabic attaches the preposition — "بسبعة",
+    // "بـ7" (tatweel is stripped by normTemporalAr) — so the ب may not
+    // be followed by whitespace. ب\s* keeps the free-standing "ب 7" form.
+    new RegExp(`بدا(?:ت|وا)?\\s+(?:\\S+\\s+){0,3}ب\\s*(?:فقط\\s+)?(\\d+|${arAlt})\\s+لاعب`),
+    new RegExp(`دخل(?:ت)?\\s+(?:\\S+\\s+){0,3}ب\\s*(?:فقط\\s+)?(\\d+|${arAlt})\\s+لاعب`),
   ];
   for (const re of arRes) {
     const m = t.match(re);
