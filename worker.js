@@ -12695,7 +12695,12 @@ async function runBreaking(env, opts = {}) {
     const laneCount = lane === "major" ? budget.major
       : lane === "flex" ? budget.flex
       : budget.blocks[block];
-    await env.KAHWA_STATE.put(laneKey, String(laneCount + 1), { expirationTtl: KV_TTL_SEEN_S }).catch(() => {});
+    // w75-F01: a failed lane-count put is logged (mirroring
+    // breaking_event_record_fail below) instead of failing silently —
+    // the counter is the enforcement mechanism for the daily caps, and
+    // Hermes must see the gap. The post itself already happened; the
+    // log line is the observability, not a retry.
+    await env.KAHWA_STATE.put(laneKey, String(laneCount + 1), { expirationTtl: KV_TTL_SEEN_S }).catch(() => { log("breaking_lane_count_fail", { ...base, lane, lane_key: laneKey }); });
     // Per-event dedupe: record the posted event (cleaned title) so a
     // second outlet's wording of the same event is skipped on later
     // ticks. Real posts only — dry-run / preview record nothing.
