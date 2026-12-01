@@ -7801,6 +7801,19 @@ function hasNamedPerson(title) {
 // for undiacritised text (the F1 fixtures are unaffected).
 function stripDiacritics(s) { return String(s || "").replace(/[\u064B-\u0652\u0670]/g, ""); }
 
+// Word-boundary term match for the slot scorer (w46-F01): Latin signal
+// words must match as whole words — substring matching let "win" fire
+// inside "window", "ships" inside "championships", "how" inside "show"
+// (explainer penalty), and "NATO" inside "senator"/"Renato"/"Donato".
+// Arabic terms keep substring matching: affixation (the الـ prefix,
+// verb conjugations) requires it, and \\b is meaningless on Arabic script.
+function slotTermMatches(text, term) {
+  const w = term.toLowerCase();
+  if (!/[a-z]/.test(w)) return text.includes(w);
+  const esc = w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp("\\b" + esc + "\\b").test(text);
+}
+
 // "draw" is deliberately NOT a result verb: a live-blog title such as
 // "Nations League draw; Premier League news" would otherwise score
 // like a result. It only earns the small draw-event +10 below.
@@ -7808,7 +7821,7 @@ function scoreSlotItem(it) {
   const text = stripDiacritics(((it.title || "") + " " + (it.description || "")).toLowerCase());
   const title = (it.title || "").toLowerCase().trim();
   const desc = (it.description || "").toLowerCase().trim();
-  const has = (...terms) => terms.some((w) => text.includes(w.toLowerCase()));
+  const has = (...terms) => terms.some((w) => slotTermMatches(text, w));
   let score = 0; const reasons = [];
   const add = (n, why) => { score += n; reasons.push(why); };
   if (SLOT_SCORE_RE.test(text)) add(30, "score");
@@ -7845,7 +7858,7 @@ function hasConcreteFact(it) {
   const text = stripDiacritics(((it.title || "") + " " + (it.description || "")).toLowerCase());
   if (SLOT_DIGIT_RE.test(text)) return true;
   if (SLOT_SCORE_RE.test(text)) return true;
-  const has = (...terms) => terms.some((w) => text.includes(w.toLowerCase()));
+  const has = (...terms) => terms.some((w) => slotTermMatches(text, w));
   if (has(...SLOT_RESULT_VERBS) || has(...SLOT_ANNOUNCE_VERBS) || has(...SLOT_TRANSFER_VERBS) || has(...SLOT_ACCUSE_VERBS) || has(...SLOT_REPORT_VERBS) || has(...SLOT_EVENT_NOUNS) || has(...SLOT_NEWS_ENTITIES) || has(...SLOT_TECH_VERBS)) return true;
   if (has(...SLOT_KNOCKOUT_MARKERS) && has(...SLOT_TOP_COMPETITIONS)) return true;
   return false;
