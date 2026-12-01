@@ -12954,7 +12954,10 @@ function unparsedNumberIn(clause) {
 // outcome noun ("سجل في آخر سبع مباريات") is NOT a form claim.
 const FORM_OUTCOME_NOUNS = [
   { re: /فوزين|انتصارين|فوز|انتصار/, outcome: "wins" },
-  { re: /هزيمتين|خسارتين|هزيمة|خسارة/, outcome: "losses" },
+  // w72-F02: broken plurals هزائم/خسائر added — هزيمة/خسارة are not
+  // substrings of them (unlike the wins/draws plurals), so a stated
+  // losses count was invisible to the loop below.
+  { re: /هزيمتين|خسارتين|هزائم|خسائر|هزيمة|خسارة/, outcome: "losses" },
   { re: /تعادلين|تعادل/, outcome: "draws" },
 ];
 function extractFormClaims(headline, body) {
@@ -12982,12 +12985,42 @@ function extractFormClaims(headline, body) {
         out.push({ clause: cl, teamId, outcome, count: 0, window, location: name });
         continue;
       }
+      // w72-F02: collect every outcome noun first, then bound each
+      // outcome's count windows by its neighbouring outcome nouns and by
+      // the و conjunction joining them — a count cannot leak across
+      // outcomes in a mixed clause (the old whole-clause fallbacks
+      // attributed "تعادلين" to losses, and the old after-window stole
+      // "ثلاث" from the next outcome). Unparseable counts stay null,
+      // and verifyFormClaim fails them closed.
+      // before: only the tail after the last و can hold this outcome's
+      // count — anything before it belongs to an earlier phrase.
+      // after: cut at the first و that introduces the next outcome's
+      // count phrase (a parseable number) — but never at a و that is
+      // the first letter of a count word itself ("واحداً").
+      const cutAfterWaw = (s) => {
+        const re = / و(\S+)/g;
+        let m;
+        while ((m = re.exec(s)) !== null) {
+          if (liveGoalsCount(stripArPrefix(m[1])) !== null) return s.slice(0, m.index);
+        }
+        return s;
+      };
+      const found = [];
       for (const { re, outcome } of FORM_OUTCOME_NOUNS) {
         const m = noWindow.match(re);
         if (!m) continue;
-        const idx = noWindow.indexOf(m[0]);
-        const before = noWindow.slice(Math.max(0, idx - 24), idx);
-        const after = noWindow.slice(idx + m[0].length, idx + m[0].length + 24);
+        found.push({ outcome, text: m[0], idx: noWindow.indexOf(m[0]) });
+      }
+      found.sort((a, b) => a.idx - b.idx);
+      for (let fi = 0; fi < found.length; fi++) {
+        const { outcome, text, idx } = found[fi];
+        const prevEnd = fi > 0 ? found[fi - 1].idx + found[fi - 1].text.length : 0;
+        const nextStart = fi + 1 < found.length ? found[fi + 1].idx : noWindow.length;
+        const beforeRaw = noWindow.slice(Math.max(prevEnd, idx - 24), idx);
+        const wBefore = beforeRaw.lastIndexOf(" و");
+        const before = wBefore === -1 ? beforeRaw : beforeRaw.slice(wBefore + 2);
+        const afterRaw = noWindow.slice(idx + text.length, Math.min(nextStart, idx + text.length + 24));
+        const after = cutAfterWaw(afterRaw);
         let count = liveGoalsCount(before);
         if (count === null) count = liveGoalsCount(after);
         if (count === null) {
@@ -12996,13 +13029,15 @@ function extractFormClaims(headline, body) {
           // are not number words — handle both shapes here. Same for
           // the count words مرتين/مرة ("twice"/"once"), which appear
           // after the noun instead of inside it ("تعادل مرتين").
-          if (/(فوزين|انتصارين|هزيمتين|خسارتين|تعادلين)/.test(noWindow)) count = 2;
-          else if (/(?:^|\s)مرتين(?:\s|[،.!؟\n]|$)/.test(noWindow)) count = 2;
-          else if (/(?:^|\s)مرة(?:\s|[،.!؟\n]|$)/.test(noWindow)) count = 1;
+          // All fallbacks test only this outcome's bounded segment
+          // (before + noun + after), never the whole clause.
+          const seg = before + text + after;
+          if (/(فوزين|انتصارين|هزيمتين|خسارتين|تعادلين)/.test(seg)) count = 2;
+          else if (/(?:^|\s)مرتين(?:\s|[،.!؟\n]|$)/.test(after) || /(?:^|\s)مرتين(?:\s|[،.!؟\n]|$)/.test(before)) count = 2;
+          else if (/(?:^|\s)مرة(?:\s|[،.!؟\n]|$)/.test(after) || /(?:^|\s)مرة(?:\s|[،.!؟\n]|$)/.test(before)) count = 1;
           else if (/(?:^|\s)(واحداً|واحدا|واحد|واحدة|وحيداً|وحيدا|وحيد|وحيدة)(?:\s|[،.!؟\n]|$)/.test(after) || /(?:^|\s)(واحداً|واحدا|واحد|واحدة|وحيداً|وحيدا|وحيد|وحيدة)(?:\s|[،.!؟\n]|$)/.test(before)) count = 1;
         }
         out.push({ clause: cl, teamId, outcome, count, window, location: name });
-        break;
       }
     }
   }
