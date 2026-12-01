@@ -7537,18 +7537,24 @@ async function shapelessDryRunProbe(env, page) {
   try {
     const r = await fetchWithTimeout("https://shapelessai.com/api/posts", {
       method: "POST", headers: A,
-      body: JSON.stringify({ connectionId: conn, postText: "[TEST — Kahwa] dry-run probe (2027, deleted immediately)", scheduledAt: LEG_PROBE_DATE_ISO }),
+      body: JSON.stringify({ connectionId: conn, postText: "[TEST — Kahwa] dry-run probe (2027, deleted immediately)", scheduledAt: LEG_PROBE_DATE_ISO, visibility: "draft" }),
     });
     const d = await r.json().catch(() => ({}));
     if (!r.ok || !d?.id) {
       log("shapeless_probe_failed", { leg: "shapeless", status: r.status, code: "no_post_id" });
       return;
     }
+    // Marker on create, not on delete (w44-F01): a failed DELETE used
+    // to leave the orphan AND guarantee a re-probe (the marker was
+    // written only on x.ok), so orphans accumulated one per slot. The
+    // orphan is now logged with its id instead; the marker stops the
+    // re-probe loop.
+    await env.KAHWA_STATE.put(SHAPELESS_PROBE_MARKER, "1", { expirationTtl: 7 * 24 * 3600 }).catch(() => {});
     const g = await fetchWithTimeout("https://shapelessai.com/api/posts/" + encodeURIComponent(d.id), { headers: AH });
     const gd = await g.json().catch(() => ({}));
     const x = await fetchWithTimeout("https://shapelessai.com/api/posts/" + encodeURIComponent(d.id), { method: "DELETE", headers: AH });
     log("shapeless_probe", { leg: "shapeless", postId: String(d.id), readBack: g.status, readStatus: (gd?.post?.status || gd?.status || ""), deleted: x.ok, deleteStatus: x.status });
-    if (x.ok) await env.KAHWA_STATE.put(SHAPELESS_PROBE_MARKER, "1", { expirationTtl: 7 * 24 * 3600 }).catch(() => {});
+    if (!x.ok) log("shapeless_probe_orphan", { leg: "shapeless", postId: String(d.id), deleteStatus: x.status });
   } catch (e) {
     log("shapeless_probe_failed", { leg: "shapeless", code: "network", detail: String(e?.name || e).slice(0, 80) });
   }
@@ -7576,11 +7582,14 @@ async function hermosoDryRunProbe(env, page) {
       log("hermoso_probe_failed", { leg: "hermoso", status: r.status, code: "no_post_id" });
       return;
     }
+    // Marker on create, not on delete (w44-F01) — same orphan-loop
+    // shape as the Shapeless probe above.
+    await env.KAHWA_STATE.put(HERMOSO_PROBE_MARKER, "1", { expirationTtl: 30 * 24 * 3600 }).catch(() => {});
     const g = await fetchWithTimeout("https://app.hermoso.ai/v1/posts/" + encodeURIComponent(d.id), { headers: AH });
     const gd = await g.json().catch(() => ({}));
     const x = await fetchWithTimeout("https://app.hermoso.ai/v1/posts/" + encodeURIComponent(d.id), { method: "DELETE", headers: AH });
     log("hermoso_probe", { leg: "hermoso", postId: String(d.id), readBack: g.status, readStatus: (gd?.status || ""), deleted: x.ok, deleteStatus: x.status });
-    if (x.ok) await env.KAHWA_STATE.put(HERMOSO_PROBE_MARKER, "1", { expirationTtl: 30 * 24 * 3600 }).catch(() => {});
+    if (!x.ok) log("hermoso_probe_orphan", { leg: "hermoso", postId: String(d.id), deleteStatus: x.status });
   } catch (e) {
     log("hermoso_probe_failed", { leg: "hermoso", code: "network", detail: String(e?.name || e).slice(0, 80) });
   }
