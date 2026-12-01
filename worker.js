@@ -5683,6 +5683,7 @@ async function slotLadder(env, page, date, picked, seen, base, attempt, extraMat
         retryFailedThisPick = true;
         log("slot_result_retry_fail", { ...base, pick: p + 1, reason: g2.reason, source: g.rc.facts.source, leg: "main" });
       } else {
+        retryFailedThisPick = true;
         log("slot_result_retry_fail", { ...base, pick: p + 1, reason: g.rc.reason, source: g.rc.facts.source, leg: "main" });
       }
     }
@@ -5708,26 +5709,29 @@ async function slotLadder(env, page, date, picked, seen, base, attempt, extraMat
         let rMatchDup = rfs.rMatchDup;
         let rLiveFailed = rfs.rLiveFailed;
         let rLiveReason = rfs.rLiveReason;
+        let rRetryFailed = false;
         if (rg.failedAt === "rc" && resultRetryEligible(rg.rc) && !resultRetryUsed && Date.now() < deadline) {
           resultRetryUsed = true;
           log("slot_result_retry", { ...base, pick: p + 1, reason: rg.rc.reason, source: rg.rc.facts.source, leg: "repair" });
           const retryText2 = await callLLM(env, cur, { systemPrompt: LLM_SLOT_PROMPT + "\n\n" + resultFactsBlock(rg.rc.facts), arabicOnly: true, returnBest: true });
           if (retryText2) {
-            const rg2 = await runSlotPickChain(env, cur, base, p + 1, retryText2, false, { matchKeySet, rejectedMatchKeys });
+            const rg2 = await runSlotPickChain(env, cur, base, p + 1, retryText2, true, { matchKeySet, rejectedMatchKeys });
             if (rg2.ok) {
               return { ok: true, picked: cur, seen: curSeen, message: buildMessage("sports", rg2.headline, rg2.body, cur.sourceName), llmText: retryText2, matchKey: rg2.matchKey || cur.matchKey || null, newerItems: ladNewer };
             }
             rfs = repairFailState(rg2, base, p + 1);
             rdiag = rfs.rdiag; rFactFailed = rfs.rFactFailed; rMatchDup = rfs.rMatchDup; rLiveFailed = rfs.rLiveFailed; rLiveReason = rfs.rLiveReason;
+            rRetryFailed = true;
             log("slot_result_retry_fail", { ...base, pick: p + 1, reason: rg2.reason, source: rg.rc.facts.source, leg: "repair" });
           } else {
+            rRetryFailed = true;
             log("slot_result_retry_fail", { ...base, pick: p + 1, reason: rg.rc.reason, source: rg.rc.facts.source, leg: "repair" });
           }
         }
-        const rgrade = rFactFailed ? "C" : gradeSlotDiag(rdiag);
+        const rgrade = (rFactFailed || rRetryFailed) ? "C" : gradeSlotDiag(rdiag);
         const rreason = rMatchDup ? "match-dup" : rLiveFailed ? rLiveReason : rFactFailed ? "fact-check" : rdiag.reason;
         const rratio = Math.max(rdiag.headlineRatio || 0, rdiag.bodyRatio || 0);
-        if (rratio > best.ratio) best = { grade: rgrade, ratio: rratio, leg: rep.leg, reason: rreason };
+        if (!best || rratio > best.ratio) best = { grade: rgrade, ratio: rratio, leg: rep.leg, reason: rreason };
         log("slot_grade", { ...base, pick: p + 1, grade: rgrade, reason: rreason, ratio: +rratio.toFixed(2), repaired: true });
       }
     }
