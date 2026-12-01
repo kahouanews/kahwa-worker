@@ -1281,7 +1281,9 @@ const quotaStatus = (env, kind, prefix = "q24:", max = QUOTA_MAX) => quotaDO(env
 // seeded back into it (op seed) and the KV key is deleted.
 async function quotaKV(env, op, kind, prefix, max, ts) {
   const k = "qfb:" + prefix + kind, now = Date.now();
-  let a = []; try { a = JSON.parse((await env.STATE.get(k)) || "[]"); } catch {}
+  let a = []; let corrupt = false;
+  try { a = JSON.parse((await env.STATE.get(k)) || "[]"); if (!Array.isArray(a)) corrupt = true; } catch { corrupt = true; }
+  if (corrupt) return { kind, max, count: max, left: 0, fallback: "kv", ok: false, why: "corrupt_fallback" }; // fail closed: never silently forget up to 24 h of quota history; the corrupt value is left in place for a manual repair (quotaReserve logs the skip)
   a = a.filter((t) => now - t < QUOTA_WIN).sort((x, y) => x - y);
   const out = (o) => ({ kind, max, count: a.length, left: Math.max(0, max - a.length), fallback: "kv", ...o });
   if (op === "reserve") { if (a.length >= max) return out({ ok: false }); let t = now; while (a.includes(t)) t++; a.push(t);
