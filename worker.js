@@ -6274,12 +6274,45 @@ function templateText(item) {
 // the signature for that future exclusive path.
 function buildMessage(category, headline, body, sourceName) {
   const meta = CATEGORY_META[category];
+  // w37-F02 (round-3 w06): safe truncation — cut at the last whitespace,
+  // never inside a scoreline (\d+[-–]\d+), never splitting a surrogate
+  // pair; the result is at most maxLen chars and ends with "…" when cut.
+  const cutSafe = (s, maxLen) => {
+    if (s.length <= maxLen) return s;
+    let end = Math.max(0, maxLen - 1); // reserve one char for "…"
+    // Never split a surrogate pair: cutting after a high surrogate
+    // would leave a lone half behind.
+    if (end > 0 && end < s.length) {
+      const c = s.charCodeAt(end - 1);
+      if (c >= 0xd800 && c <= 0xdbff) end -= 1;
+    }
+    // Never cut inside a scoreline: back off to before the score so a
+    // published post never reads "3…" instead of "3-1".
+    for (const m of s.matchAll(/\d+[-–]\d+/g)) {
+      if (m.index < end && end < m.index + m[0].length) { end = m.index; break; }
+    }
+    // Cut at the last whitespace at or before the cut point.
+    let ws = -1;
+    for (let i = end - 1; i >= 0; i--) { if (/\s/.test(s[i])) { ws = i; break; } }
+    if (ws > 0) end = ws;
+    return s.slice(0, end).trimEnd() + "…";
+  };
+  let cutBody = body;
+  let cutHead = headline;
   let msg = `${meta.emoji} ${headline}\n\n${body}\n\n${meta.hashtag}`;
   if (msg.length > MAX_POST_CHARS) {
-    // Trim the body first; headline stays intact.
+    // Trim the body first; headline stays intact when it fits.
     const over = msg.length - MAX_POST_CHARS;
-    const cutBody = body.slice(0, Math.max(0, body.length - over - 1)).trimEnd() + "…";
+    cutBody = cutSafe(body, Math.max(1, body.length - over - 1));
     msg = `${meta.emoji} ${headline}\n\n${cutBody}\n\n${meta.hashtag}`;
+  }
+  if (msg.length > MAX_POST_CHARS) {
+    // The headline alone is over the cap: trim it the same safe way
+    // (the old code never trimmed the headline, so a 590-char headline
+    // posted at 607 chars).
+    const fixed = meta.emoji.length + 1 + 2 + cutBody.length + 2 + meta.hashtag.length;
+    cutHead = cutSafe(headline, Math.max(1, MAX_POST_CHARS - fixed));
+    msg = `${meta.emoji} ${cutHead}\n\n${cutBody}\n\n${meta.hashtag}`;
   }
   return msg;
 }
