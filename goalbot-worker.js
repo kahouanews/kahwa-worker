@@ -126,9 +126,10 @@ function translitName(q) {
     let o = "", i = 0;
     if (INIT[w[0]] && !/^(ou|oo|ee|ea|ie|ei|ai|au|eu|ay)/.test(w)) { o = INIT[w[0]]; i = 1; } else if (/^(ou|au|eu)/.test(w)) { o = w[0] === "e" ? "يو" : w[0] === "o" ? "أو" : "أو"; i = 2; }
     while (i < w.length) {
+      const m = R.find(([k]) => w.startsWith(k, i)); if (m) { o += m[1]; i += m[0].length; continue; } // table first: "ch"/"cz"/"cs"/"ck" must fire before the bare-"c" branch below
       if (w[i] === "c") { o += /[eiy]/.test(w[i + 1] || "") ? "س" : "ك"; i++; continue; }
       if (w[i] === w[i - 1] && !/[aeiou]/.test(w[i])) { i++; continue; } // double consonant
-      const m = R.find(([k]) => w.startsWith(k, i)); if (m) { o += m[1]; i += m[0].length; } else i++;
+      i++;
     }
     return o.replace(/(.)\1+/g, "$1");
   }).join(" ");
