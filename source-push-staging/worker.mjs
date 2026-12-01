@@ -72,7 +72,7 @@ export async function handle(req,env) {
     if(url.pathname==='/v1/ack') {
       need(req.method==='POST',405);need(!url.search,400);
       need(await equal(req.headers.get('authorization')||'','Bearer '+env.ACK_TOKEN),401);
-      need(req.headers.get('content-type')==='application/json',415);
+      need((req.headers.get('content-type')||'').split(';')[0].trim().toLowerCase()==='application/json',415);
       let value;try {value=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(await body(req,256)));}catch(e){if(e instanceof HttpError)throw e;throw new HttpError(400);}
       need(value && Object.keys(value).length===1 && typeof value.id==='string' && /^[a-f0-9]{64}$/.test(value.id),400);
       need(await store.ack(value.id),404);return response({receipt_acked:true,publication_authorized:false});
