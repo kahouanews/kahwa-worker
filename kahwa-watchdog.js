@@ -104,7 +104,7 @@ async function checkPublishers(env, ctx) {
   let F = evalHealth(h, now);
   if (Object.keys(F).length) { // retry once before reacting: a transient probe error (Meta answers a stray 190 now and then) must not raise an alarm
     await new Promise((res) => setTimeout(res, ctx.retryWait ?? 8000));
-    try { h2 = await readHealth(env); const F2 = evalHealth(h2, now); for (const k of Object.keys(F)) if (!F2[k]) delete F[k]; ctx.retried = true; } catch { F = {}; ctx.retried = "failed"; }
+    try { h2 = await readHealth(env); const F2 = evalHealth(h2, now); for (const k of Object.keys(F)) if (!F2[k]) delete F[k]; ctx.retried = true; } catch (e) { ctx.retried = "failed"; I.goalbot_unreachable = { msg: "kahwa-goalbot /health retry failed: " + String(e).slice(0, 120), human: false, grace: 2 }; } // fail closed: keep the first read's issues
   }
   ctx.health = h2 || h;
   { // KV guard v2 (2026-10-28, user «مصيري جدا»): account-wide KV estimate = goalbot self-count + this watchdog's ops (reported every tick)
