@@ -136,8 +136,15 @@ VOHO_TEST_ENABLED = "true"
 # (SHAPELESS_CONN_BY_PAGE / HERMOSO_PAGE_BY_PAGE); env vars of
 # the same names override if an operator adds them later (which
 # needs a binding freed first).
+# HERMOSO_TEST_ENABLED REMOVED 1 Dec 2026 to free a var slot for
+# SPORTS_POST_ENABLED (PR #143: the worker is at the 64-var Free
+# cap, 39 plain + 25 secrets — Cloudflare rejects a 65th var,
+# error 10055). Behaviour-neutral: live value was "false" and
+# worker.js defaults the flag to "false" when unset
+# (testFlag checks + L8201), so the Hermoso leg stays
+# test-first-off exactly as before. Re-adding the flag needs a
+# binding freed first.
 SHAPELESS_TEST_ENABLED = "false"
-HERMOSO_TEST_ENABLED = "false"
 # VOHO_API_BASE is the real base URL recorded by the live test
 # 2026-11-11. Channel IDs
 # are vars (public IDs, not secrets) — only Haya has one so far. Buffer channel
