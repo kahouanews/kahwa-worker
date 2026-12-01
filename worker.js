@@ -1625,16 +1625,20 @@ async function loadModelOverrides(env) {
   } catch { return {}; }
 }
 
+let BREAKERS_LOAD_OK = true; // set false when the breaker read fails; saveBreakers then refuses to overwrite live state with a map rebuilt from {};
 async function loadBreakers(env) {
   if (!env.KAHWA_STATE) return {};
+  BREAKERS_LOAD_OK = true;
+  let raw = null;
   try {
-    const raw = await env.KAHWA_STATE.get(LLM_BREAKERS_KEY).catch(() => null);
-    return raw ? JSON.parse(raw) : {};
-  } catch { return {}; }
+    raw = await env.KAHWA_STATE.get(LLM_BREAKERS_KEY);
+  } catch { BREAKERS_LOAD_OK = false; return {}; }
+  try { return raw ? JSON.parse(raw) : {}; } catch { BREAKERS_LOAD_OK = false; return {}; } // a corrupt value is not an empty breaker set
 }
 
 async function saveBreakers(env, map) {
   if (!env.KAHWA_STATE) return;
+  if (!BREAKERS_LOAD_OK) { log("llm_breakers_save_skip", { reason: "load failed, refusing to overwrite" }); return; } // the map was rebuilt from {}: writing it wipes every open breaker
   try { await env.KAHWA_STATE.put(LLM_BREAKERS_KEY, JSON.stringify(map)); } catch { /* breaker state is best-effort; the chain works without it */ }
 }
 
@@ -1644,26 +1648,42 @@ function nextMidnightUtcMs(nowMs) {
 }
 
 function nextMidnightPacificMs(nowMs) {
-  // Midnight Pacific = 07:00 UTC (PDT) / 08:00 UTC (PST). 08:00 UTC
-  // is at most 1 h late — safe: the breaker simply opens a little long.
+  // Midnight Pacific = 07:00 UTC (PDT) / 08:00 UTC (PST). Deriving the
+  // Pacific date from the UTC date overshoots by a day 00:00–08:00 UTC,
+  // when the Pacific date is still yesterday — resetAt then landed up
+  // to 25 h late, so a daily-exhausted Gemini leg stayed breaker-open
+  // a full extra day. Ask Intl for the Pacific calendar date, then take
+  // the first 07:00/08:00 UTC instant after now whose Pacific date has
+  // rolled over — exactly one of the two is a true midnight, in PST and
+  // PDT and across both DST transitions (verified hourly, 2025–2027).
+  const dayFmt = new Intl.DateTimeFormat("en-CA", { timeZone: "America/Los_Angeles", year: "numeric", month: "2-digit", day: "2-digit" });
+  const today = dayFmt.format(new Date(nowMs));
   const d = new Date(nowMs);
-  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1, 8, 0, 0);
+  const base = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
+  for (let day = 0; day <= 2; day++) {
+    for (const h of [7, 8]) {
+      const t = base + day * 86400000 + h * 3600000;
+      if (t > nowMs && dayFmt.format(new Date(t)) !== today) return t;
+    }
+  }
+  return base + 3 * 86400000 + 8 * 3600000; // unreachable: a midnight falls within 2 days
 }
 
 function parseRetryAfter(v) {
   if (!v) return 0;
   const n = parseInt(String(v).trim(), 10);
-  return Number.isFinite(n) && n > 0 ? n : 0;
+  if (Number.isFinite(n) && n > 0) return n;
+  const t = Date.parse(String(v)); // HTTP-date form ("Wed, 21 Oct 2026 07:28:00 GMT") parsed to NaN and fell back to the flat window
+  return Number.isFinite(t) && t > Date.now() ? (t - Date.now()) / 1000 : 0;
 }
 
 // Go duration strings ("2m59.56s", "1h2m", "500ms") → ms, or 0.
 function parseGoDurationMs(v) {
   if (!v) return 0;
-  const m = String(v).trim().match(/^(?:(\d+)h)?(?:(\d+)m)?([\d.]+)s$/);
-  if (!m) return 0;
-  const h = parseInt(m[1] || "0", 10), min = parseInt(m[2] || "0", 10), s = parseFloat(m[3] || "0");
-  const ms = (h * 3600 + min * 60 + s) * 1000;
-  return Number.isFinite(ms) && ms > 0 ? ms : 0;
+  const m = String(v).trim().match(/^(?:(\d+)h)?(?:(\d+)m(?!s))?(?:([\d.]+)(ms|s))?$/); // "1h2m" and "500ms" both parsed to 0 and fell back to the flat 15-min window
+  if (!m || (!m[1] && !m[2] && !m[3])) return 0;
+  const tail = parseFloat(m[3] || "0") * (m[4] === "ms" ? 1 : 1000);
+  return parseInt(m[1] || "0", 10) * 3600000 + parseInt(m[2] || "0", 10) * 60000 + tail;
 }
 
 // Walk the ordered legs top→bottom and return the first usable
@@ -1684,7 +1704,9 @@ async function callLLM(env, item, opts = {}) {
   const t0 = Date.now();
   let dirty = false;
   const startId = (env.LLM_START_LEG || "").toLowerCase();
-  const startIdx = startId ? Math.max(0, legs.findIndex((l) => l.id === startId)) : 0;
+  const found = startId ? legs.findIndex((l) => l.id === startId) : 0;
+  if (startId && found < 0) log("llm_start_leg_unknown", { name: startId }); // a misspelled id silently started the walk at the top
+  const startIdx = Math.max(0, found);
   // F2 (2026-11-21): best quality-failed draft (highest arabicRatio among
   // legs that returned usable text below the 0.7 ratio). callLLM's
   // arabicOnly acceptance discards weak drafts, so without this the
@@ -1760,6 +1782,7 @@ async function callLLM(env, item, opts = {}) {
       continue;
     }
     // Failure: record it, open the breaker per the rule, move on.
+    if (res.invalidText) { log("llm_fail", { leg: leg.id, status: res.status, reason: "invalid text", counted: false }); continue; } // F2: only transport/HTTP/5xx failures count — a 200 with unusable text is a quality failure, and three of them used to open a 15-min breaker
     const prev = breakers[leg.id] || { failures: 0, openUntil: 0 };
     const failures = prev.failures + 1;
     let openUntil = 0;
