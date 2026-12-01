@@ -6103,7 +6103,13 @@ async function loadSchedBreakers(env) {
   if (!env.KAHWA_STATE) return {};
   try {
     const raw = await env.KAHWA_STATE.get(SCHED_BREAKERS_KEY).catch(() => null);
-    return raw ? JSON.parse(raw) : {};
+    const parsed = raw ? JSON.parse(raw) : {};
+    // Guard (w39-F01): a hand-written KV value may parse to null, a
+    // scalar, or an array — none of those is a breaker map, and the
+    // dispatcher both indexes into the map (throws on null) and
+    // assigns into it (throws on scalars in strict mode). Only a
+    // plain object is a usable map; anything else is an empty map.
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
   } catch { return {}; }
 }
 
@@ -6149,6 +6155,7 @@ async function publishViaScheduler(env, page, category, message, storyHash, medi
   const t0 = Date.now();
   const dueAtMs = Date.now() + 5 * 60 * 1000;
   let dirty = false;
+  let attempted = 0; // legs that actually ran (past the missing-binding skip) — w40-F03
 
   for (const leg of orderedLegs) {
     if (Date.now() - t0 > SCHED_CHAIN_BUDGET_MS) {
@@ -6225,7 +6232,7 @@ async function publishViaScheduler(env, page, category, message, storyHash, medi
       continue;
     }
 
-    let res;
+    let res = null;
     try {
       if (leg.kind === "graph") res = await postToFacebook(env, category, message);
       else if (leg.kind === "buffer") res = await callBuffer(env, page, message, dueAtMs);
@@ -6240,6 +6247,15 @@ async function publishViaScheduler(env, page, category, message, storyHash, medi
       res = { ok: false, status: 0 };
       log("sched_error", { leg: leg.id, reason: String(e?.name || e).slice(0, 80) });
     }
+    // w40-F01: a leg kind with no dispatch arm leaves res null — log
+    // and skip it instead of throwing on `res.ok` outside the try,
+    // which used to abort the whole chain with no leg tried. (No leg
+    // kind schedulerLegs() emits today is unhandled; this is defence
+    // for a future leg added to the table without a dispatcher arm.)
+    if (!res) {
+      log("sched_skip", { leg: leg.id, reason: "unhandled kind " + leg.kind });
+      continue;
+    }
     if (res.ok) {
       if (breakers[leg.id]) { delete breakers[leg.id]; dirty = true; }
       if (dirty) await saveSchedBreakers(env, breakers);
@@ -6247,11 +6263,20 @@ async function publishViaScheduler(env, page, category, message, storyHash, medi
       return { ok: true, postId: res.postId || null, leg: leg.id };
     }
     // Error 368: global pause — try NO other leg.
-    if (res.isBlock) return { ok: false, isBlock: true, code: res.code, detail: res.detail };
+    // Q-004 P2-8: save accumulated breaker state first — the old
+    // one-line return discarded failures recorded earlier in this
+    // chain (the next tick then retried legs that had just failed).
+    if (res.isBlock) {
+      if (dirty) await saveSchedBreakers(env, breakers);
+      return { ok: false, isBlock: true, code: res.code, detail: res.detail };
+    }
     if (res.code === "missing_page_binding") {
       log("sched_skip", { leg: leg.id, reason: "missing page binding" });
       continue;
     }
+    // Past this point the leg genuinely ran (a missing page binding is
+    // a post-dispatch skip, not an attempt — w40-F03).
+    attempted++;
     // Queue full: skip this leg for THIS post only — do not OPEN
     // the breaker, do not count a failure (it drains as posts publish).
     if (res.queueFull) {
@@ -6277,7 +6302,10 @@ async function publishViaScheduler(env, page, category, message, storyHash, medi
     log("sched_fail", { leg: leg.id, status: res.status || 0, failures, openUntil });
   }
   if (dirty) await saveSchedBreakers(env, breakers);
-  return { ok: false, reason: "all scheduler legs failed or skipped" };
+  // w40-F03: tell "nothing was configured / every leg skipped" apart
+  // from "every attempted leg failed" — the old single reason made a
+  // misconfiguration indistinguishable from a total outage.
+  return { ok: false, reason: attempted === 0 ? "all scheduler legs skipped (config)" : "all scheduler legs failed" };
 }
 
 // Buffer Free (rank 1): GraphQL, single endpoint, always POST,
