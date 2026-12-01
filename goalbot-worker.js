@@ -344,7 +344,7 @@ function parseScore(text) {
   if (!m) return null;
   const before = text.slice(0, m.index).trimEnd();
   const cut = Math.max(before.lastIndexOf(". "), before.lastIndexOf("— "));
-  const home = before.slice(cut + 2).trim();
+  const home = cut < 0 ? before.trim() : before.slice(cut + 2).trim(); // 2026-11-27 (F-wave P2-N): both -1 (text begins directly with the home team) used to slice(1) and eat the first character ("Barcelona" -> "arcelona")
   let after = text.slice(m.index + m[0].length).trimStart();
   const dot = after.indexOf(". ");
   if (dot < 0) return null;
