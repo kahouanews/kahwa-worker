@@ -2622,7 +2622,7 @@ async function kickoffTick(env, dry = false) { // poll today's popular matches, 
       const gate = koGatePass(e, e.lgName);
       if (gate) { out.push({ ...base, skip: gate }); continue; }
       if (!dry && (env.ENABLED !== "true" || !env.MAKE_WEBHOOK)) { out.push({ ...base, skip: "disabled" }); continue; } // state already claimed "in": no stale KO when publishing is re-enabled
-      const top = isTopMatch(e.home, e.away), arab = CX_ARAB_NT.test(e.home) || CX_ARAB_NT.test(e.away);
+      const top = isTopMatch(e.home, e.away); // (dead `arab` CX_ARAB_NT check removed: computed but never read in this function)
       CAP_TIER = top ? "B" : "C"; // TOP kickoff = tier B, like run__0 (FB_CAP-2); others tier C (DAILY_CAP)
       try { if (!dry && !(await dayCap(env, top))) { out.push({ ...base, skip: "cap" }); continue; } } finally { CAP_TIER = ""; }
       let ar = koCaption(e, L.ar);
