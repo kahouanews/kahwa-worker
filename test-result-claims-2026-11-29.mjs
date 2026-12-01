@@ -13,6 +13,7 @@ import {
   checkResultClaims, extractFormClaims, extractManagerClaims,
   stripResultClaims, espnTeamKey, ESPN_TEAM_IDS, gradeSlotDiag,
   arToLatinTeamMap, resultFactsBlock, resultRetryEligible,
+  checkClaimVsFixtures, espnFixturesVs, unparsedNumberIn,
 } from "./worker.js";
 
 let pass = 0, fail = 0;
@@ -440,6 +441,18 @@ const N1_B = "انضم المهاجم النرويجي يورغن ستراند �
   resetCfg();
   const r = await gate("", "فاز مانشستر سيتي على ليفربول بثلاثة أهداف وربع.");
   check("v2 unparsed claim carries score facts (TQ3)", r.ok === false && r.reason === "unparsed_result_claim" && r.facts && r.facts.kind === "score" && r.facts.score_for === 3 && resultRetryEligible(r) === true, JSON.stringify(r));
+}
+
+
+// ---------- w72-F03: number-less dual/singular windows ----------
+{
+  const H = "مانشستر سيتي يواصل التألق";
+  const oc = (cs) => JSON.stringify(cs.map((f) => [f.outcome, f.count, f.window]));
+  check("w72-F03 dual window is wins 2/2", oc(extractFormClaims(H, "فاز مانشستر سيتي في آخر مباراتين")) === JSON.stringify([["wins", 2, 2]]), oc(extractFormClaims(H, "فاز مانشستر سيتي في آخر مباراتين")));
+  check("w72-F03 singular window is wins 1/1", oc(extractFormClaims(H, "فاز مانشستر سيتي في آخر مباراة")) === JSON.stringify([["wins", 1, 1]]), oc(extractFormClaims(H, "فاز مانشستر سيتي في آخر مباراة")));
+  check("w72-F03 'آخر المباراة' is not a window", oc(extractFormClaims(H, "سجل مانشستر سيتي هدفاً في آخر المباراة")) === JSON.stringify([]), oc(extractFormClaims(H, "سجل مانشستر سيتي هدفاً في آخر المباراة")));
+  check("w72-F03 numeral window still works", oc(extractFormClaims(H, "حقق مانشستر سيتي ثلاثة انتصارات في آخر سبع مباريات")) === JSON.stringify([["wins", 3, 7]]), oc(extractFormClaims(H, "حقق مانشستر سيتي ثلاثة انتصارات في آخر سبع مباريات")));
+  check("w72-F03 no win verb, no claim invented", oc(extractFormClaims(H, "لم يفز مانشستر سيتي في آخر مباراتين")) === JSON.stringify([]), oc(extractFormClaims(H, "لم يفز مانشستر سيتي في آخر مباراتين")));
 }
 
 restoreFetch();
