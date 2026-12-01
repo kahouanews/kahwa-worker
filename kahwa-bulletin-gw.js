@@ -352,7 +352,7 @@ async function postItem(env, b) { // {date:key, kind: reel|video|image|album, vi
             o = o || {};
             res = { ...res, tried: r.tried, via: o.via, provider: o.provider, as: "video", goal: o };
             if (o.dup) res.via = o.via || "buffer";
-            if (o.via === "dup_block") ambiguous = "goal dup_block (same video already claimed in goalbot)";
+            if (o.via === "dup" || o.via === "dup_block") ambiguous = "goal dup (same video already published/claimed in goalbot)"; // wk-bulletin-gw-F01: a dup from goalbot means the video already went out — report assumed/200 and record posted:, like the album path; never 502 + claimDel
             if (ambiguous) { res.via = "assumed"; res.why = ambiguous; } // the request reached goalbot; it may have published -> never post again
           }
         }
