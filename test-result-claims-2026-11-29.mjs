@@ -531,6 +531,27 @@ const N1_B = "انضم المهاجم النرويجي يورغن ستراند �
   check("w72-F01 prefixed round name stays null", unparsedNumberIn("فاز مانشستر سيتي على ليفربول وتأهل لنصف النهائي") === null, JSON.stringify(unparsedNumberIn("فاز مانشستر سيتي على ليفربول وتأهل لنصف النهائي")));
 }
 
+
+// ---------- w72-F02: one clause, two outcomes — both are verified ----------
+{
+  const H = "مانشستر سيتي يواصل التألق";
+  const oc = (cs) => JSON.stringify(cs.map((f) => [f.outcome, f.count, f.window]));
+  const mixed = extractFormClaims(H, "حقق مانشستر سيتي ثلاثة انتصارات وهزيمتين في آخر سبع مباريات");
+  check("w72-F02 mixed W3/L2 yields both claims", mixed.length === 2 && mixed[0].teamId === "مانشستر سيتي" && oc(mixed) === JSON.stringify([["wins", 3, 7], ["losses", 2, 7]]), oc(mixed));
+  const three = extractFormClaims(H, "حقق مانشستر سيتي انتصارين وتعادلين وثلاث هزائم في آخر سبع مباريات");
+  check("w72-F02 three outcomes W2/D2/L3", oc(three) === JSON.stringify([["wins", 2, 7], ["draws", 2, 7], ["losses", 3, 7]]), oc(three));
+  const postposed = extractFormClaims(H, "حقق مانشستر سيتي انتصاراً وثلاث هزائم في آخر أربع مباريات");
+  check("w72-F02 postposed count does not leak into wins", oc(postposed) === JSON.stringify([["wins", null, 4], ["losses", 3, 4]]), oc(postposed));
+  const twice = extractFormClaims(H, "تعادل مانشستر سيتي مرتين في آخر سبع مباريات");
+  check("w72-F02 twice is a count of 2", oc(twice) === JSON.stringify([["draws", 2, 7]]), oc(twice));
+  const w3l1 = extractFormClaims(H, "حقق مانشستر سيتي ثلاثة انتصارات وهزيمة واحدة في آخر سبع مباريات");
+  check("w72-F02 mixed W3/L1", oc(w3l1) === JSON.stringify([["wins", 3, 7], ["losses", 1, 7]]), oc(w3l1));
+  const plural = extractFormClaims(H, "تلقى مانشستر سيتي ثلاث هزائم في آخر سبع مباريات");
+  check("w72-F02 broken plural losses are read", oc(plural) === JSON.stringify([["losses", 3, 7]]), oc(plural));
+  const one = extractFormClaims(H, "حقق مانشستر سيتي فوزاً واحداً في آخر سبع مباريات");
+  check("w72-F02 one win", oc(one) === JSON.stringify([["wins", 1, 7]]), oc(one));
+}
+
 restoreFetch();
 console.log(`${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);
