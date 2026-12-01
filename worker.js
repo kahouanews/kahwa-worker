@@ -4044,6 +4044,13 @@ function checkRestorationVerbs(headline, body) {
   if (!court) return { ok: true };
   const verbs = new Set(["تعيد", "يعيد", "اعاد", "اعادت"]);
   const prizes = new Set(["لقب", "بطوله", "كاس"]);
+  // ل-words that are never a recipient: لكن (but), لقاء (meeting),
+  // لاعب/لاعبه/لاعبين/لاعبو (a player), لعبه (a game), لهذا/لذلك
+  // (for this/that reason). Without the exclusion ANY ل-word longer
+  // than 2 chars counted as a recipient, so "تعيد اللقب لكن …"
+  // excused a reversed verb. "للمرة" is NOT excluded: it reads as
+  // winning the title again, a legitimate on-pitch regain.
+  const NON_RECIPIENT_L = new Set(["لكن", "لقاء", "لاعب", "لاعبه", "لاعبين", "لاعبو", "لعبه", "لهذا", "لذلك"]);
   const isVerb = (i) => { for (const c of stems[i]) if (verbs.has(c) || verbs.has(c.replace(/^س/, ""))) return true; return false; };
   for (let i = 0; i < stems.length; i++) {
     if (!isVerb(i)) continue;
@@ -4054,7 +4061,7 @@ function checkRestorationVerbs(headline, body) {
       // the title again, a legitimate on-pitch regain, not a court case.
       let recipient = false;
       for (let k = j + 1; k <= Math.min(j + 3, raw.length - 1); k++) {
-        if (raw[k] === "الي" || (raw[k].startsWith("ل") && raw[k].length > 2)) { recipient = true; break; }
+        if (raw[k] === "الي" || (raw[k].startsWith("ل") && raw[k].length > 2 && !NON_RECIPIENT_L.has(raw[k]))) { recipient = true; break; }
       }
       if (!recipient) return { ok: false, bad: ["verb:" + raw.slice(i, j + 1).join(" ")] };
       break; // noun found with a recipient — this verb is fine
