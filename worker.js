@@ -8069,7 +8069,7 @@ const SLOT_RESULT_VERBS = ["beat", "beats", "beaten", "win", "wins", "won", "dre
 // "وقّع/وقع مع X" still scored 0, so TRANSFER gains the precise phrase "وقع مع "
 // (trailing space: "وقع معه حادث" must NOT fire). Present-tense "يوقع مع X"
 // contains it as a substring, so both tenses earn one +20 transfer signal.
-const SLOT_ANNOUNCE_VERBS = ["announce", "announces", "announced", "confirm", "confirms", "confirmed", "join", "joins", "joined", "agree", "agrees", "agreed", "admits", "admit", "ruled out", "out for", "يعلن", "أعلن", "أعلنت", "تعلن", "ينضم", "انضم", "سيغيب", "يغيب", "يغيب عن", "سيفوت"];
+const SLOT_ANNOUNCE_VERBS = ["announce", "announces", "announced", "confirm", "confirms", "confirmed", "join", "joins", "joined", "agree", "agrees", "agreed", "admits", "admit", "ruled out", "out for", "يعلن", "اعلن", "اعلنت", "تعلن", "ينضم", "انضم", "سيغيب", "يغيب", "يغيب عن", "سيفوت"];
 // Transfer (fix 2026-11-20, scorer-gaps): a signing used to earn only the
 // +15 announce-verb point ("التعاقد"/"تعاقد" sat in SLOT_ANNOUNCE_VERBS),
 // so "ريال مدريد يتعاقد مع مبابي" scored 15 + 5 club = 20 and the slot
@@ -8081,7 +8081,7 @@ const SLOT_ANNOUNCE_VERBS = ["announce", "announces", "announced", "confirm", "c
 // word earned both +15 and +20. "signs" lives here instead. Note "يتعاقد" matches
 // "تعاقد" as a substring, and "انتقل إلى" needs the full phrase so a
 // bare "انتقل" (moved on, as in a match report) does not fire.
-const SLOT_TRANSFER_VERBS = ["التعاقد", "تعاقد", "يتعاقد", "وقع عقد", "يوقع عقد", "وقع مع ", "انتقال", "ينتقل", "انتقل إلى", "signs", "signing", "signed", "transfer", "transfers", "transferred"];
+const SLOT_TRANSFER_VERBS = ["التعاقد", "تعاقد", "يتعاقد", "وقع عقد", "يوقع عقد", "وقع مع ", "انتقال", "ينتقل", "انتقل الي", "signs", "signing", "signed", "transfer", "transfers", "transferred"];
 // Accusation (fix 2026-11-20, scorer-gaps): the Shevchenko/Mudryk story
 // ("Shevchenko accuses Mudryk camp of 'baseless slander'") scored 0 —
 // "accuses" matched no signal list. A named-person accusation is hard
@@ -8104,7 +8104,7 @@ const SLOT_ACCUSE_VERBS = ["accuse", "accuses", "accused", "accusation", "اته
 // الأوروبي" (would re-pin scenario 7), and English "injury" (the
 // ghost feature would gain a fact). Banned names are never
 // entities — banned items are skipped before scoring.
-const SLOT_REPORT_VERBS = ["يقول", "تقول", "قال", "أكد", "كشف", "حذر", "أشار", "نفى", "أدان", "دعا", "أصدر", "قرر", "وافق", "رفض", "أضاف", "says", "said", "reveals", "warns", "urges", "declares"];
+const SLOT_REPORT_VERBS = ["يقول", "تقول", "قال", "اكد", "كشف", "حذر", "اشار", "نفي", "ادان", "دعا", "اصدر", "قرر", "وافق", "رفض", "اضاف", "says", "said", "reveals", "warns", "urges", "declares"];
 // Tech-event nouns (radical fix 2026-11-21, Haya starved): a hack /
 // breach / outage IS a news event, but the slot scorer had no signal
 // for it — fresh TechCrunch headlines ("Trump says reported FBI
@@ -8112,17 +8112,17 @@ const SLOT_REPORT_VERBS = ["يقول", "تقول", "قال", "أكد", "كشف",
 // the 25 threshold. "data leak" (not bare "leak") — bare "leak" would
 // match "leaked" in a feature title and inflate it. Single line: the
 // test-slot harness extracts this const by its first line.
-const SLOT_EVENT_NOUNS = ["محادثات", "مفاوضات", "هجوم", "انفجار", "إصابة", "قتلى", "اشتباكات", "قصف", "غارة", "زلزال", "مؤتمر", "انتخابات", "حكم", "عقوبات", "صواريخ", "attack", "explosion", "blast", "injured", "killed", "clashes", "strikes", "airstrike", "earthquake", "summit", "conference", "election", "verdict", "sanctions", "missiles", "talks", "negotiations", "hack", "hacked", "hacking", "hacker", "breach", "breached", "cyberattack", "cyber attack", "ransomware", "malware", "vulnerability", "data leak", "outage", "اختراق", "اخترق", "مخترق", "قرصنة", "تسريب", "تسرب", "ثغرة", "ثغرات", "هجوم سيبراني", "هجوم إلكتروني", "برمجية خبيثة", "انقطاع"];
-const SLOT_NEWS_ENTITIES = ["إيران", "سوريا", "لبنان", "اليمن", "السودان", "ليبيا", "العراق", "فلسطين", "أوكرانيا", "روسيا", "الأمم المتحدة", "الناتو", "البنك المركزي", "Iran", "Syria", "Lebanon", "Yemen", "Sudan", "Libya", "Iraq", "Palestine", "Ukraine", "Russia", "United Nations", "NATO", "central bank"];
+const SLOT_EVENT_NOUNS = ["محادثات", "مفاوضات", "هجوم", "انفجار", "اصابة", "قتلي", "اشتباكات", "قصف", "غارة", "زلزال", "مؤتمر", "انتخابات", "حكم", "عقوبات", "صواريخ", "attack", "explosion", "blast", "injured", "killed", "clashes", "strikes", "airstrike", "earthquake", "summit", "conference", "election", "verdict", "sanctions", "missiles", "talks", "negotiations", "hack", "hacked", "hacking", "hacker", "breach", "breached", "cyberattack", "cyber attack", "ransomware", "malware", "vulnerability", "data leak", "outage", "اختراق", "اخترق", "مخترق", "قرصنة", "تسريب", "تسرب", "ثغرة", "ثغرات", "هجوم سيبراني", "هجوم الكتروني", "برمجية خبيثة", "انقطاع"];
+const SLOT_NEWS_ENTITIES = ["ايران", "سوريا", "لبنان", "اليمن", "السودان", "ليبيا", "العراق", "فلسطين", "اوكرانيا", "روسيا", "الامم المتحدة", "الناتو", "البنك المركزي", "Iran", "Syria", "Lebanon", "Yemen", "Sudan", "Libya", "Iraq", "Palestine", "Ukraine", "Russia", "United Nations", "NATO", "central bank"];
 const SLOT_TECH_VERBS = ["يطلق", "تطلق", "يطرح", "launches", "unveils", "releases", "rolls out", "debuts", "ships"];
 // Stopwords for hasNamedPerson: capitalized words that are competitions,
 // outlets, places or generic title words, not person names. (fix 2026-12-01,
 // w6w41, w46-F03: continents/countries/institutions counted as people, so a bare
 // accusation against a place reached 25 on its own.)
 const SLOT_NAME_STOPWORDS = new Set(["the", "a", "an", "in", "on", "at", "for", "of", "and", "to", "from", "with", "premier", "league", "cup", "world", "champions", "nations", "europa", "football", "live", "breaking", "uefa", "fifa", "caf", "europe", "asia", "africa", "america", "australia", "antarctica", "oceania", "iran", "syria", "lebanon", "yemen", "sudan", "libya", "iraq", "palestine", "ukraine", "russia", "nato", "united", "club"]);
-const SLOT_OFFICIAL_MARKERS = ["official", "officially", "رسمي", "رسمياً", "رسميا"];
+const SLOT_OFFICIAL_MARKERS = ["official", "officially", "رسمي", "رسميا"];
 const SLOT_KNOCKOUT_MARKERS = ["ربع النهائي", "ربع نهائي", "نصف النهائي", "نصف نهائي", "quarter-final", "semi-final", "knockout"];
-const SLOT_TOP_COMPETITIONS = ["دوري الأمم", "nations league", "كأس الأمم", "afcon", "كأس العالم", "world cup", "دوري أبطال أوروبا", "champions league", "ucl"];
+const SLOT_TOP_COMPETITIONS = ["دوري الامم", "nations league", "كاس الامم", "afcon", "كاس العالم", "world cup", "دوري ابطال اوروبا", "champions league", "ucl"];
 const SLOT_DRAW_MARKERS = ["قرعة", "draw"];
 const SLOT_EXPLAINER_MARKERS = ["why", "how", "what", "inside", "rise of", "predictions", "analysis", "10 things", "look out for", "لماذا", "كيف", "داخل", "توقعات", "تحليل"];
 
@@ -8155,7 +8155,12 @@ function hasNamedPerson(title) {
 // 20 instead of 35). Strip tashkeel before scoring so a diacritised
 // verb still fires its signal. Pure function, no behaviour change
 // for undiacritised text (the F1 fixtures are unaffected).
-function stripDiacritics(s) { return String(s || "").replace(/[\u064B-\u0652\u0670]/g, ""); }
+// Fold Arabic hamza seats to bare alif, alef maksura to yeh, and drop
+// tatweel (w46-F02): wires that drop the hamza seat ("اعلنت", "اكد",
+// "اصابة") must earn the same signals as hamza'd spellings. The signal
+// lists below are stored in the same folded form. Same fold as the
+// file's own normTemporalAr / normArKey.
+function stripDiacritics(s) { return String(s || "").replace(/[\u064B-\u0652\u0670\u0640]/g, "").replace(/[أإآٱ]/g, "ا").replace(/ى/g, "ي"); }
 
 // Word-boundary term match for the slot scorer (w46-F01): Latin signal
 // words must match as whole words — substring matching let "win" fire
