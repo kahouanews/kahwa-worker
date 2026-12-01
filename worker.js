@@ -9326,7 +9326,7 @@ async function postPickedItem(env, page, date, picked, seen, recordKey, base, at
       await env.KAHWA_STATE.put("kahwa:fb_block", JSON.stringify({ reason: "error 368", until: now + KV_TTL_FB_BLOCK_S * 1000 }), { expirationTtl: KV_TTL_FB_BLOCK_S }).catch(() => {});
       log("fb_block_set", { ...base, code: fb.code });
     }
-    if (!isBurstRecord) await env.KAHWA_STATE.put(recordKey, JSON.stringify({ page, status: "failed", leg: "worker", attempts: attempt, story_hash: picked.hash, story_title: picked.title, updated_utc: now }), { expirationTtl: KV_TTL_SLOT_S }).catch(() => {});
+    if (!isBurstRecord) await env.KAHWA_STATE.put(recordKey, JSON.stringify({ page, status: "failed", leg: "worker", attempts: attempt, story_hash: picked.hash, story_title: picked.title, updated_utc: now }), { expirationTtl: KV_TTL_SLOT_S }).catch(() => { log("slot_failed_record_fail", { ...base, reason: "facebook error", attempts: attempt }); });
     log("slot_failed", { ...base, attempts: attempt, code: fb.code || fb.reason, detail: fb.detail });
     return { ok: false, reason: "facebook error " + (fb.code || fb.reason) };
   }
@@ -9347,7 +9347,7 @@ async function postPickedItem(env, page, date, picked, seen, recordKey, base, at
   if (fb.leg === "graph-api") {
     const exists = fb.postId ? await verifyFbPostId(env, category, fb.postId) : false;
     if (!exists) {
-      if (!isBurstRecord) await env.KAHWA_STATE.put(recordKey, JSON.stringify({ page, status: "failed", reason: "unverified", leg: "worker", sched_leg: fb.leg, post_id: fb.postId, story_hash: picked.hash, story_title: picked.title, headline, attempts: attempt, updated_utc: now }), { expirationTtl: KV_TTL_SLOT_S }).catch(() => {});
+      if (!isBurstRecord) await env.KAHWA_STATE.put(recordKey, JSON.stringify({ page, status: "failed", reason: "unverified", leg: "worker", sched_leg: fb.leg, post_id: fb.postId, story_hash: picked.hash, story_title: picked.title, headline, attempts: attempt, updated_utc: now }), { expirationTtl: KV_TTL_SLOT_S }).catch(() => { log("slot_failed_record_fail", { ...base, reason: "unverified", postId: fb.postId, attempts: attempt }); });
       log("slot_failed", { ...base, reason: "graph post id not found on Facebook, not marking done", postId: fb.postId });
       return { ok: false, reason: "unverified" };
     }
