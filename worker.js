@@ -5971,11 +5971,28 @@ async function runSlotPickChain(env, cur, base, pickNo, text, repaired, matchSta
     if (!wm.ok && wm.reason === "fact-date-unsupported") {
       // 2026-11-29 (audit Pass C N1): unsupported background month —
       // delete the marker deterministically and re-run the gate; the
-      // post ships stripped, it is never dropped for this.
+      // post ships stripped unless the re-run fails a later check.
       const stripped = stripFactDateUnsupported(diag.headline, diag.body, cur);
       if (stripped) {
         log("fact_date_stripped", { ...base, pick: pickNo, bad: (wm.bad || []).join(",").slice(0, 120), ...tag });
         diag = { ...diag, headline: stripped.headline, body: stripped.body };
+        // w36-F01 (round-3 w06): re-run the FULL writer gate on the
+        // stripped text. checkWriterMeaning short-circuits on the first
+        // failing sub-check, and checkFactDate sits before the four
+        // later checks (transfer-window, stale-framing,
+        // stale-current-scores, headline-body-current), so a draft
+        // carrying both an unsupported month AND a second, later defect
+        // would otherwise ship stripped with no gate left to catch it.
+        // Same strip-and-rerun shape as the result-claims path below
+        // (wm2) and the breaking path (checkBreakingText). The News/Haya
+        // single-call path has the identical strip-without-rerun shape
+        // and is NOT touched here (out of this brief's range).
+        const wm2 = checkWriterMeaning(diag.headline, diag.body, cur);
+        if (!wm2.ok) {
+          log(wm2.reason === "stale-framing" || wm2.reason === "stale-current-scores" ? "slot_stale_fail" : wm2.reason === "headline-body-current" ? "slot_current_fail" : wm2.reason === "fact-date" ? "slot_fact_date_fail" : "slot_restoration_fail", { ...base, pick: pickNo, bad: (wm2.bad || []).join(",").slice(0, 120), ...tag });
+          diag = { ...diag, ok: false, reason: wm2.reason };
+          failedAt = "writer";
+        }
       } else {
         log("slot_fact_date_fail", { ...base, pick: pickNo, bad: (wm.bad || []).join(",").slice(0, 120), ...tag });
         diag = { ...diag, ok: false, reason: wm.reason };
