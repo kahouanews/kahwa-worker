@@ -8794,15 +8794,43 @@ async function runSlot(env, page, slot, attempt, dateOverride) {
   if ((env.WORKER_ENABLED || "true") !== "true") { log("slot_skip", { ...base, reason: "WORKER_ENABLED=false" }); return { ok: false, reason: "worker disabled" }; }
 
   // 1. Operator kill flag (KV, no redeploy needed).
-  const off = await env.KAHWA_STATE.get("kahwa:off").catch(() => null);
+  // Fail CLOSED on a KV read error (w54-F02): a rejected read must
+  // never be mistaken for "no flag set" — that would defeat the
+  // operator stop.
+  let off;
+  try {
+    off = await env.KAHWA_STATE.get("kahwa:off");
+  } catch {
+    log("slot_abort", { ...base, reason: "kahwa:off KV read failed, failing closed" });
+    return { ok: false, reason: "kahwa:off KV read failed" };
+  }
   if (off === "1") { log("slot_skip", { ...base, reason: "kahwa:off flag set" }); return { ok: false, reason: "operator off flag" }; }
 
   // 2. Facebook-block flag (set on error 368, 48 h).
-  const fbBlock = await env.KAHWA_STATE.get("kahwa:fb_block", "json").catch(() => null);
+  // Fail CLOSED on a KV read error (w54-F02): a rejected read must
+  // never be mistaken for "no block set" — posting into an active
+  // 368 block risks account-level consequences.
+  let fbBlock;
+  try {
+    fbBlock = await env.KAHWA_STATE.get("kahwa:fb_block", "json");
+  } catch {
+    log("slot_abort", { ...base, reason: "fb_block KV read failed, failing closed" });
+    return { ok: false, reason: "fb_block KV read failed" };
+  }
   if (fbBlock && fbBlock.until > now) { log("slot_skip", { ...base, reason: "fb_block active", until: fbBlock.until }); return { ok: false, reason: "facebook blocked" }; }
 
   // 3. Dedup: has this slot been handled already?
-  let slotState = await env.KAHWA_STATE.get(slotKey(page, date, slot), "json").catch(() => null);
+  // Fail CLOSED on a KV read error (w54-F01): a rejected read must
+  // never be mistaken for "no record" — that would defeat the
+  // done / fresh-claimed / failed-twice dedupe and could double-post
+  // a slot already done or already claimed by another leg.
+  let slotState;
+  try {
+    slotState = await env.KAHWA_STATE.get(slotKey(page, date, slot), "json");
+  } catch {
+    log("slot_abort", { ...base, reason: "slot-state KV read failed, failing closed" });
+    return { ok: false, reason: "slot-state KV read failed" };
+  }
   if (slotState?.status === "done") { log("slot_skip", { ...base, reason: "already done", leg: slotState.leg, postId: slotState.post_id }); return { ok: true, reason: "already done" }; }
   // A "dry-run-done" record blocks only while publishing is OFF.
   // Once publishing is on, a slot that was only dry-run may still post.
