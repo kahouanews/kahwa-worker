@@ -10038,7 +10038,16 @@ async function recordBreakingEvent(env, date, title, hash, identityText) {
   // A same-hash claim (written by claimBreakingEvent for this post)
   // is REPLACED by the real record; a real record already present
   // means a rewording was already recorded — no duplicate entry.
-  const claimIdx = events.findIndex((ev) => ev && ev.claimed && (ev.hash === (hash || null) || tokenOverlap(clean, ev.title || "") >= BREAKING_EVENT_SIM_THRESHOLD));
+  // w57-F02: claim replacement requires a hash match when both sides
+  // carry a hash; title overlap alone must not overwrite a different
+  // story's claim (it drops the claim's `claimed` flag and `until`
+  // hold while the first post may still be in flight). The overlap
+  // fallback applies only when the hash is genuinely absent on BOTH
+  // sides — on the live paths `picked.hash` is always fnv1a(...), so
+  // the fallback is dormant there (verified live: single caller
+  // runBreaking, hash set by pickBreakingItem).
+  const claimHash = hash || null;
+  const claimIdx = events.findIndex((ev) => ev && ev.claimed && ((ev.hash != null && claimHash != null && ev.hash === claimHash) || (ev.hash == null && claimHash == null && tokenOverlap(clean, ev.title || "") >= BREAKING_EVENT_SIM_THRESHOLD)));
   if (claimIdx >= 0) { events[claimIdx] = record; }
   else if (eventMatchesTitle(clean, events, nowMs)) {
     // Already recorded under another wording: still mirror it into
