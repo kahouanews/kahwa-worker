@@ -4286,7 +4286,7 @@ async function cxActive(env, now) { // -> list of comps with matches yesterday/t
 async function cupsTick(env, o = {}) {
   const now = o.now || Date.now(), dry = !!o.dry || env.ENABLED2 !== "true", out = [];
   if (env.CUPS_X === "false") return { ran: false, out };
-  { const Q = JSON.parse((await env.STATE.get("cxq")) || "[]"); // queued cupRun cards first (one per tick)
+  { let Q; try { Q = JSON.parse((await env.STATE.get("cxq")) || "[]"); } catch { Q = []; } if (!Array.isArray(Q)) Q = []; // corrupt queue value must not kill the whole cups slot (wg44-F01)
     if (Q.length && !o.only) { const j = Q.shift(); await env.STATE.put("cxq", JSON.stringify(Q), { expirationTtl: 86400 }); // removed before publishing: never a duplicate
       try { await cxCupJob(env, j, dry, out); } catch (err) { out.push({ skip: "cup job error " + String(err).slice(0, 80) }); } return { ran: true, out }; } }
   const A = o.only ? { list: [o.only], fresh: false } : await cxActive(env, now);
