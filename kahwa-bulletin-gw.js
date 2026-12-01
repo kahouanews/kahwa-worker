@@ -117,7 +117,7 @@ async function release(env, kind, ts) {
 async function bufferPost(env, text, image, video, fbType) {
   if (!env.BUFFER_KEY || env.BUFFER_ON === "false") return { ok: false, why: "no key" };
   if (await G(env).get("bskip")) return { ok: false, why: "bskip" };
-  const day = "bday:" + new Date().toISOString().slice(0, 10), n = parseInt((await G(env).get(day)) || "0");
+  const day = "bday:" + today(), n = parseInt((await G(env).get(day)) || "0"); // wk-bulletin-gw-F03: Algiers day (today()), not UTC — the cap window must match the Algiers-day slots/status counters
   if (n >= 230) return { ok: false, why: "daily cap" };
   const assets = video ? [{ video: { url: video } }] : image ? [{ image: { url: image } }] : [];
   const H = { "content-type": "application/json", authorization: "Bearer " + env.BUFFER_KEY.trim() };
@@ -151,7 +151,7 @@ async function bufferPost(env, text, image, video, fbType) {
 async function zernioPost(env, text, image, video, fbType) {
   if (!env.ZERNIO_KEY || env.ZERNIO_ON === "false") return { ok: false, why: "no key" };
   if (await G(env).get("zskip")) return { ok: false, why: "zskip" };
-  const day = "zday:" + new Date().toISOString().slice(0, 10), n = parseInt((await G(env).get(day)) || "0");
+  const day = "zday:" + today(), n = parseInt((await G(env).get(day)) || "0"); // wk-bulletin-gw-F03: Algiers day (today()), not UTC
   if (n >= 95) return { ok: false, why: "daily cap" };
   const media = video || image;
   const ent = { platform: "facebook", accountId: env.ZERNIO_ACCOUNT || "6adfe7ed36dd6c3b8548414a" };
