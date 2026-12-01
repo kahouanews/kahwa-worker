@@ -8014,6 +8014,11 @@ async function searchKeenable(env, page) {
 // Arabic "قبل … واحدة/واحد" forms and the dual "قبل ساعتين/دقيقتين/يومين".
 // ------------------------------------------------------------------
 const SERPER_NEWS_URL = "https://google.serper.dev/news";
+// w47-F02 (1 Dec 2026): a 402/403 means the allowance is exhausted or the
+// key revoked — a persistent state, not a transient failure. The KV
+// dead-marker below stops empty slots burning calls against a dead leg.
+const SERPER_DEAD_KEY = "kahwa:serper-dead";
+const SERPER_DEAD_TTL_S = 24 * 3600;
 function parseSerperDate(raw) {
   if (!raw) return "";
   const s = String(raw).replace(/[\u200e\u200f\u202a-\u202e]/g, "").trim();
@@ -8046,8 +8051,14 @@ function parseSerperDate(raw) {
   if (/^قبل\s+يومين$/.test(s)) return new Date(Date.now() - (3 * 86400000 - 1000)).toISOString();
   m = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
   if (m) {
-    const d = new Date(Date.UTC(parseInt(m[3], 10), parseInt(m[2], 10) - 1, parseInt(m[1], 10)));
-    return Number.isNaN(d.getTime()) ? "" : d.toISOString();
+    // w47-F04 (1 Dec 2026): DD/MM/YYYY per the header contract — validate
+    // the fields instead of letting Date.UTC roll them forward (month 30
+    // silently became ~19 months ahead; day 32 rolls into next month).
+    // A month > 12 (MM/DD input) or an impossible day returns "" (undated).
+    const dd = parseInt(m[1], 10), mm = parseInt(m[2], 10), yyyy = parseInt(m[3], 10);
+    const d = new Date(Date.UTC(yyyy, mm - 1, dd));
+    if (Number.isNaN(d.getTime()) || d.getUTCFullYear() !== yyyy || d.getUTCMonth() !== mm - 1 || d.getUTCDate() !== dd) return "";
+    return d.toISOString();
   }
   const t = Date.parse(s);
   return Number.isNaN(t) ? "" : new Date(t).toISOString();
@@ -8055,6 +8066,13 @@ function parseSerperDate(raw) {
 async function searchSerper(env, page) {
   const key = env.SERPER_API_KEY || "";
   if (!key) { log("search_serper_skip", { page, reason: "no key" }); return []; }
+  // w47-F02: skip while the dead-marker is set (24 h TTL). Best-effort
+  // read: a KV error proceeds to the fetch, as before.
+  if (env.KAHWA_STATE) {
+    try {
+      if (await env.KAHWA_STATE.get(SERPER_DEAD_KEY)) { log("search_serper_dead_skip", { page }); return []; }
+    } catch { /* best-effort; proceed */ }
+  }
   const category = pageToCategory(page);
   const query = KEENABLE_QUERIES[category] || KEENABLE_QUERIES.news;
   try {
@@ -8062,7 +8080,11 @@ async function searchSerper(env, page) {
       headers: { "X-API-KEY": key, "Content-Type": "application/json", "User-Agent": "kahwa-worker/1.0" },
       body: JSON.stringify({ q: query, hl: "ar", num: 5 }),
       signal: AbortSignal.timeout(10000) });
-    if (res.status === 402 || res.status === 403) { log("search_serper_402", { page, status: res.status, reason: "allowance exhausted or key revoked, leg stopped" }); return []; }
+    if (res.status === 402 || res.status === 403) {
+      // w47-F02: mark the leg dead (24 h TTL) so later empty slots skip it.
+      try { if (env.KAHWA_STATE) await env.KAHWA_STATE.put(SERPER_DEAD_KEY, String(Date.now()), { expirationTtl: SERPER_DEAD_TTL_S }); } catch { /* best-effort */ }
+      log("search_serper_402", { page, status: res.status, reason: "allowance exhausted or key revoked, leg stopped" }); return [];
+    }
     if (!res.ok) { log("search_serper_fail", { page, status: res.status }); return []; }
     const body = await res.json();
     const results = Array.isArray(body.news) ? body.news : [];
