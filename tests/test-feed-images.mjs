@@ -21,7 +21,9 @@ function loadWorker() {
   const src = readFileSync(new URL(SRC, import.meta.url), "utf8");
   const dir = mkdtempSync(join(tmpdir(), "feedimg-test-"));
   const file = join(dir, "worker-under-test.mjs");
-  writeFileSync(file, src + "\nexport { parseRssItems, parseJsonFeed, fetchFeed, extractItemImage, normalizeFeedImage };\n");
+  // parseRssItems is NOT re-exported here: worker.js already exports it
+  // (end-of-file export list), and a duplicate export fails the load.
+  writeFileSync(file, src + "\nexport { parseJsonFeed, fetchFeed, extractItemImage, normalizeFeedImage };\n");
   return import(pathToFileURL(file).href);
 }
 
@@ -119,7 +121,7 @@ test("no-image item: image stays undefined and the key is absent (text-only beha
   assert.equal(items.length, 1);
   assert.equal(items[0].image, undefined);
   assert.equal("image" in items[0], false);
-  assert.deepEqual(Object.keys(items[0]).sort(), ["description", "guid", "link", "title"]);
+  assert.deepEqual(Object.keys(items[0]).sort(), ["description", "guid", "link", "pubDate", "title"]);
 });
 
 test("relative URLs resolve against the feed URL", () => {
@@ -240,4 +242,62 @@ test("normalizeFeedImage: trims, decodes entities, rejects junk", () => {
   assert.equal(worker.normalizeFeedImage("https://exa mple.com/x.jpg", FEED_URL), "");
   assert.equal(worker.normalizeFeedImage("javascript:alert(1)", FEED_URL), "");
   assert.equal(worker.normalizeFeedImage("https://cdn.example.com/" + "a".repeat(2048), FEED_URL), "");
+});
+
+// w6w07 (Opus part 7, APPLY6): <item>/<entry> tags with attributes
+// must parse — RDF <item rdf:about="…"> and namespaced Atom
+// <entry xmlns:…> previously parsed to zero items.
+test("RDF <item rdf:about> parses (attribute-tolerant item regex)", () => {
+  const rdf =
+    `<?xml version="1.0"?><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns="http://purl.org/rss/1.0/">` +
+    `<item rdf:about="https://example.com/s1"><title>RDF story</title><link>https://example.com/s1</link></item></rdf:RDF>`;
+  const items = worker.parseRssItems(rdf, FEED_URL);
+  assert.equal(items.length, 1);
+  assert.equal(items[0].title, "RDF story");
+  assert.equal(items[0].link, "https://example.com/s1");
+});
+
+test("Atom <entry xmlns> parses (attribute-tolerant entry regex)", () => {
+  const atom =
+    `<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom">` +
+    `<entry xmlns="http://www.w3.org/2005/Atom"><title>Atom story</title><link href="https://example.com/a1" />` +
+    `<published>2026-11-30T10:00:00Z</published></entry></feed>`;
+  const items = worker.parseRssItems(atom, FEED_URL);
+  assert.equal(items.length, 1);
+  assert.equal(items[0].title, "Atom story");
+  assert.equal(items[0].link, "https://example.com/a1");
+  assert.equal(items[0].pubDate, "2026-11-30T10:00:00Z");
+});
+
+// w6w07 (Opus part 8, APPLY7): the article link is rel="alternate"
+// (or no rel); a first <link rel="replies"> (Blogger) must NOT become
+// the post link.
+test("Atom link selection: rel=alternate wins over rel=replies", () => {
+  const atom =
+    `<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom">` +
+    `<entry><title>Blogger story</title>` +
+    `<link rel="replies" type="text/html" href="https://example.blogspot.com/2026/11/post.html#comment-form" />` +
+    `<link rel="alternate" type="text/html" href="https://example.blogspot.com/2026/11/post.html" />` +
+    `<published>2026-11-30T10:00:00Z</published></entry></feed>`;
+  const items = worker.parseRssItems(atom, FEED_URL);
+  assert.equal(items.length, 1);
+  assert.equal(items[0].link, "https://example.blogspot.com/2026/11/post.html");
+});
+
+// w6w07 (Opus part 8, APPLY7): JSON Feed date_published is the publish
+// time — without it every JSON item was undated and skipped at pick.
+test("JSON Feed: date_published carried as pubDate", () => {
+  const dated = worker.parseJsonFeed(
+    JSON.stringify({ items: [{ title: "Jd", url: "https://example.com/jd", id: "jd", date_published: "2026-11-30T10:00:00Z" }] }),
+    FEED_URL,
+  );
+  assert.equal(dated.length, 1);
+  assert.equal(dated[0].pubDate, "2026-11-30T10:00:00Z");
+
+  const undated = worker.parseJsonFeed(
+    JSON.stringify({ items: [{ title: "Ju", url: "https://example.com/ju", id: "ju" }] }),
+    FEED_URL,
+  );
+  assert.equal(undated.length, 1);
+  assert.equal(undated[0].pubDate, "");
 });
