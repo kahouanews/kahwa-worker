@@ -5463,7 +5463,18 @@ function checkAwardNames(headline, body, item) {
     // (2) Count: a claimed player count must equal the named players.
     let claimed = null;
     for (const c of AWARD_COUNT_RES) if (c.re.test(draftNums)) { claimed = c.n; break; }
-    const digitClaim = draftNums.match(/(\d+)\s*لاعب/);
+    // w32-F02: the FIRST digits+لاعب in the draft is not necessarily the
+    // count claim — a scene-setting sentence ("شارك 5 لاعبين …") can
+    // precede the XI statement ("وتضم التشكيلة … 3 لاعبين"). Prefer the
+    // first digits+لاعب at or after the first تشكيل mention in the BODY
+    // (the headline can name the XI too, so it must not anchor the
+    // search); fall back to the first match when the body never names
+    // the XI (old behaviour).
+    const digitMatches = [...draftNums.matchAll(/(\d+)\s*لاعب/g)];
+    const headLen = normDigitsStr(normTemporalAr(headline || "")).length;
+    const bodyXiAt = draftNums.indexOf("تشكيل", headLen + 1);
+    const xiAt = bodyXiAt === -1 ? -1 : bodyXiAt;
+    const digitClaim = digitMatches.find((m) => xiAt === -1 || (m.index ?? 0) >= xiAt) || digitMatches[0];
     if (digitClaim) claimed = +digitClaim[1];
     if (claimed !== null && claimed !== named) return { ok: false, reason: "award-count", bad: ["award:count-claimed-" + claimed + "-named-" + named] };
     // (3) Label: an XI post must say which list it is.
