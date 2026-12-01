@@ -99,4 +99,3 @@ const read = (env, slot = 3) => {
 
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);
-
