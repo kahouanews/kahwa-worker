@@ -16,6 +16,9 @@
 // (w20-F02 residue — need syntax); EN noun-link substrings ("ban" in
 // "bank", w21-F02); licence-beats-contradiction precedence (w21-F03).
 // Run: node test-w6w18-fact-date-guards-2026-12-01.mjs
+// VARIANT for the w19-F04 branch: section (3) checks updated to the new
+// bareMonthsIn attachment rule (see the section-3 comment). 42 checks,
+// same count as the original file.
 import {
   bgNounsIn, clauseKindAr, checkFactDate, factDateMarkersIn,
   stripFactDateMarkers, stripFactDateUnsupported,
@@ -70,13 +73,19 @@ check("هذا الشهر vs October source contradicts", checkFactDate("العن
 check("هذا الشهر vs November source passes", checkFactDate("العنوان", "توفي والده في هذا الشهر.", novSrc).ok === true);
 
 // ---------- (3) factDatePhrase: qualifier separated from the month ----------
-check("phrase found for في نوفمبر من العام الماضي", mHas("تم تشخيصه في نوفمبر من العام الماضي", 11, "في نوفمبر من العام الماضي"));
-check("phrase found for في نوفمبر من السنة الماضية", mHas("تم تشخيصه في نوفمبر من السنة الماضية", 11, "في نوفمبر من السنة الماضية"));
+// w19-F04 variant: "من العام/السنة الماضي(ة)" no longer marks the month —
+// the marker must attach to the month itself. These 5 checks assert the
+// NEW rule; the originals pinned the behaviour w19-F04 deliberately
+// changes (see the w19-F04 PR body). The attached-marker control below
+// is unchanged, and the strip-repair path keeps coverage in
+// test-fact-date-2026-11-29.mjs / test-n1-rc-joint-2026-11-29.mjs.
+check("w19-F04: من العام الماضي no longer marks November", !mHas("تم تشخيصه في نوفمبر من العام الماضي", 11, "في نوفمبر من العام الماضي"));
+check("w19-F04: من السنة الماضية no longer marks November", !mHas("تم تشخيصه في نوفمبر من السنة الماضية", 11, "في نوفمبر من السنة الماضية"));
 check("phrase still found for في نوفمبر الماضي (control)", mHas("تم تشخيصه في نوفمبر الماضي", 11, "في نوفمبر الماضي"));
 const r3 = checkFactDate("العنوان", "تم تشخيص والده في نوفمبر من العام الماضي.", noDate);
-check("non-adjacent marker is unsupported (not contradicted)", r3.why === "fact_month_unsupported");
-check("strip repairs the non-adjacent marker", stripFactDateMarkers("العنوان", "تم تشخيص والده في نوفمبر من العام الماضي.", r3.spans || []).body === "تم تشخيص والده.");
-check("stripFactDateUnsupported repairs it", stripFactDateUnsupported("العنوان", "تم تشخيص والده في نوفمبر من العام الماضي.", noDate).body === "تم تشخيص والده.");
+check("w19-F04: non-adjacent marker passes the gate now", r3.ok === true);
+check("w19-F04: no spans, strip leaves the body unchanged", stripFactDateMarkers("العنوان", "تم تشخيص والده في نوفمبر من العام الماضي.", r3.spans || []).body === "تم تشخيص والده في نوفمبر من العام الماضي.");
+check("w19-F04: stripFactDateUnsupported returns null when the gate passes", stripFactDateUnsupported("العنوان", "تم تشخيص والده في نوفمبر من العام الماضي.", noDate) === null);
 
 // ---------- (4) feminine qualifiers: no truncation, no stray ة ----------
 check("phrase keeps الماضية whole", mHas("تم تشخيصه في نوفمبر الماضية", 11, "في نوفمبر الماضية"));
