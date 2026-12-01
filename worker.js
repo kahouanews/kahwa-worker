@@ -3640,9 +3640,12 @@ function arBaseWord(w, vocab) {
 }
 
 // Set of base word forms in a text (for gender-marker lookup).
+// w6w21 (w24-F03): strip tashkeel + tatweel BEFORE splitting —
+// diacritics are not \p{L}, so "قائِد" split into "قائ"+"د" and
+// escaped the gate. Same strip class as normArKey (L459).
 function arWordSet(text) {
   const out = new Set();
-  for (const w of String(text || "").split(/[^\p{L}]+/u)) {
+  for (const w of String(text || "").replace(/[\u064B-\u065F\u0670\u0640]/g, "").split(/[^\p{L}]+/u)) {
     if (!w) continue;
     out.add(arBaseWord(w, AR_GENDER_VOCAB));
   }
@@ -3650,8 +3653,9 @@ function arWordSet(text) {
 }
 
 // Ordered base-word tokens of a text (for the name-anchored rule).
+// w6w21 (w24-F03): same tashkeel strip as arWordSet.
 function arWordTokens(text) {
-  return String(text || "").split(/[^\p{L}]+/u).filter(Boolean).map((w) => arBaseWord(w, AR_GENDER_VOCAB));
+  return String(text || "").replace(/[\u064B-\u065F\u0670\u0640]/g, "").split(/[^\p{L}]+/u).filter(Boolean).map((w) => arBaseWord(w, AR_GENDER_VOCAB));
 }
 
 // A story is a women's competition when the SOURCE says so (English
@@ -3660,7 +3664,10 @@ function isWomensStory(item, headline, body) {
   const en = ((item?.title || "") + "\n" + slotSourceText(item || {})).toLowerCase();
   if (/\bwomen'?s\b|\bwomen\b|\bladies\b|\bfemenino\b|\bfrauen\b|\bwsl\b|\buwcl\b/.test(en)) return true;
   const ar = (headline || "") + " " + (body || "");
-  return /للسيدات|دوري السيدات|كأس السيدات/.test(ar);
+  // w6w21 (w24-F05): bare "سيدات" covers بطولة/منتخب/كرة/دوري/كأس
+  // السيدات (and "دوري سيدات" without ال) — the three-form list
+  // missed all but دوري/كأس.
+  return /سيدات/.test(ar);
 }
 
 // Gender-agreement gate for one slot draft. Returns {ok:true} or
@@ -3669,8 +3676,11 @@ function isWomensStory(item, headline, body) {
 //        player): the SAME role word appears masculine in one part
 //        and feminine in the other (headline vs body). The Spence
 //        post: headline "قائد", body "قائدة".
-//   R2 — women's story, masculine role noun in the headline with no
-//        feminine role word anywhere: both parts misgendered.
+//   R2 — women's story, masculine role noun in the headline OR the
+//        body with no feminine form of the SAME pair anywhere.
+//        (w6w21: w24-F01 body-only masculine passed; w24-F02 a
+//        feminine word from a DIFFERENT pair excused the headline.
+//        Fail direction is a Grade C re-pick, never a wrong publish.)
 //   R3 — name-anchored verb contrast: a known female player's name
 //        in the headline within 4 words of a masculine verb whose
 //        feminine form is in the body. (Verbs are never judged without
@@ -3688,9 +3698,11 @@ function checkGenderAgreement(headline, body, item) {
     }
   }
   if (womens && bad.length === 0) {
-    const mascInHeadline = AR_GENDER_NOUN_PAIRS.some(([m]) => hSet.has(m));
-    const femAnywhere = AR_GENDER_NOUN_PAIRS.some(([, f]) => both.has(f));
-    if (mascInHeadline && !femAnywhere) bad.push("gender:headline-masculine");
+    // w6w21 (w24-F01/F02): per-pair — a masculine role noun in EITHER
+    // part fails unless the feminine form of the SAME pair appears.
+    for (const [m, f] of AR_GENDER_NOUN_PAIRS) {
+      if ((hSet.has(m) || bSet.has(m)) && !both.has(f)) bad.push(`gender:${m}-masculine`);
+    }
   }
   if (namedFemale && bad.length === 0) {
     const hWords = arWordTokens(h);
