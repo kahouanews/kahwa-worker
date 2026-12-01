@@ -5724,9 +5724,22 @@ function causeEnMatches(word, stems) {
   }
   return false;
 }
-function parseNumToken(tok) {
-  if (/^\d+$/.test(tok)) return +tok;
-  const a = AR_WORD_NUMS[normTemporalAr(tok)];
+// w33-F01 (2nd half): AR_WORD_NUMS keys keep hamza ("أربعة", "أول",
+  // "أحد عشر") but parseNumToken looks the NORMALISED token up in it, so
+  // أ-keys never resolve. The table itself must keep its أ-keys — other
+  // callers (wordNumsIn, extractArDeductionNumber) look raw tokens up in
+  // it — so the normalised-key map is built here, once, for this lookup.
+  let _arWordNumsNorm = null;
+  function arWordNumsNorm() {
+    if (!_arWordNumsNorm) {
+      _arWordNumsNorm = new Map();
+      for (const [k, v] of Object.entries(AR_WORD_NUMS)) _arWordNumsNorm.set(normTemporalAr(k), v);
+    }
+    return _arWordNumsNorm;
+  }
+  function parseNumToken(tok) {
+    if (/^\d+$/.test(tok)) return +tok;
+    const a = arWordNumsNorm().get(normTemporalAr(tok));
   if (a !== undefined) return a;
   const e = EN_WORD_NUMS[String(tok).toLowerCase()];
   return e !== undefined ? e : null;
@@ -5749,8 +5762,11 @@ function extractStartedWithPlayers(srcText) {
   const t = normTemporalAr(s);
   const arAlt = [...minuteWordMap().keys()].sort((a, b) => b.length - a.length).join("|");
   const arRes = [
-    new RegExp(`بدا(?:ت|وا)?\\s+(?:\\S+\\s+){0,3}ب\\s+(?:فقط\\s+)?(\\d+|${arAlt})\\s+لاعب`),
-    new RegExp(`دخل(?:ت)?\\s+(?:\\S+\\s+){0,3}ب\\s+(?:فقط\\s+)?(\\d+|${arAlt})\\s+لاعب`),
+    // w33-F01 (1st half): real Arabic attaches the preposition — "بسبعة",
+    // "بـ7" (tatweel is stripped by normTemporalAr) — so the ب may not
+    // be followed by whitespace. ب\s* keeps the free-standing "ب 7" form.
+    new RegExp(`بدا(?:ت|وا)?\\s+(?:\\S+\\s+){0,3}ب\\s*(?:فقط\\s+)?(\\d+|${arAlt})\\s+لاعب`),
+    new RegExp(`دخل(?:ت)?\\s+(?:\\S+\\s+){0,3}ب\\s*(?:فقط\\s+)?(\\d+|${arAlt})\\s+لاعب`),
   ];
   for (const re of arRes) {
     const m = t.match(re);
@@ -6820,7 +6836,8 @@ async function saveSchedBreakers(env, map) {
 async function publishViaScheduler(env, page, category, message, storyHash, mediaUrl) {
   // mediaUrl: a photo URL for this post, threaded through to legs
   // that can carry a photo (Voholabs, Shapeless, Hermoso). When a
-  // photo is present the photo legs are tried FIRST — the old order
+  // photo is present the photo legs ranked ahead of the best non-photo
+  // leg are tried FIRST (w40-F02) — the old order
   // let the text-only Graph leg win and "succeed" before any photo
   // leg was tried, so a photo post could never happen. Callers pass
   // undefined for posts that are allowed text-only: breaking posts,
@@ -6829,8 +6846,31 @@ async function publishViaScheduler(env, page, category, message, storyHash, medi
   // here unless TEXT_ONLY bypasses that gate).
   const legs = schedulerLegs(env);
   const PHOTO_LEGS = new Set(["voholabs", "shapeless", "hermoso"]);
+  // w40-F02 (round-3 w06): rank order inside the photo group. The old
+  // code hoisted ALL photo legs ahead of every non-photo leg, so
+  // Hermoso (rank 9, 5 posts/month TOTAL, "a near-emergency spare,
+  // not volume") was tried on EVERY photo post, and Shapeless (rank 5,
+  // "placed after Activepieces on purpose") jumped ahead of
+  // Activepieces. Opus's minimal fix (Q-004 pass 1): hoist only the
+  // photo legs ranked ahead of the best non-photo leg — read here as
+  // the best non-photo leg ranked after the first photo leg
+  // (Activepieces, rank 4, the LIVE fallback; the direct graph leg is
+  // the one the photo-first reorder exists to beat, and Buffer is
+  // skipped live with no channel var). In this table that is Voholabs
+  // (rank 3) alone: it still beats the text-only graph leg, so a photo
+  // post can happen, while Shapeless keeps its rank-5 place after
+  // Activepieces and Hermoso fires only after the legs ranked ahead
+  // of it fail or skip. LATENT today (TEXT_ONLY is on, so mediaUrl is
+  // undefined on the slot path) — one flag flip away from burning
+  // the scarce legs.
   const orderedLegs = mediaUrl
-    ? [...legs.filter((l) => PHOTO_LEGS.has(l.id)), ...legs.filter((l) => !PHOTO_LEGS.has(l.id))]
+    ? (() => {
+        const firstPhotoRank = Math.min(...legs.filter((l) => PHOTO_LEGS.has(l.id)).map((l) => l.rank));
+        const bestNonPhotoAfter = Math.min(...legs.filter((l) => !PHOTO_LEGS.has(l.id) && l.rank > firstPhotoRank).map((l) => l.rank));
+        const hoisted = legs.filter((l) => PHOTO_LEGS.has(l.id) && l.rank < bestNonPhotoAfter);
+        const rest = legs.filter((l) => !hoisted.includes(l));
+        return [...hoisted, ...rest];
+      })()
     : legs;
   const breakers = await loadSchedBreakers(env);
   const t0 = Date.now();
@@ -8127,6 +8167,19 @@ function hasNamedPerson(title) {
 // for undiacritised text (the F1 fixtures are unaffected).
 function stripDiacritics(s) { return String(s || "").replace(/[\u064B-\u0652\u0670]/g, ""); }
 
+// Word-boundary term match for the slot scorer (w46-F01): Latin signal
+// words must match as whole words — substring matching let "win" fire
+// inside "window", "ships" inside "championships", "how" inside "show"
+// (explainer penalty), and "NATO" inside "senator"/"Renato"/"Donato".
+// Arabic terms keep substring matching: affixation (the الـ prefix,
+// verb conjugations) requires it, and \\b is meaningless on Arabic script.
+function slotTermMatches(text, term) {
+  const w = term.toLowerCase();
+  if (!/[a-z]/.test(w)) return text.includes(w);
+  const esc = w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp("\\b" + esc + "\\b").test(text);
+}
+
 // "draw" is deliberately NOT a result verb: a live-blog title such as
 // "Nations League draw; Premier League news" would otherwise score
 // like a result. It only earns the small draw-event +10 below.
@@ -8134,7 +8187,7 @@ function scoreSlotItem(it) {
   const text = stripDiacritics(((it.title || "") + " " + (it.description || "")).toLowerCase());
   const title = (it.title || "").toLowerCase().trim();
   const desc = (it.description || "").toLowerCase().trim();
-  const has = (...terms) => terms.some((w) => text.includes(w.toLowerCase()));
+  const has = (...terms) => terms.some((w) => slotTermMatches(text, w));
   let score = 0; const reasons = [];
   const add = (n, why) => { score += n; reasons.push(why); };
   if (hasScoreline(text)) add(30, "score");
@@ -8171,7 +8224,7 @@ function hasConcreteFact(it) {
   const text = stripDiacritics(((it.title || "") + " " + (it.description || "")).toLowerCase());
   if (SLOT_DIGIT_RE.test(text)) return true;
   if (hasScoreline(text)) return true;
-  const has = (...terms) => terms.some((w) => text.includes(w.toLowerCase()));
+  const has = (...terms) => terms.some((w) => slotTermMatches(text, w));
   if (has(...SLOT_RESULT_VERBS) || has(...SLOT_ANNOUNCE_VERBS) || has(...SLOT_TRANSFER_VERBS) || has(...SLOT_ACCUSE_VERBS) || has(...SLOT_REPORT_VERBS) || has(...SLOT_EVENT_NOUNS) || has(...SLOT_NEWS_ENTITIES) || has(...SLOT_TECH_VERBS)) return true;
   if (has(...SLOT_KNOCKOUT_MARKERS) && has(...SLOT_TOP_COMPETITIONS)) return true;
   return false;
