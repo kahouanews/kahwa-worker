@@ -10066,6 +10066,12 @@ async function recordBreakingEvent(env, date, title, hash, identityText) {
   // on identity/hash, so when postPickedItem already recorded this
   // post the mirror is a no-op (no extra put).
   const sharedOk = await recordStoryEvent(env, "sports", date, { title: clean, hash: hash || null, identity: extractStoryIdentity(identityText || clean, ""), firstPostedMs: nowMs });
+  // w58-F01: log WHICH half failed — the collapsed boolean cannot say
+  // whether the legacy set or the shared set lost the record, and the
+  // caller logs a single undifferentiated breaking_event_record_fail.
+  // The return value is unchanged (no dedupe hole: both readers union
+  // both keys; only a double put failure loses the record).
+  if (!ok || !sharedOk) log("breaking_event_record_partial", { legacy: ok, shared: sharedOk, title: clean.slice(0, 80) });
   return ok && sharedOk;
 }
 
