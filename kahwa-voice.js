@@ -37,11 +37,12 @@ export default {
     if (u.pathname === '/models') {
       if (u.searchParams.get('all') === '1') return Response.json(await listModels(env));
       const r = await fetch(`${G}/models?pageSize=200`, { headers: { 'x-goog-api-key': env.GEMINI_KEY } });
-      const j = await r.json();
+      const j = await r.json().catch(() => ({}));
       return Response.json((j.models || []).map(m => m.name).filter(n => /tts|audio/i.test(n)).concat(j.error ? [JSON.stringify(j.error)] : []));
     }
     if (u.pathname === '/pick') { // which model /raw would fall back to (watchdog check)
-      const m = u.searchParams.get('m') || ''; const L = await listModels(env);
+      const m = u.searchParams.get('m') || '';
+      let L = []; try { L = await listModels(env); } catch { return Response.json({ want: m, exists: false, fallback: null, count: 0, error: "model list unavailable" }); }
       return Response.json({ want: m, exists: L.some((x) => x.name === m), fallback: pick(L, m), count: L.length });
     }
     if (u.pathname === '/voices') {
@@ -53,8 +54,10 @@ export default {
       const m = u.searchParams.get('m'), body = await req.text();
       let r = await gen(env, m, body), used = m, txt = await r.text();
       if (r.status === 404 || (r.status === 400 && RETIRED.test(txt))) {
-        const alt = pick(await listModels(env), m);
-        if (alt) { const r2 = await gen(env, alt, body); const t2 = await r2.text(); if (r2.status !== 404) { r = r2; txt = t2; used = alt; } }
+        try { // self-heal is best-effort: a failed lookup keeps the original error response
+          const alt = pick(await listModels(env), m);
+          if (alt) { const r2 = await gen(env, alt, body); const t2 = await r2.text(); if (r2.status !== 404) { r = r2; txt = t2; used = alt; } }
+        } catch {}
       }
       return new Response(txt, { status: r.status, headers: { 'content-type': 'application/json', 'x-kahwa-model': used } });
     }
