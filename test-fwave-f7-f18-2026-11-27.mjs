@@ -14,7 +14,7 @@
 // drafts, FotMob down). No real KV: an in-memory mock.
 import {
   pickFreshItem, pickBreakingItem, slotLadder, postPickedItem,
-  extractMatchKey,
+  extractMatchKey, breakingBudget, breakingLaneFor,
 } from "./worker.js";
 
 let pass = 0, fail = 0;
@@ -260,6 +260,41 @@ const pickSafe = async (env, page, date) => {
   currentFeedItem = LIV_MUN;
   const r3 = await pickFreshItem(baseEnv(registryKv("sports", [MATCH_KEY])), "sports", "2026-11-27");
   check("w6w43 bilingual pick EN arm: EN pair in registry still skipped", r3.picked === null, JSON.stringify(r3 && r3.picked && r3.picked.title));
+}
+
+
+// ---------- w74-F01: breakingBudget fails closed on KV read errors ----------
+{
+  const date = "2026-11-27";
+  const keys = [
+    `brk:count:sports:${date}:b0`, `brk:count:sports:${date}:b1`,
+    `brk:count:sports:${date}:b2`, `brk:count:sports:${date}:b3`,
+    `brk:flex:sports:${date}`, `brk:major:sports:${date}`,
+  ];
+  // All six reads reject: the budget read throws, it never reads as 0.
+  let threw = null;
+  try {
+    await breakingBudget(baseEnv(makeKv({}, { throwOnGet: true })), date, 1);
+  } catch (e) { threw = e; }
+  check("w74-F01 budget read failure throws", threw !== null && threw.message === "breaking-budget-kv-unavailable", String(threw && threw.message));
+  // One read rejects, the rest resolve null: still throws.
+  const oneBad = makeKv({});
+  let n = 0;
+  const origGet = oneBad.get;
+  oneBad.get = async (k) => { if (++n === 3) throw new Error("KV down once"); return origGet(k); };
+  let threw2 = null;
+  try {
+    await breakingBudget(baseEnv(oneBad), date, 1);
+  } catch (e) { threw2 = e; }
+  check("w74-F01 one failed read still throws", threw2 !== null && threw2.message === "breaking-budget-kv-unavailable", String(threw2 && threw2.message));
+  // Missing keys are a fresh day: zero counts, no throw.
+  const fresh = await breakingBudget(baseEnv(makeKv({})), date, 1);
+  check("w74-F01 missing keys are a fresh day", JSON.stringify(fresh.blocks) === "[0,0,0,0]" && fresh.flex === 0 && fresh.major === 0 && fresh.ordinaryTotal === 0, JSON.stringify(fresh));
+  // Present counts come back exact, with the rollover flex cap.
+  const entries = {};
+  entries[keys[0]] = "1"; entries[keys[1]] = "2"; entries[keys[4]] = "1"; entries[keys[5]] = "2";
+  const counted = await breakingBudget(baseEnv(makeKv(entries)), date, 1);
+  check("w74-F01 present counts are exact", counted.blocks[0] === 1 && counted.blocks[1] === 2 && counted.flex === 1 && counted.major === 2 && counted.ordinaryTotal === 4 && breakingLaneFor(80, counted) === "major", JSON.stringify(counted));
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

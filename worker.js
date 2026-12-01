@@ -12972,7 +12972,13 @@ async function pickBreakingItem(env, date, nowMs) {
 async function breakingBudget(env, date, block) {
   const keys = [0, 1, 2, 3].map((b) => BREAKING_BLOCK_COUNT_KEY(date, b));
   keys.push(BREAKING_FLEX_COUNT_KEY(date), BREAKING_MAJOR_COUNT_KEY(date));
-  const raws = await Promise.all(keys.map((k) => env.KAHWA_STATE.get(k).catch(() => null)));
+  // w74-F01: fail CLOSED on a KV read failure — a rejected read must
+  // not become count 0 (the caps would silently switch off, and the
+  // post-increment would then reset the day count to 1). Missing keys
+  // still resolve null (fresh day).
+  const settled = await Promise.allSettled(keys.map((k) => env.KAHWA_STATE.get(k)));
+  for (const r of settled) if (r.status === "rejected") throw new Error("breaking-budget-kv-unavailable");
+  const raws = settled.map((r) => r.value);
   const blocks = raws.slice(0, 4).map((r) => Number(r || 0));
   const flex = Number(raws[4] || 0);
   const major = Number(raws[5] || 0);
@@ -13027,7 +13033,15 @@ async function runBreaking(env, opts = {}) {
     log("breaking_none", { ...base, unimportant: unimportant || 0, event_dupes: eventDupes || 0, match_dupes: matchDupes || 0 });
     return { ok: false, reason: "no fresh breaking item" };
   }
-  const budget = await breakingBudget(env, date, block);
+  // w74-F01: an unreadable budget holds the pick (fail closed) — no
+  // lane, no post, no counter write.
+  let budget;
+  try {
+    budget = await breakingBudget(env, date, block);
+  } catch {
+    log("breaking_budget_unavailable", { ...base });
+    return { ok: false, reason: "breaking budget unavailable" };
+  }
   const lane = breakingLaneFor(picked.score, budget);
   log("breaking_pick", { ...base, score: picked.score, reasons: (picked.scoreReasons || []).join(","), source: picked.sourceName, age_min: Math.round(picked.ageMin * 10) / 10, lane: lane || "none", block, ordinary_total: budget.ordinaryTotal, major: budget.major });
   if (!lane) {
@@ -13237,7 +13251,7 @@ export default {
       // Slow work after the response (5-second rule): runSlot does
       // the feeds + LLM + Facebook post in waitUntil.
       ctx.waitUntil(runSlot(env, p.page, p.slot, "slot-check", p.date));
-      const status = live ? "backup-started" : "backup-skipped-dry-run";
+      const status = live ? "backup-started" : "backup-dry-run-started";
       return Response.json({ slot: p.slot, date: p.date, page: p.page, status, leg: "workers", post_id: null });
     }
 
@@ -13455,9 +13469,23 @@ export default {
       if (storyId.length > 128) return Response.json({ ok: false, error: "story_id must be at most 128 characters" }, { status: 400 });
       // Already posted? A retry with the same key returns the
       // original post_id and posts nothing — even while live.
-      const existing = await env.KAHWA_STATE.get(deskKey(idemKey), "json").catch(() => null);
+      let existing;
+      try {
+        existing = await env.KAHWA_STATE.get(deskKey(idemKey), "json");
+      } catch {
+        // Fail CLOSED (w77-F01): a KV read error must not disable the
+        // dedup — proceeding would risk a second post of the same story.
+        return Response.json({ ok: false, error: "idempotency KV read failed" }, { status: 503 });
+      }
       if (existing && existing.status === "done") {
         return Response.json({ page, date, status: "already-posted", post_id: existing.post_id || null, idempotency_key: idemKey });
+      }
+      // A fresh "claimed" means a concurrent caller is mid-post (w77-F01):
+      // do not post a second copy. A stale claim (older than
+      // CLAIM_STALE_MS) is a crashed attempt — let runDeskPost re-claim
+      // and proceed instead of wedging the key for its 48 h TTL.
+      if (existing && existing.status === "claimed" && Date.now() - (existing.updated_utc || 0) < CLAIM_STALE_MS) {
+        return Response.json({ page, date, status: "already-claimed", post_id: null, idempotency_key: idemKey });
       }
       const r = await runDeskPost(env, page, date, desk || null, message, link, idemKey, editionDate || null, storyId || null);
       return Response.json(r.body, { status: r.http });
@@ -13548,6 +13576,9 @@ export { reorderFreshestTop, checkPublishFreshness, breakingAgeMin, parseRssItem
 // F-WAVE F-7 (27 Nov 2026): test-only export for the breaking-picker
 // regression test (test-fwave-f7-f18-2026-11-27.mjs). No runtime behaviour.
 export { pickBreakingItem };
+// w74-F01: test-only export for the breaking-budget regression test
+// (test-fwave-f7-f18-2026-11-27.mjs). No runtime behaviour.
+export { breakingBudget, breakingLaneFor };
 
 // Audit E5+E6 (2026-11-27): news-leg guards — same separate-statement
 // convention as the radical fix above, so the existing export list
