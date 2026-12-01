@@ -297,5 +297,22 @@ const pickSafe = async (env, page, date) => {
   check("w74-F01 present counts are exact", counted.blocks[0] === 1 && counted.blocks[1] === 2 && counted.flex === 1 && counted.major === 2 && counted.ordinaryTotal === 4 && breakingLaneFor(80, counted) === "major", JSON.stringify(counted));
 }
 
+
+// ---------- w74-F04: pickBreakingItem seen JSON.parse is fail-closed ----------
+{
+  const corrupt = makeKv({ "kahwa:seen:2026-11-27": "not-json{{{" });
+  const r = await pickBreakingItem(baseEnv(corrupt), "2026-11-27", Date.now());
+  check("w74-F04 corrupt seen payload holds the pick", r.picked === null && r.reason === "seen-kv-unavailable", JSON.stringify(r && r.reason));
+  const strPayload = makeKv({ "kahwa:seen:2026-11-27": '"abc"' });
+  const r2 = await pickBreakingItem(baseEnv(strPayload), "2026-11-27", Date.now());
+  check("w74-F04 non-array seen payload holds the pick", r2.picked === null && r2.reason === "seen-kv-unavailable", JSON.stringify(r2 && r2.reason));
+  const objPayload = makeKv({ "kahwa:seen:2026-11-27": '{"a":1}' });
+  const r3 = await pickBreakingItem(baseEnv(objPayload), "2026-11-27", Date.now());
+  check("w74-F04 object seen payload holds the pick", r3.picked === null && r3.reason === "seen-kv-unavailable", JSON.stringify(r3 && r3.reason));
+  const valid = makeKv({ "kahwa:seen:2026-11-27": "[]" });
+  const r4 = await pickBreakingItem(baseEnv(valid), "2026-11-27", Date.now());
+  check("w74-F04 valid seen payload does not hold the pick", r4.picked === null && r4.reason === "no fresh important breaking item", JSON.stringify(r4 && r4.reason));
+}
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exitCode = fail ? 1 : 0;
