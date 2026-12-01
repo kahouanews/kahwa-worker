@@ -22,8 +22,8 @@
  *   2. Dedup: read the slot key in KV. Skip if CircleCI (or this
  *      Worker) already claimed/posted the slot. Claims older than
  *      15 min are treated as stale (a leg that crashed mid-run).
- *   3. Fetch at most 2 RSS/JSON feeds for the slot's category
- *      (byte-capped, first fresh item wins; second feed corroborates).
+ *   3. Fetch at most 3 RSS/JSON feeds for the slot's category
+ *      (byte-capped, first fresh item wins; later feeds corroborate).
  *      Item images are extracted for the Voholabs photo path
  *      (media:content/thumbnail, image enclosure, <img> fallback).
  *   4. Build the Arabic text: one small LLM call; on ANY LLM failure
@@ -43,7 +43,7 @@
  *   - No secrets in code. Tokens come only from Worker Secrets
  *     (wrangler secret put) — see wrangler.toml / README.md.
  *   - No fetching of the 349-source pack, no full-feed history:
- *     at most 2 feeds, at most 5 items each, bodies capped at 96 KB.
+ *     at most 3 feeds, at most 5 items each, bodies capped at 96 KB.
  *   - No double-posting by design: claim-before-post + KV slot keys
  *     + a daily seen-list. If KV is unreachable, FAIL CLOSED
  *     (post nothing) — a missed slot is better than a double post.
@@ -123,10 +123,10 @@ const MAX_POST_CHARS = 600;         // Facebook text post ceiling (ours)
 // project's real source list. Before first live use, REPLACE them
 // with feeds from the project's 349 official sources (owner-approved
 // list) and verify each URL actually returns RSS/Atom. Keep the list
-// SHORT: at most 2 feeds per category — the CPU budget forbids more.
+// SHORT: at most 3 feeds per category — the CPU budget forbids more.
 // News rule (HANDOVER §3): >=2 reputable outlets, primary/official
-// only. The Worker fetches both feeds and prefers a story that
-// appears in both (see corroboration below); a single-source story
+// only. The Worker fetches the feeds and prefers a story that
+// appears in more than one (see corroboration below); a single-source story
 // is still posted in backup mode, flagged single_source in the log,
 // because the backup leg trades strictness for availability — the
 // CircleCI primary leg enforces the full >=2-outlet rule.
@@ -153,8 +153,11 @@ const FEEDS = {
     // from the VM — the GN site:uefa.com mirror is the verified
     // free route (draw page live in the mirror 12:06 CET, 20 Nov).
     // Feed 3 is corroboration + fallback only: GN items carry no
-    // images, so the slot photo gate means a GN item can corroborate
-    // a BBC/Guardian pick but never post as the pick itself.
+    // images, so while photos are on the slot photo gate means a GN
+    // item can corroborate a BBC/Guardian pick but never post as the
+    // pick itself. Under TEXT_ONLY (live) its imageless items may
+    // post as text (see pickFreshItem); when photos return, the
+    // photo gate blocks them again automatically.
     { name: "يويفا (أخبار جوجل)", url: "https://news.google.com/rss/search?q=when:24h+site:uefa.com&hl=en-US&gl=US&ceid=US:en", type: "rss" },
   ],
   tech: [
