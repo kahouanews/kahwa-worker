@@ -2038,10 +2038,6 @@ async function callWorkersAI(env, model, item, fallbacks, systemPrompt, bannedCh
   return last;
 }
 
-// One OpenAI-compatible chat-completions call with caller-supplied
-// messages. Timeout 30 s. Returns { ok: true, text } or
-// { ok: false, status, retryAfter, dailyExhausted, resetAt }.
-// Never throws past the caller.
 // Response-shape classifier for OpenAI-compatible chat completions.
 // Fanar's official schema (api.fanar.qa/openapi.json, read 2026-11-13):
 // ChatCompletionResponse { id, choices[], created, model },
@@ -2064,9 +2060,12 @@ async function callWorkersAI(env, model, item, fallbacks, systemPrompt, bannedCh
 //                    prompt — the 19:37:09Z probe failure)
 //   empty_content  — content is "" or whitespace-only
 //   null_content   — content is null (spec-legal per Fanar's schema)
-//   content_parts  — content is an array of parts (spec-legal);
-//                    text parts are joined; an empty join is
-//                    empty_content, a short join is short_reply
+//   content_parts  — NOT a returned shape: content is an array of
+//                    parts (spec-legal); text parts are joined and
+//                    the JOIN is classified — a valid join is ok, an
+//                    empty join is empty_content (reasoning_only
+//                    when reasoning_content is present), a short
+//                    join is short_reply
 //   empty_choices  — choices missing or an empty array (the
 //                    shared-gateway shed pattern)
 //   no_message     — choices[0] has no message object
