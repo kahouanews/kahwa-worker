@@ -5892,7 +5892,7 @@ async function repairSlotLlm(env, picked, draftText, deadlineMs) {
 // — it never posted and stays eligible later). Every re-pick still
 // passes the scorer (>= 25), facts, age and photo gates inside
 // pickFreshItem. Returns {ok:true, picked, seen, message, llmText} or
-// {ok:false, reason:"arabic gate", grade, bestRatio, leg, story} where
+// {ok:false, reason:<last failure reason>, grade, bestRatio, leg, story} where
 // story is the last pick tried (for the §2e(ii) failed record).
 // Man City gate v2 (2026-11-29, trio TQ1–TQ5): retry-with-facts.
 // When a slot draft fails checkResultClaims AND stripping leaves
@@ -6140,6 +6140,12 @@ async function slotLadder(env, page, date, picked, seen, base, attempt, extraMat
   // all picks and both legs.
   let resultRetryUsed = false;
   let best = null;
+  // w37-F03 (round-3 w06): the real last failure reason, carried to the
+  // tail return instead of the hardcoded "arabic gate". tailReason
+  // covers the two loop-break exits (deadline, no further candidate);
+  // lastReason tracks the last graded pick (main or repair leg).
+  let lastReason = null;
+  let tailReason = null;
   // MATCH-DEDUP (2026-11-23): the registry of team pairs posted in
   // the last 72 h, plus pairs posted by THIS burst call (in-memory),
   // plus pairs rejected earlier in THIS slot run (a rejected pick
@@ -6157,7 +6163,7 @@ async function slotLadder(env, page, date, picked, seen, base, attempt, extraMat
   // freshness re-check in postPickedItem sees the freshest pool.
   let ladNewer = newerItems || [];
   for (let p = 0; p < SLOT_LADDER_MAX_PICKS; p++) {
-    if (Date.now() > deadline) { log("slot_failed", { ...base, reason: "slot deadline (60s), ladder stopped", picks: p, repairs }); break; }
+    if (Date.now() > deadline) { log("slot_failed", { ...base, reason: "slot deadline (60s), ladder stopped", picks: p, repairs }); tailReason = "deadline"; break; }
     // returnBest: the ladder grades the best failed draft itself (Grade B
     // -> repair, Grade C -> re-pick) instead of receiving a bare null.
     let llmText = await callLLM(env, cur, { systemPrompt: LLM_SLOT_PROMPT, arabicOnly: true, returnBest: true });
@@ -6197,6 +6203,7 @@ async function slotLadder(env, page, date, picked, seen, base, attempt, extraMat
     const grade = gradeSlotDiag(diag);
     const ratio = Math.max(diag.headlineRatio || 0, diag.bodyRatio || 0);
     if (!best || ratio > best.ratio) best = { grade, ratio, leg: "main", reason: diag.reason };
+    lastReason = diag.reason;
     log("slot_grade", { ...base, pick: p + 1, grade, reason: diag.reason, ratio: +ratio.toFixed(2) });
     if (grade === "B" && llmText && repairs < SLOT_LADDER_MAX_REPAIRS && Date.now() < deadline && !retryFailedThisPick) {
       repairs++;
@@ -6239,17 +6246,18 @@ async function slotLadder(env, page, date, picked, seen, base, attempt, extraMat
         const rreason = rMatchDup ? "match-dup" : rLiveFailed ? rLiveReason : rFactFailed ? "fact-check" : rdiag.reason;
         const rratio = Math.max(rdiag.headlineRatio || 0, rdiag.bodyRatio || 0);
         if (!best || rratio > best.ratio) best = { grade: rgrade, ratio: rratio, leg: rep.leg, reason: rreason };
+        lastReason = rreason;
         log("slot_grade", { ...base, pick: p + 1, grade: rgrade, reason: rreason, ratio: +rratio.toFixed(2), repaired: true });
       }
     }
     if (p === SLOT_LADDER_MAX_PICKS - 1) break;
     excluded.add(cur.hash);
     const r2 = await pickFreshItem(env, page, date, excluded, new Set([...rejectedMatchKeys, ...extraMatches]));
-    if (!r2.picked) { log("slot_failed", { ...base, reason: "re-pick found no further candidate", picks: p + 1 }); break; }
+    if (!r2.picked) { log("slot_failed", { ...base, reason: "re-pick found no further candidate", picks: p + 1 }); tailReason = "no-further-candidate"; break; }
     cur = r2.picked; curSeen = r2.seen;
     if (r2.allCandidates && r2.allCandidates.length) ladNewer = r2.allCandidates;
   }
-  return { ok: false, reason: "arabic gate", grade: best ? best.grade : "C", bestRatio: best ? +best.ratio.toFixed(2) : 0, leg: best ? best.leg : "main", story: cur };
+  return { ok: false, reason: tailReason || lastReason || "deadline", grade: best ? best.grade : "C", bestRatio: best ? +best.ratio.toFixed(2) : 0, leg: best ? best.leg : "main", story: cur };
 }
 
 // Minimal text check for chat replies. Deliberately NOT validLlmText():
@@ -8719,9 +8727,9 @@ async function postPickedItem(env, page, date, picked, seen, recordKey, base, at
       // F2 §2e(ii): a terminal gate failure leaves a VISIBLE KV record
       // (the 14:30 slot left none) so runSlot's "failed twice" cap
       // engages and the T+90 sweep retries from a real state.
-      if (!isBurstRecord) await env.KAHWA_STATE.put(recordKey, JSON.stringify({ page, status: "failed", reason: "arabic gate", attempts: attempt, grade: lad.grade, bestRatio: lad.bestRatio, leg: lad.leg, story_hash: lad.story.hash, story_title: lad.story.title, updated_utc: now }), { expirationTtl: KV_TTL_SLOT_S }).catch(() => {});
-      log("slot_failed", { ...base, reason: "arabic gate: no usable Arabic headline+body, skipped", grade: lad.grade, bestRatio: lad.bestRatio, leg: lad.leg });
-      return { ok: false, reason: "arabic gate" };
+      if (!isBurstRecord) await env.KAHWA_STATE.put(recordKey, JSON.stringify({ page, status: "failed", reason: lad.reason, attempts: attempt, grade: lad.grade, bestRatio: lad.bestRatio, leg: lad.leg, story_hash: lad.story.hash, story_title: lad.story.title, updated_utc: now }), { expirationTtl: KV_TTL_SLOT_S }).catch(() => {});
+      log("slot_failed", { ...base, reason: lad.reason + ": no usable Arabic headline+body, skipped", grade: lad.grade, bestRatio: lad.bestRatio, leg: lad.leg });
+      return { ok: false, reason: lad.reason };
     }
     // The ladder may have re-picked: the WINNING pick + seen set drive
     // the photo gates, the seen write and the done record below.
