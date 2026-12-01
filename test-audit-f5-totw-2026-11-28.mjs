@@ -218,5 +218,36 @@ check("6a E5 regression: TOTW claims 3, names 2 -> award-count (source XI unpars
   })(),
   "got=" + JSON.stringify(checkAwardNames("ثلاثة لاعبين من ريال مدريد وبرشلونة في التشكيلة المثالية", "دخل ثلاثة لاعبين من صفوف ريال مدريد وبرشلونة ضمن التشكيلة المثالية حسب اليويفا: كيليان مبابي وجود بيلينغهام.", TOTW_SRC_E5)));
 
+// ---------- (7) w6w28: GK line + one-liner splitter (w31-F02) ----------
+// Before the fix the GK line "حارس المرمى: أليسون بيكر" parsed to 10 names
+// (GK absent — "المرمى" survived the position-strip and was stop-dropped),
+// and a hyphen/dot/colon one-liner XI parsed as ONE segment -> null.
+const GK_XI_11 = [
+  "حارس المرمى: أليسون بيكر (ليفربول)",
+  "دفاع: فيرجيل فان دايك (ليفربول)",
+  "دفاع: ويليام ساليبا (أرسنال)",
+  "دفاع: غابرييل ماغالايس (أرسنال)",
+  "دفاع: ترينت ألكسندر (ليفربول)",
+  "وسط: محمد صلاح (ليفربول)",
+  "وسط: كيليان مبابي (ريال مدريد)",
+  "وسط: إيرلينغ هالاند (مانشستر سيتي)",
+  "هجوم: بوكايو ساكا (أرسنال)",
+  "هجوم: لامين يامال (برشلونة)",
+  "هجوم: جود بيلينغهام (ريال مدريد)",
+].join("\n");
+check("7a GK line 'حارس المرمى:' parses to 11 names, GK first",
+  (() => { const d = extractDraftXiPlayers("تشكيلة الأسبوع", GK_XI_11, []); return d && d.length === 11 && d[0].includes("اليسون"); })(),
+  "got=" + JSON.stringify(extractDraftXiPlayers("تشكيلة الأسبوع", GK_XI_11, [])));
+check("7b GK line 'حارس مرمى:' (no ال) also keeps the goalkeeper",
+  (() => { const d = extractDraftXiPlayers("تشكيلة الأسبوع", "حارس مرمى: أليسون بيكر\nدفاع: فيرجيل فان دايك\nوسط: محمد صلاح\nهجوم: كيليان مبابي\nهجوم: إيرلينغ هالاند\nوسط: جود بيلينغهام", []); return d && d.length === 6 && d[0].includes("اليسون"); })());
+check("7c Hyphen one-liner XI parses (6 names, not null)",
+  (() => { const d = extractDraftXiPlayers("تشكيلة الأسبوع", "أليسون بيكر - فيرجيل فان دايك - ويليام ساليبا - غابرييل ماغالايس - ترينت ألكسندر - محمد صلاح", []); return d && d.length === 6; })());
+check("7d Dot one-liner XI parses (6 names, not null)",
+  (() => { const d = extractDraftXiPlayers("تشكيلة الأسبوع", "أليسون بيكر. فيرجيل فان دايك. ويليام ساليبا. غابرييل ماغالايس. ترينت ألكسندر. محمد صلاح", []); return d && d.length === 6; })());
+check("7e Colon one-liner XI parses (6 names, not null)",
+  (() => { const d = extractDraftXiPlayers("تشكيلة الأسبوع", "أليسون بيكر: فيرجيل فان دايك: ويليام ساليبا: غابرييل ماغالايس: ترينت ألكسندر: محمد صلاح", []); return d && d.length === 6; })());
+check("7f Plain 6-line XI still parses (no splitter regression)",
+  (() => { const d = extractDraftXiPlayers("تشكيلة الأسبوع", "أليسون بيكر (ليفربول)\nفيرجيل فان دايك (ليفربول)\nويليام ساليبا (أرسنال)\nغابرييل ماغالايس (أرسنال)\nترينت ألكسندر (ليفربول)\nمحمد صلاح (ليفربول)", []); return d && d.length === 6; })());
+
 console.log(`\n${pass} passed, ${fail} failed`);
 if (fail) process.exit(1);
