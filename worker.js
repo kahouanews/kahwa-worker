@@ -7027,8 +7027,14 @@ async function callShapeless(env, page, message, dueAtMs, mediaUrl) {
       if (buf.byteLength > 10e6) return { ok: false, code: "media_too_big" };
       const ext = /png/i.test(m.headers.get("content-type") || "") ? "png" : "jpg";
       const fn = `kahwa-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}.${ext}`;
-      const u = await fetch(`${base}/studio/attachments/${fn}`, {
-        method: "PUT", signal: mCtrl.signal,
+      // The upload gets its own FETCH_TIMEOUT_MS budget (fetchWithTimeout):
+      // sharing the download's timer starved the PUT whenever the origin
+      // was slow — a legal download + upload could exceed one 8 s window
+      // although each step was inside it (the goalbot gives the fetch 30 s
+      // and the PUT 60 s; the Hermoso leg below uses fetchWithTimeout per
+      // step — this media block was the only shared-timer step).
+      const u = await fetchWithTimeout(`${base}/studio/attachments/${fn}`, {
+        method: "PUT",
         headers: { ...A, "content-type": m.headers.get("content-type") || "image/jpeg" },
         body: buf,
       });
@@ -7121,6 +7127,15 @@ async function callHermoso(env, page, message, dueAtMs, mediaUrl) {
       if (u.status === 429) {
         const retryAfter = parseRetryAfter(u.headers.get("retry-after"));
         return { ok: false, status: 429, retryAfter, dailyExhausted: false, resetAt: retryAfter ? Date.now() + retryAfter * 1000 : 0 };
+      }
+      // 402 / insufficient_credits on the media step is the same exhausted
+      // account as on the create step (the goalbot hermosoPost errOf pauses
+      // the leg for any 402, media included): pause until the 1st of next
+      // month instead of a plain media_upload_failed the dispatcher
+      // retries after 3 failures / 15 min. No claim exists yet (the claim
+      // is made after the media step), so there is nothing to refund.
+      if (u.status === 402 || uj?.error?.type === "insufficient_credits") {
+        return { ok: false, status: 402, dailyExhausted: true, resetAt: nextMonthStartMs(Date.now()) };
       }
       if (!uj?.url) return { ok: false, status: u.status, code: "media_upload_failed" };
       mediaArr = [{ url: uj.url, type: "image" }];
