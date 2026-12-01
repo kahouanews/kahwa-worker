@@ -10190,9 +10190,9 @@ const STORY_EVENT_CLASSES = [
   { id: "resignation", en: [/\bresigns?\b/i, /resignation/i, /steps? down/i, /\bquits?\b/i], ar: ["استقال", "استقالة", "يستقيل"] },
   { id: "arrest", en: [/\barrested\b/i, /\barrest\b/i, /\bcharged\b/i, /\bdetained\b/i, /\bcustody\b/i], ar: ["اعتقال", "اعتقل", "اتهام", "اتهم", "القبض"] },
   { id: "retirement", en: [/\bretires?\b/i, /retirement/i, /hangs? up (?:his |her )?boots/i, /calls? time on/i], ar: ["اعتزال", "اعتزل", "يعتزل"] },
-  { id: "award", en: [/player of the (?:week|month|season)/i, /wins? (?:an |the )?award/i, /named player/i, /golden boot/i, /ballon d.?or/i], ar: ["أفضل لاعب", "لاعب الأسبوع", "لاعب الشهر", "جائزة", "الكرة الذهبية"] },
-  { id: "ban", en: [/\bbanned\b/i, /\bban\b/i, /\bsuspended\b/i, /suspension/i, /points deduction/i, /\bdeducted\b/i, /\bfined\b/i], ar: ["إيقاف", "عقوبة", "عقوبات", "غرامة", "خصم نقاط"] },
-  { id: "death", en: [/\bdies\b/i, /\bdeath\b/i, /passes? away/i, /passed away/i, /dead at\b/i], ar: ["وفاة", "توفي", "توفيت"] },
+  { id: "award", en: [/player of the (?:week|month|season)/i, /wins? (?:an |the )?award/i, /named player/i, /golden boot/i, /ballon d.?or/i], ar: ["أفضل لاعب", "لاعب الأسبوع", "لاعب الشهر", "جائزة", "جوائز", "الكرة الذهبية"] },
+  { id: "ban", en: [/\bbanned\b/i, /\bban\b/i, /\bsuspended\b/i, /suspension/i, /points deduction/i, /\bdeducted\b/i, /\bfined\b/i], ar: ["إيقاف", "عقوبة", "عقوبات", "غرامة", "غرامات", "خصم نقاط"] },
+  { id: "death", en: [/\bdies\b/i, /\bdeath\b/i, /passes? away/i, /passed away/i, /dead at\b/i], ar: ["وفاة", "وفيات", "توفي", "توفيت"] },
 ];
 // Person-centric classes: the story is about a NAMED person, so the
 // identity carries the person's name — two signings by one club on
