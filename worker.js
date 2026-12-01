@@ -3452,24 +3452,35 @@ function extractArDeductionNumber(text) {
     if (AR_WORD_NUMS[w] !== undefined) return AR_WORD_NUMS[w];
     return null;
   }
-  const d = t.match(/(خصم|حسم|حسمت|خصمت)\s+(نقطتين|نقطة)/);
+  const d = t.match(/(خصم|حسم|حسمت|خصمت)\s+(?:ال)?(نقطتين|نقطة)/);
   if (d) return d[2] === "نقطتين" ? 2 : 1;
   return null;
 }
 function extractEnDeductionNumber(text) {
   const s = String(text || "").toLowerCase();
-  let m = s.match(/\b(one|two|three|four|five|six|seven|eight|nine|ten)[ -]points?\b/);
+  const numOf = (m) => (/^\d+$/.test(m[1]) ? +m[1] : EN_WORD_NUMS[m[1]]);
+  // Anchored deduction phrases FIRST: a bare "N points" mention (e.g. a
+  // standings gap) must never win over the actual deduction number.
+  let m = s.match(/deduction of\s+(one|two|three|four|five|six|seven|eight|nine|ten|\d+)\s*points?/);
+  if (m) return numOf(m);
+  m = s.match(/\b(one|two|three|four|five|six|seven|eight|nine|ten|\d+)[ -]points?\s+deduction\b/);
+  if (m) return numOf(m);
+  m = s.match(/\bdocked\s+(one|two|three|four|five|six|seven|eight|nine|ten|\d+)\s*points?\b/);
+  if (m) return numOf(m);
+  m = s.match(/\b(one|two|three|four|five|six|seven|eight|nine|ten|\d+)\s*points?\s+deducted\b/);
+  if (m) return numOf(m);
+  m = s.match(/\bdeducted\s+(one|two|three|four|five|six|seven|eight|nine|ten|\d+)\s*points?\b/);
+  if (m) return numOf(m);
+  m = s.match(/\b(one|two|three|four|five|six|seven|eight|nine|ten)[ -]points?\b/);
   if (m) return EN_WORD_NUMS[m[1]];
   m = s.match(/\b(\d+)\s*points?\b/);
   if (m) return +m[1];
-  m = s.match(/deduction of\s+(one|two|three|four|five|six|seven|eight|nine|ten|\d+)\s*points?/);
-  if (m) return /^\d+$/.test(m[1]) ? +m[1] : EN_WORD_NUMS[m[1]];
   return null;
 }
 function checkPointsDeduction(headline, body, item) {
   const out = extractArDeductionNumber((headline || "") + " " + (body || ""));
   if (out === null) return { ok: true };
-  const srcText = (item?.title || "") + " " + slotSourceText(item || {});
+  const srcText = cleanText(item?.title || "") + " " + slotSourceText(item || {});
   const src = extractEnDeductionNumber(srcText) ?? extractArDeductionNumber(srcText);
   if (src === null) return { ok: true }; // source states no number — nothing to compare
   return out === src ? { ok: true } : { ok: false, bad: [`points:${out}!=${src}`] };
@@ -3542,6 +3553,17 @@ function editDistIsOne(a, b) {
   }
   return true;
 }
+// Display spelling for folded table words (w23-F01): MATCH_TEAMS_EN stores
+// normArKey-folded forms ("السمالك", "المسري", "النسر") — the fold is for
+// MATCHING, but clubNameIndex also uses the table word as REPLACEMENT text,
+// so a near-miss correction would publish the non-word. Map the three known
+// folded words back to correct spelling here; normArKey folds both spellings
+// identically, so matching is unchanged and no other MATCH_TEAMS_EN consumer
+// is touched. Only "المسري" fires today: it is the only folded word inside a
+// multi-word base ("الاهلي المسري" x8); "السمالك"/"النسر" are single-word
+// names (skipped by the length filter) and are kept so a future multi-word
+// entry cannot reintroduce the defect.
+const AR_DISPLAY_FIXES = { "السمالك": "الزمالك", "المسري": "المصري", "النسر": "النصر" };
 let _clubNameIndex = null;
 function clubNameIndex() {
   if (_clubNameIndex) return _clubNameIndex;
@@ -3551,7 +3573,7 @@ function clubNameIndex() {
     const base = String(ar).split("|")[0].replace(/ للسيدات$/, "").trim();
     if (!base || seen.has(base)) continue;
     seen.add(base);
-    const table = base.split(/\s+/).filter(Boolean);
+    const table = base.split(/\s+/).filter(Boolean).map((w) => AR_DISPLAY_FIXES[w] || w);
     if (table.length < 2 || table.length > 4) continue;
     const norm = table.map((w) => normArKey(w));
     table.forEach((w, pos) => {
