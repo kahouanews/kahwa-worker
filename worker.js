@@ -5044,7 +5044,7 @@ function xiNameMatches(arName, latinName) {
 // cannot smuggle itself in that way. Returns null when fewer than 5
 // players parse (prose draft, not list-shaped — fail open).
 const AWARD_XI_SEG_SKIP = ["تشكيل", "الاسبوع", "الجولة", "الاعلي", "تقييم", "حسب", "دوري", "ابطال", "اوروبا"];
-const AWARD_XI_POS_LEAD = ["حارس", "حراسه", "دفاع", "وسط", "هجوم", "خط"];
+const AWARD_XI_POS_LEAD = ["حارس", "حراسه", "مرمي", "دفاع", "وسط", "هجوم", "خط"];
 function extractDraftXiPlayers(headline, body, sourceNames = []) {
   const text = normTemporalAr((headline || "") + "\n" + (body || ""));
   const clean = text.replace(/\([^)]*\)/g, " ");
@@ -5053,7 +5053,7 @@ function extractDraftXiPlayers(headline, body, sourceNames = []) {
     const k = normArKey(t).replace(/^ال/, "");
     return AWARD_AR_STOP.has(k) || awardTeamArToks().has(k) || AWARD_AR_STOP.has(normArKey(t)) || awardTeamArToks().has(normArKey(t));
   };
-  for (const seg of clean.split(/[\n،,;؛]/)) {
+  for (const seg of clean.split(/[\n،,;؛:.\-]/)) {
     const toks = [...seg.matchAll(/[\u0600-\u06FF]+/g)].map((m) => m[0]);
     if (toks.length === 0) continue;
     if (AWARD_XI_SEG_SKIP.some((w) => toks.join(" ").includes(w))) continue;
