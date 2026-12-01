@@ -13071,6 +13071,7 @@ export default {
       const date = url.searchParams.get("date") || algiersDate(new Date());
       if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return Response.json({ ok: false, error: "date must be YYYY-MM-DD" }, { status: 400 });
       const now = Date.now();
+      const live = isLive(env);
       const states = await Promise.all(
         PAGES.flatMap((page) =>
           Array.from({ length: SLOT_COUNT }, (_, i) => readSlotStateStrict(env, page, date, i + 1)
@@ -13091,7 +13092,12 @@ export default {
           // is re-checked past T+90 like any missed slot — the 13:30
           // slot (Voholabs id recorded as done, no post on the page)
           // was invisible to the sweep because every "done" was skipped.
-          if (s?.status === "dry-run-done") return false;
+          // A "dry-run-done" record blocks only while publishing is OFF
+          // (w76-F02): the slot contract and both sibling sites (runSlot,
+          // /slot-check) are live-aware — in live mode a dry-run slot never
+          // posted, so past T+90 the sweep must select it for recovery
+          // instead of dropping it forever.
+          if (s?.status === "dry-run-done" && !live) return false;
           if (s?.status === "done" && s?.verified === "fb-id") return false;
           if (s?.status === "claimed" && now - (s.updated_utc || 0) < CLAIM_STALE_MS) return false;
           // Only slots more than 90 minutes past their start.
