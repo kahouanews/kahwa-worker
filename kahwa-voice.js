@@ -61,12 +61,14 @@ export default {
     if (u.pathname === '/tts' && req.method === 'POST') {
       const b = await req.json();
       const model = b.model || 'gemini-3.8-flash-tts';
-      const r = await fetch(`${G}/models/${model}:generateContent`, {
-        method: 'POST', headers: { 'x-goog-api-key': env.GEMINI_KEY, 'content-type': 'application/json' },
-        body: JSON.stringify({ contents: [{ parts: [{ text: b.text }] }],
-          generationConfig: { responseModalities: ['AUDIO'], speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: b.voice || 'Charon' } } } } })
-      });
-      return new Response(await r.text(), { status: r.status, headers: { 'content-type': 'application/json' } });
+      const body = JSON.stringify({ contents: [{ parts: [{ text: b.text }] }],
+        generationConfig: { responseModalities: ['AUDIO'], speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: b.voice || 'Charon' } } } } });
+      let r = await gen(env, model, body), used = model, txt = await r.text();
+      if (r.status === 404 || (r.status === 400 && RETIRED.test(txt))) { // self-heal, same as /raw (2026-10-27 forever rule)
+        let alt = null; try { alt = pick(await listModels(env), model); } catch {} // lookup failure: fall through with the original error
+        if (alt) { const r2 = await gen(env, alt, body); const t2 = await r2.text(); if (r2.status !== 404) { r = r2; txt = t2; used = alt; } }
+      }
+      return new Response(txt, { status: r.status, headers: { 'content-type': 'application/json', 'x-kahwa-model': used } });
     }
     return new Response('ok');
   }
