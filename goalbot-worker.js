@@ -1255,7 +1255,7 @@ export class QuotaDO {
     if (String(b.op || "").startsWith("sp_")) return Response.json(await spHandle(this.st, b));
     if (String(b.op || "").startsWith("kc_")) return Response.json(await kcHandle(this.st, b)); // state store // story plan (same DO, own key sp:plan)
     const a0 = (await this.st.get(key)) || [];
-    let a = a0.filter((t) => now - t < QUOTA_WIN && t <= now + 60000).sort((x, y) => x - y);
+    let a = (Array.isArray(a0) ? a0 : []).filter((t) => now - t < QUOTA_WIN && t <= now + 60000).sort((x, y) => x - y); // non-array stored value (external corruption) -> treat as empty, never throw (next reserve overwrites it)
     const save = () => this.st.put(key, a);
     const res = (o) => Response.json({ kind: b.kind, max, count: a.length, left: Math.max(0, max - a.length), resetAt: a.length ? new Date(a[0] + QUOTA_WIN).toISOString() : null, last: a.length ? a[a.length - 1] : null, ...o });
     if (b.op === "reserve") {
@@ -1351,7 +1351,7 @@ function spFresh(st, now) {
   if (st.day !== day) { st.day = day; st.n = 0; st.big = false; st.log = []; }
   st.keys = Object.fromEntries(Object.entries(st.keys || {}).filter(([, t]) => now - t < SP.keyTtl));
   st.q = (st.q || []).filter((x) => x.exp > now && spDay(x.t) === day);
-  st.log = st.log || []; st.n = st.n || 0; st.last = st.last || 0;
+  st.log = st.log || []; st.n = Number.isFinite(+st.n) ? +st.n : 0; st.last = st.last || 0;
   return st;
 }
 // pure decision (exported for tests): returns {ok, why}
@@ -1410,7 +1410,7 @@ async function spDO(env, body) {
 }
 async function spKV(env, b) {
   const now = Date.now(), k = "spfb:" + spDay(now); let st = {}; try { st = JSON.parse((await env.STATE.get(k)) || "{}"); } catch {}
-  st.n = st.n || 0; st.last = st.last || 0; st.keys = st.keys || {};
+  st.n = Number.isFinite(+st.n) ? +st.n : 0; st.last = st.last || 0; st.keys = st.keys || {};
   const cap = b.big || st.big ? SP.big : SP.normal, put = () => env.STATE.put(k, JSON.stringify(st), { expirationTtl: 2 * 86400 }).catch(() => {});
   if (b.op === "sp_check") {
     if (b.key && st.keys[b.key]) return { ok: false, why: "duplicate", fallback: "kv" };
