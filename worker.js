@@ -12968,9 +12968,13 @@ function extractFormClaims(headline, body) {
   for (const { name, text: partText } of parts) {
     const clauses = String(partText).split(/[.!؟؛،\n]+/).map((s) => s.trim()).filter(Boolean);
     for (const cl of clauses) {
-      const wm = cl.match(/في\s+(?:آخر|أخر)\s+(\S+)\s+مبار(?:يات|اة)|(?:آخر|أخر)\s+(\S+)\s+مبار(?:يات|اة)|في\s+(\S+)\s+مبار(?:يات|اة)\s+الأخيرة|في\s+(\S+)\s+مبار(?:يات|اة)\s+متتالية|في\s+(\S+)\s+مبار(?:يات|اة)/);
+      const wm = cl.match(/(?:آخر|أخر)\s+(مباراتين)|(?:آخر|أخر)\s+(مباراة)|في\s+(?:آخر|أخر)\s+(\S+)\s+مبار(?:يات|اة)|(?:آخر|أخر)\s+(\S+)\s+مبار(?:يات|اة)|في\s+(\S+)\s+مبار(?:يات|اة)\s+الأخيرة|في\s+(\S+)\s+مبار(?:يات|اة)\s+متتالية|في\s+(?!آخر|أخر)(\S+)\s+مبار(?:يات|اة)/);
       if (!wm) continue;
-      const window = liveGoalsCount(wm[1] || wm[2] || wm[3] || wm[4] || wm[5]);
+      // w72-F03: number-less dual مباراتين (window 2, wm[1]) and singular
+      // مباراة (window 1, wm[2]) — the word itself is the group. The
+      // bare `في (\S+) مباراة` alternative carries a (?!آخر|أخر) guard so it
+      // cannot misfire on them (it would read "آخر" as the number).
+      const window = wm[1] ? 2 : wm[2] ? 1 : liveGoalsCount(wm[3] || wm[4] || wm[5] || wm[6] || wm[7]);
       if (window === null || window <= 0) continue;
       const noWindow = cl.replace(wm[0], " ");
       const teams = arTeamPositions(cl);
@@ -12979,6 +12983,12 @@ function extractFormClaims(headline, body) {
         if (/فاز|فازت|انتصر|انتصرت/.test(noWindow)) { out.push({ clause: cl, teamId, outcome: "wins", count: window, window, location: name }); continue; }
         if (/لم\s+يخسر|لم\s+تخسر|لم\s+يخسروا/.test(noWindow)) { out.push({ clause: cl, teamId, outcome: "losses", count: 0, window, location: name }); continue; }
       }
+      // w72-F03: a number-less window (آخر مباراتين / آخر مباراة) with a
+      // win verb alone asserts the streak (wins 2/2 or 1/1), mirroring
+      // the متتالية branch above — without it the clause yields no
+      // claim at all. The \s+ before مباراة keeps "آخر المباراة"
+      // (late in the match, not a window) out.
+      if ((wm[1] || wm[2]) && /فاز|فازت|انتصر|انتصرت/.test(noWindow)) { out.push({ clause: cl, teamId, outcome: "wins", count: window, window, location: name }); continue; }
       const zm = noWindow.match(/(?:دون|بلا|بدون|من دون)\s+(فوز|انتصار|هزيمة|خسارة|تعادل)/) || noWindow.match(/لم\s+يحقق\s+(?:\S+\s+){0,3}أي\s+(فوز|انتصار)/);
       if (zm) {
         const outcome = /فوز|انتصار/.test(zm[1]) ? "wins" : /هزيمة|خسارة/.test(zm[1]) ? "losses" : "draws";
