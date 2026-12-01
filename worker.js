@@ -2997,9 +2997,15 @@ function enDateClaim(sent, pubDate) {
 function bgNounsIn(clause) {
   // -> BG_FACT_NOUNS entries whose AR key occurs in the clause
   // (tashkeel/hamza-normalised). Substring guards: bare "شخص" must
-  // not be "شخصية" (personality); bare "عقد" must not be "معقد"
-  // (complicated) / "تعقد" (is held) / "انعقد" (convened); bare
-  // "عين" must not be "عينه" (his eye) / "العين" (the eye, Al Ain).
+  // not be "شخصي" (personal) / "شخصية" (personality) / "شخصيات"
+  // (personalities) / "شخصين" / "شخصان" (two people); bare "عقد" must not be
+  // "معقد" (complicated) / "تعقد" (is held) / "انعقد" (convened) /
+  // "يعقد" / "سيعقد" (holds / will hold a meeting) / "عقدة" (knot,
+  // complication); bare "عين" must not be "عينه" (his eye) / "العين"
+  // (the eye, Al Ain) / "عينين" / "عينان" / "عينيه" / "عيناه" / "عيناي" (two
+  // eyes). What these guards CANNOT tell apart (left to the trio):
+  // bare "شخص" = a person vs diagnosed "شُخّص", and clause-initial
+  // "عقد" = held (a meeting) vs a contract — both need syntax.
   const norm = normTemporalAr(clause);
   const out = [];
   for (const n of BG_FACT_NOUNS) {
@@ -3008,9 +3014,9 @@ function bgNounsIn(clause) {
       const k = normTemporalAr(key);
       let idx = norm.indexOf(k);
       while (idx !== -1) {
-        if (k === "شخص" && norm.slice(idx, idx + 5) === "شخصية") { idx = norm.indexOf(k, idx + 1); continue; }
-        if (k === "عقد" && idx > 0 && "متن".includes(norm[idx - 1])) { idx = norm.indexOf(k, idx + 1); continue; }
-        if (k === "عين" && (norm.slice(idx, idx + 4) === "عينه" || norm.slice(Math.max(0, idx - 2), idx) === "ال")) { idx = norm.indexOf(k, idx + 1); continue; }
+        if (k === "شخص" && (norm.slice(idx, idx + 5).startsWith("شخصي") || norm.slice(idx, idx + 5) === "شخصان")) { idx = norm.indexOf(k, idx + 1); continue; }
+        if (k === "عقد" && ((idx > 0 && "متني".includes(norm[idx - 1])) || norm[idx + 3] === "ة")) { idx = norm.indexOf(k, idx + 1); continue; }
+        if (k === "عين" && (norm.slice(idx, idx + 4) === "عينه" || ["عينين", "عينان", "عينيه", "عيناه", "عيناي"].includes(norm.slice(idx, idx + 5)) || norm.slice(Math.max(0, idx - 2), idx) === "ال")) { idx = norm.indexOf(k, idx + 1); continue; }
         hit = true;
         break;
       }
@@ -3042,7 +3048,7 @@ function factDatePhrase(clause, bm) {
   // match it hamza-tolerantly in the original clause). Null when the
   // phrase cannot be located — the caller then refuses to strip.
   const esc = bm.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/[أإآا]/g, "[أإآا]").replace(/ى/g, "[ىي]");
-  const m = clause.match(new RegExp(`(في\\s+)?${esc}\\s+(الماضي|الماضية|الجاري|الجارية|الحالي|الحالية|المقبل|القادم)`));
+  const m = clause.match(new RegExp(`(في\\s+)?${esc}(?:\\s+\\S+){0,4}?\\s+(الماضية|الماضي|الجارية|الجاري|الحالية|الحالي|المقبل|القادم)`));
   return m ? m[0] : null;
 }
 function factDateMarkersIn(clause, curMonth, prevMonth) {
@@ -3057,11 +3063,18 @@ function factDateMarkersIn(clause, curMonth, prevMonth) {
     seen.add(key);
     out.push({ month: bm.month, past: bm.past, phrase: factDatePhrase(clause, bm) });
   }
-  const m = clause.match(/في\s+الشهر\s+(الجاري|الجارية|الحالي|الحالية|الماضي|الماضية)/);
+  const m = clause.match(/(?:(?:في|خلال)\s+)?الشهر\s+(الجارية|الجاري|الحالية|الحالي|الماضية|الماضي)/);
   if (m) {
     const past = /الماضي|الماضية/.test(m[1]);
     const month = past ? prevMonth : curMonth;
     if (month) out.push({ month, past, phrase: m[0] });
+  }
+  // "هذا الشهر" (this month, with في/خلال or bare) is the same
+  // current-month marker — but NOT "مثل هذا الشهر" (the same month
+  // in another year), which is a different-year claim, not this month.
+  const m2 = clause.match(/(?:في|خلال)\s+هذا\s+الشهر|هذا\s+الشهر/);
+  if (m2 && curMonth && !/مثل\s*$/.test(clause.slice(0, m2.index))) {
+    out.push({ month: curMonth, past: false, phrase: m2[0] });
   }
   return out;
 }
