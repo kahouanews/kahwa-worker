@@ -5570,7 +5570,13 @@ function checkCausalClaims(headline, body, item) {
   const started = extractStartedWithPlayers(srcText);
   if (started !== null) {
     const arAlt = [...minuteWordMap().keys()].sort((a, b) => b.length - a.length).join("|");
-    const reducedRe = new RegExp(`(تقلص|انخفض|تراجع|نقص|هبط|بقي|تبقي|اصبح)\\s+(?:الي\\s+)?(?:فقط\\s+)?(\\d+|${arAlt})\\s+لاعب`);
+    // w33-F06: the number had to follow the reduction verb directly
+    // (only optional إلى / فقط could intervene), but natural Arabic puts
+    // the subject between them ("تقلص الفريق إلى 7 لاعبين", "تقلص عدد
+    // لاعبي الفريق إلى 7 لاعبين"). Allow up to 3 intervening words before
+    // the optional إلى — the number must still sit directly before لاعب,
+    // so the window cannot swallow an unrelated count.
+    const reducedRe = new RegExp(`(تقلص|انخفض|تراجع|نقص|هبط|بقي|تبقي|اصبح)\\s+(?:\\S+\\s+){0,3}(?:الي\\s+)?(?:فقط\\s+)?(\\d+|${arAlt})\\s+لاعب`);
     for (let i = 0; i < clauses.length; i++) {
       const m = clauses[i].match(reducedRe);
       if (!m) continue;
