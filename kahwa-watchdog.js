@@ -222,9 +222,10 @@ async function slotDay(env, ctx, st, sl, d, start, end) {
   if (last && last.conclusion === "failure" && last.id !== rec.lastFail) { rec.fails = (rec.fails || 0) + 1; rec.lastFail = last.id; rec.lastFailUrl = last.html_url; rec.lastFailSteps = await runSteps(env, last); ctx.changed = true; ctx.sawFailure = true; }
   if (now > end) { // ---- stale cut-off reached: close the slot cleanly
     const failed = (rec.fails || 0) > 0, never = !list.length && !(rec.n > 0);
-    const why = failed ? `${rec.fails} run(s) failed, last ${rec.lastFailUrl} at step(s): ${rec.lastFailSteps}` : never ? "GitHub never started a run (schedule + dispatches)" : "runs finished without a post (gate waited until the cut-off)";
+    const dispatchedNoRun = !list.length && (rec.n || 0) > 0; // dispatches accepted (204) but GitHub never started a run
+    const why = failed ? `${rec.fails} run(s) failed, last ${rec.lastFailUrl} at step(s): ${rec.lastFailSteps}` : never ? "GitHub never started a run (schedule + dispatches)" : dispatchedNoRun ? `watchdog dispatched ${rec.n} time(s) but GitHub never started a run` : "runs finished without a post (gate waited until the cut-off)";
     if (!dry) { try { await env.GW.fetch("https://gw/skip", { method: "POST", headers: { "x-kahwa-key": (env.KAHWA_KEY || "").trim(), "content-type": "application/json", ...UA }, body: JSON.stringify({ date: key, reason: "watchdog stale cut-off: " + why }) }); } catch {} }
-    if (failed || never) I[`bulletin_${sl.key}_failed`] = { human: true, msg: `${sl.key} video ${d} NOT posted — every automatic layer failed: ${why}. Tried: last-known-good code fallback inside each run, ${rec.n || 0} watchdog re-dispatch(es) with backoff${never ? ", GitHub dispatch API" : ""}. Marked skipped at the cut-off so nothing stale goes out. Needs a code/source fix (open the run log).` };
+    if (failed || never || dispatchedNoRun) I[`bulletin_${sl.key}_failed`] = { human: true, msg: `${sl.key} video ${d} NOT posted — every automatic layer failed: ${why}. Tried: last-known-good code fallback inside each run, ${rec.n || 0} watchdog re-dispatch(es) with backoff${never ? ", GitHub dispatch API" : ""}. Marked skipped at the cut-off so nothing stale goes out. Needs a code/source fix (open the run log).` };
     rec.closed = "cutoff"; st.ghs[sl.key] = rec; ctx.changed = true; return;
   }
   if (active) { ctx.bulletins[sl.key].run = active.status; if (active.status === "queued" && now - Date.parse(active.created_at) > 25 * 60e3) ctx.bulletins[sl.key].ghSlow = "queued > 25 min"; st.ghs[sl.key] = rec; return; }
