@@ -7205,7 +7205,16 @@ async function vohoDeletePost(base, key, postId) {
 // part that matters — is deleted). The image URL is never logged.
 const VOHO_PROBE_MARKER = "kahwa:voho_probe_done";
 const VOHO_PROBE_ORPHAN_KEY = "kahwa:voho_probe_orphan";
-const VOHO_PROBE_DATE_MS = Date.parse("2027-06-01T00:00:00Z");
+// w41-F02 (round-3 w06): the probe date is computed, not hardcoded —
+// a fixed 2027-06-01 becomes a past date after that day, so the probe
+// would schedule its "[TEST — Kahwa]" post for a past time. 180 days
+// out keeps the "far-future date, then delete immediately" premise
+// indefinitely. (The same hardcoded-date pattern at LEG_PROBE_DATE_ISO
+// is a different leg's probe and is NOT touched here.)
+const VOHO_PROBE_DAYS_OUT = 180;
+function vohoProbeDateMs(nowMs = Date.now()) {
+  return nowMs + VOHO_PROBE_DAYS_OUT * 24 * 3600 * 1000;
+}
 async function vohoDryRunPhotoProbe(env, page, imageUrl) {
   let done = null;
   try {
@@ -7248,7 +7257,7 @@ async function vohoDryRunPhotoProbe(env, page, imageUrl) {
     log("voho_photo_probe_skip", { leg: "voholabs", reason: "no channel for page" });
     return;
   }
-  const res = await callVoholabs(env, page, "[TEST — Kahwa] photo probe (dry-run, to be deleted)", VOHO_PROBE_DATE_MS, imageUrl);
+  const res = await callVoholabs(env, page, "[TEST — Kahwa] photo probe (dry-run, to be deleted)", vohoProbeDateMs(), imageUrl);
   if (!res.ok) {
     log("voho_photo_probe_failed", { leg: "voholabs", status: res.status || 0, code: res.code || "" });
     return;
