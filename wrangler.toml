@@ -95,7 +95,7 @@ BURST_MAX_PER_CALL = "2"        # max posts per /burst call (CPU: ~2–4 ms per 
 # Endpoint verified 2026-11-07: https://api.z.ai/api/paas/v4/
 # chat/completions, model "glm-4.7-flash". Third-party rate hints
 # (~1 QPS, ~1,000 calls/day) are UNOFFICIAL.
-ZAI_TEST_ENABLED = "true"  # UNGATED 2026-11-10 (LLM revive) — NOTE: ZAI_API_KEY is still NOT set as a Worker secret, so the leg still skips for "no key" until a Z.ai signup (browser task, parent) provides one. Z.ai account exists since 2026-11-08; key status unknown.
+ZAI_TEST_ENABLED = "true"  # UNGATED 2026-11-10 (LLM revive) — ZAI_API_KEY IS set as a Worker secret (live settings read 30 Nov 2026), so the leg is live and firing (test-first), NOT skipping for "no key". Z.ai account exists since 2026-11-08.
 LLM_ZAI_MODEL = "glm-4.7-flash"
 LLM_ZAI_ENDPOINT = "https://api.z.ai/api/paas/v4/chat/completions"
 # Fanar (rank 2, TEST-FIRST): Fanar-C-2-27B, 50 RPM; FANAR_API_KEY is set.
