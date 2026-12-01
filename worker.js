@@ -7645,7 +7645,9 @@ async function verifyFbPostId(env, category, postId) {
 // runSlot are exercised through the default export's /slot-check and
 // /sweep endpoints, so this patch does not re-export them — the F2 patch
 // already exports them and a duplicate export would be a SyntaxError.)
-export { verifyFbPostId, pageFeedHasStory, sweepRecover };
+// checkKillSwitches is exported for test-w6w40-kill-switches-fail-closed.mjs
+// (same test-surface precedent, no runtime behaviour).
+export { verifyFbPostId, pageFeedHasStory, sweepRecover, checkKillSwitches };
 
 // ------------------------------------------------------------------
 // Shared publish core — used by BOTH the slot path (runSlot) and the
@@ -7658,13 +7660,19 @@ export { verifyFbPostId, pageFeedHasStory, sweepRecover };
 // Returns {ok:true} or {ok:false, reason}. NEVER posts when false.
 // (runSlot keeps its own inline steps 0–2 verbatim so its verified
 // behavior does not change; runBurst uses this helper.)
+// Fail CLOSED on KV read failure (fix 2026-12-01, w6w40): a rejected
+// read used to swallow into null and behave as "no flag set", so a KV
+// blip defeated the operator kill flag and the Facebook-block guard on
+// the runBurst/runDeskPost paths. An unreadable kill switch must block.
 async function checkKillSwitches(env) {
   const now = Date.now();
   if (!env.KAHWA_STATE) return { ok: false, reason: "no KV binding" };
   if ((env.WORKER_ENABLED || "true") !== "true") return { ok: false, reason: "worker disabled" };
-  const off = await env.KAHWA_STATE.get("kahwa:off").catch(() => null);
+  let off;
+  try { off = await env.KAHWA_STATE.get("kahwa:off"); } catch { return { ok: false, reason: "kill switch read failed" }; }
   if (off === "1") return { ok: false, reason: "operator off flag" };
-  const fbBlock = await env.KAHWA_STATE.get("kahwa:fb_block", "json").catch(() => null);
+  let fbBlock;
+  try { fbBlock = await env.KAHWA_STATE.get("kahwa:fb_block", "json"); } catch { return { ok: false, reason: "kill switch read failed" }; }
   if (fbBlock && fbBlock.until > now) return { ok: false, reason: "facebook blocked" };
   return { ok: true };
 }
