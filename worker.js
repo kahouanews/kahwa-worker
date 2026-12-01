@@ -2756,16 +2756,35 @@ const AR_WORD_NUMS = {
   "أول": 1, "ثاني": 2, "ثالث": 3, "رابع": 4, "خامس": 5, "سادس": 6,
   "سابع": 7, "ثامن": 8, "تاسع": 9, "عاشر": 10,
   "حادي عشر": 11, "ثاني عشر": 12, "ثالث عشر": 13, "رابع عشر": 14, "خامس عشر": 15,
+  "ستة عشر": 16, "سبعة عشر": 17, "ثمانية عشر": 18, "تسعة عشر": 19,
+  "سادس عشر": 16, "سابع عشر": 17, "ثامن عشر": 18, "تاسع عشر": 19,
+  // Feminine compounds (MINUTE_WORD_EXTRA already lists these as minute
+  // vocabulary; the fact gate could not see them: "ثلاث عشرة مباراة"
+  // was checked as 3 + 10, "الخامسة عشرة" as 10 alone).
+  "إحدى عشرة": 11, "اثنتا عشرة": 12, "ثلاث عشرة": 13, "أربع عشرة": 14,
+  "خمس عشرة": 15, "ست عشرة": 16, "سبع عشرة": 17, "ثماني عشرة": 18,
+  "تسع عشرة": 19,
+  // (stored without ال, like the masculine compounds: wordNumsIn strips
+  // ال from tokens before lookup, so "الخامسة عشرة" resolves via
+  // "خامسة عشرة" — the ال-forms would be dead keys.)
+  "حادية عشرة": 11, "ثانية عشرة": 12, "ثالثة عشرة": 13,
+  "رابعة عشرة": 14, "خامسة عشرة": 15, "سادسة عشرة": 16,
+  "سابعة عشرة": 17, "ثامنة عشرة": 18, "تاسعة عشرة": 19,
+  // NOTE: feminine ordinals 1-10 ("الأولى".."العاشرة") are deliberately
+  // NOT added: they double as clock hours ("الثالثة عصراً", "الخامسة
+  // مساءً") and would false-fail drafts against 24h-digit sources.
 };
 const EN_WORD_NUMS = {
   "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7,
   "eight": 8, "nine": 9, "ten": 10, "eleven": 11, "twelve": 12, "thirteen": 13,
-  "fourteen": 14, "fifteen": 15, "twenty": 20, "thirty": 30, "forty": 40,
+  "fourteen": 14, "fifteen": 15, "sixteen": 16, "seventeen": 17,
+  "eighteen": 18, "nineteen": 19, "twenty": 20, "thirty": 30, "forty": 40,
   "fifty": 50, "sixty": 60, "seventy": 70, "eighty": 80, "ninety": 90,
   "hundred": 100,
   "first": 1, "second": 2, "third": 3, "fourth": 4, "fifth": 5, "sixth": 6,
   "seventh": 7, "eighth": 8, "ninth": 9, "tenth": 10, "eleventh": 11,
   "twelfth": 12, "thirteenth": 13, "fourteenth": 14, "fifteenth": 15,
+  "sixteenth": 16, "seventeenth": 17, "eighteenth": 18, "nineteenth": 19,
 };
 const AR_MONTHS = {
   "يناير": 1, "فبراير": 2, "مارس": 3, "أبريل": 4, "مايو": 5, "يونيو": 6,
@@ -2778,26 +2797,85 @@ function normDigitsStr(t) {
     .replace(/[۰-۹]/g, (d) => String(fa.indexOf(d)))
     .replace(/(\d),(\d)/g, "$1$2");
 }
-function stripArPrefix(w) {
+function stripArPrefixStages(w) {
+  // Every progressive strip stage, raw first: stacked prefixes
+  // survive a single pass ("بالرباعية" -> "الرباعية", "وبالثلاثة" ->
+  // "بالثلاثة" — neither is a table key, so the number was invisible
+  // to the fact gate). Each pass shortens the word or stops, so the
+  // loop terminates. wordNumsIn tries every stage: the و of "واحد" is
+  // the root, not a conjunction, so the fully-stripped "احد" must not
+  // be the only form tried ("واحد"/"بواحد" match via earlier stages).
+  const stages = [w];
   let s = w;
-  if (s.startsWith("ال")) s = s.slice(2);
-  if (/^[بوفلك]/.test(s) && s.length > 3) s = s.slice(1);
-  return s;
+  for (;;) {
+    const before = s;
+    if (s.startsWith("ال")) s = s.slice(2);
+    if (/^[بوفلك]/.test(s) && s.length > 3) s = s.slice(1);
+    if (s === before) break;
+    stages.push(s);
+  }
+  return stages;
 }
+function stripArPrefix(w) {
+  const stages = stripArPrefixStages(w);
+  return stages[stages.length - 1];
+}
+// Length-preserving Arabic normaliser for the fact gate (hamza/ة/ى
+// folds only — NO tashkeel strip, so start/end spans stay valid on
+// the searched string). normArWordKey additionally strips tashkeel /
+// tatweel, for single tokens and table keys (no spans involved).
+// Keys and tokens are compared AFTER normalisation, so hamza-less
+// spellings ("اربعة", "ابريل") match the table entries ("أربعة",
+// "أبريل"). The ة→ه fold is applied to BOTH sides, so no key changes
+// meaning. Table keys carry no tashkeel, so normArWord(k) ===
+// normArWordKey(k) for every key (verified in tests).
+function normArWord(s) {
+  return String(s || "").replace(/[أإآٱ]/g, "ا").replace(/ة/g, "ه").replace(/ى/g, "ي");
+}
+const normArWordKey = (w) => normArWord(String(w || "").replace(/[\u064B-\u0652\u0670\u0640]/g, ""));
+const AR_WORD_NUMS_NORM = new Map(Object.entries(AR_WORD_NUMS).map(([k, v]) => [normArWord(k), v]));
+const AR_MONTHS_NORM = new Map(Object.entries(AR_MONTHS).map(([k, v]) => [normArWord(k), v]));
 function wordNumsIn(t) {
   // -> [{n, index}] numbers written as words (Arabic or English).
+  // Tokenisation runs on a tashkeel/tatweel-stripped copy (diacritics
+  // are \p{M}, so the tokeniser would split "أَرْبَعَة" into single
+  // letters); positions are mapped back to `s`, so `i` stays valid
+  // for checkSlotFacts' inside() spans. Lookups are normalised
+  // (normArWordKey), so hamza-less, vocalised and ة/ه spellings match
+  // the table. The bigram is tried FIRST: a compound's first word is
+  // itself a key ("ثلاثة عشر" — the single check used to `continue`
+  // before the bigram was ever tested, so 13 was never produced), and
+  // the second token is consumed (k++) so "أحد عشر" yields [11], not
+  // [11, 10]. Singles are tried through every strip stage, raw first
+  // (see stripArPrefixStages: "واحد" must match before its و is eaten).
   const s = normDigitsStr(t);
   const out = [];
-  const toks = [...s.matchAll(/[\p{L}]+/gu)].map((m) => ({ w: m[0], i: m.index }));
+  const pos = [];
+  let sClean = "";
+  for (let j = 0; j < s.length; j++) {
+    if (/[\u064B-\u0652\u0670\u0640]/.test(s[j])) continue;
+    pos.push(j);
+    sClean += s[j];
+  }
+  const toks = [...sClean.matchAll(/[\p{L}]+/gu)].map((m) => ({ w: m[0], i: pos[m.index] }));
+  const lookup = (w) => {
+    for (const stage of stripArPrefixStages(w)) {
+      const key = normArWordKey(stage);
+      if (AR_WORD_NUMS_NORM.has(key)) return AR_WORD_NUMS_NORM.get(key);
+    }
+    return undefined;
+  };
   for (let k = 0; k < toks.length; k++) {
-    const w = stripArPrefix(toks[k].w);
-    if (AR_WORD_NUMS[w] !== undefined) { out.push({ n: AR_WORD_NUMS[w], i: toks[k].i }); continue; }
+    if (k + 1 < toks.length) {
+      const biRaw = normArWordKey(toks[k].w + " " + toks[k + 1].w);
+      if (AR_WORD_NUMS_NORM.has(biRaw)) { out.push({ n: AR_WORD_NUMS_NORM.get(biRaw), i: toks[k].i }); k++; continue; }
+      const bi = normArWordKey(stripArPrefix(toks[k].w) + " " + stripArPrefix(toks[k + 1].w));
+      if (AR_WORD_NUMS_NORM.has(bi)) { out.push({ n: AR_WORD_NUMS_NORM.get(bi), i: toks[k].i }); k++; continue; }
+    }
+    const n = lookup(toks[k].w);
+    if (n !== undefined) { out.push({ n, i: toks[k].i }); continue; }
     const lw = toks[k].w.toLowerCase();
     if (EN_WORD_NUMS[lw] !== undefined) { out.push({ n: EN_WORD_NUMS[lw], i: toks[k].i }); continue; }
-    if (k + 1 < toks.length) {
-      const bi = stripArPrefix(toks[k].w) + " " + stripArPrefix(toks[k + 1].w);
-      if (AR_WORD_NUMS[bi] !== undefined) out.push({ n: AR_WORD_NUMS[bi], i: toks[k].i });
-    }
   }
   return out;
 }
@@ -2818,9 +2896,17 @@ function scorePairsIn(t) {
   let m;
   while ((m = re.exec(s))) {
     const a = +m[1], b = +m[2];
-    if (a >= 1000 && b >= 1000) continue;
+    // A first component >= 1000 can never be a scoreline side: it is
+    // a year ("2026-27" is the standard season shorthand — the old
+    // guard skipped only both->=1000 pairs, so the season was emitted
+    // as the phantom scoreline {2026, 27}).
+    if (a >= 1000) continue;
     const tail = s.slice(m.index + m[0].length, m.index + m[0].length + 14).trimStart();
-    if (Object.keys(AR_MONTHS).some((mo) => tail.startsWith(mo))) continue;
+    // Month names are compared after normArWord, so a hamza-less
+    // "ابريل" still skips the date range; "من" may precede the month
+    // ("15-22 من نوفمبر" is a date range, not a score).
+    const tailN = normArWord(tail);
+    if ([...AR_MONTHS_NORM.keys()].some((mo) => tailN.startsWith(mo) || tailN.startsWith("من " + mo))) continue;
     out.push({ a, b, start: m.index, end: m.index + m[0].length });
   }
   return out;
@@ -2830,16 +2916,23 @@ function dateMentionsIn(t) {
   // نوفمبر" and "الرابع من الشهر (الجاري)". Ordinal keys are stored
   // without ال; match the longest first so "حادي عشر" wins over "حادي".
   const s = normDigitsStr(t);
+  // Matching runs on a normArWord copy of the text (hamza/ة/ى folds
+  // only — length-preserving, so start/end stay valid on the searched
+  // string and checkSlotFacts' inside() spans still line up). That is
+  // what makes hamza-less "22 ابريل" visible: the old code matched the
+  // raw month keys, so it never fired. Vocalised month names (tashkeel)
+  // are still missed — tashkeel stripping would shift the spans.
+  const sn = normArWord(s);
   const out = [];
-  const months = Object.keys(AR_MONTHS).join("|");
+  const months = [...AR_MONTHS_NORM.keys()].join("|");
   let m;
   const re1 = new RegExp(`(\\d{1,2})\\s+(?:من\\s+)?(${months})`, "g");
-  while ((m = re1.exec(s))) out.push({ day: +m[1], month: AR_MONTHS[m[2]], start: m.index, end: m.index + m[0].length });
-  const ords = Object.keys(AR_WORD_NUMS).sort((a, b) => b.length - a.length).join("|");
+  while ((m = re1.exec(sn))) out.push({ day: +m[1], month: AR_MONTHS_NORM.get(m[2]), start: m.index, end: m.index + m[0].length });
+  const ords = [...AR_WORD_NUMS_NORM.keys()].sort((a, b) => b.length - a.length).join("|");
   const re2 = new RegExp(`(?:ال)?(${ords})\\s+(?:من\\s+)?الشهر(?:\\s+الجاري)?`, "g");
-  while ((m = re2.exec(s))) out.push({ day: AR_WORD_NUMS[m[1]], month: null, start: m.index, end: m.index + m[0].length });
+  while ((m = re2.exec(sn))) out.push({ day: AR_WORD_NUMS_NORM.get(m[1]), month: null, start: m.index, end: m.index + m[0].length });
   const re3 = new RegExp(`(?:ال)?(${ords})\\s+(?:من\\s+)?(${months})`, "g");
-  while ((m = re3.exec(s))) out.push({ day: AR_WORD_NUMS[m[1]], month: AR_MONTHS[m[2]], start: m.index, end: m.index + m[0].length });
+  while ((m = re3.exec(sn))) out.push({ day: AR_WORD_NUMS_NORM.get(m[1]), month: AR_MONTHS_NORM.get(m[2]), start: m.index, end: m.index + m[0].length });
   return out;
 }
 // Bare-month mentions (fix 2026-11-25, Sports post 122114317233518080):
@@ -2873,7 +2966,13 @@ function bareMonthsIn(t) {
   // الحالي…). Hamza-normalised so "ابريل" matches "أبريل"; tashkeel
   // stripped. Day-qualified ("15 سبتمبر", "15 من سبتمبر") is
   // dateMentionsIn's territory — skipped here.
-  const s = normTemporalAr(t);
+  // Digits are normalised too (normDigitsStr after normTemporalAr —
+  // the same composition extractDraftMinutes uses): the day-qualified
+  // skip and the year check below are ASCII-\\d, so an Indic-digit day
+  // ("١٥ سبتمبر الجاري") used to escape the skip and be re-judged as
+  // a bare month, and an Indic-digit year ("٢٠٢٦") escaped the
+  // year-qualified exemption.
+  const s = normDigitsStr(normTemporalAr(t));
   const names = Object.keys(AR_MONTHS).map((n) => normTemporalAr(n));
   const byName = new Map(names.map((n, i) => [n, AR_MONTHS[Object.keys(AR_MONTHS)[i]]]));
   const re = new RegExp(`(?<![\\p{L}])(${names.join("|")})(?![\\p{L}])`, "gu");
@@ -2882,7 +2981,7 @@ function bareMonthsIn(t) {
   while ((m = re.exec(s))) {
     const name = m[1], start = m.index, end = m.index + m[0].length;
     const before = s.slice(Math.max(0, start - 10), start);
-    if (/\d{1,2}\s+(من\s+)?$/.test(before)) continue; // day-qualified
+    if (/\d{1,2}\s*(من\s+)?$/.test(before)) continue; // day-qualified (no space either: "15سبتمبر")
     if (/منذ\s*$/.test(before)) continue; // span start, not a point
     const after = s.slice(end, end + 20);
     if (/\b(19|20)\d{2}\b/.test(after)) continue; // year-qualified
@@ -13187,7 +13286,7 @@ export { checkAwardNames, checkDuplicatedWords, checkDevelopingStoryFreshness, s
 // F2 test surface (2026-11-21): named exports for the node test harness
 // (test-f2-arabic-ladder.mjs) only. The Worker entrypoint is the default
 // export above; these add no runtime behaviour.
-export { diagnoseSlotLlm, gradeSlotDiag, parseSlotLlm, validArabicText, arabicRatio, repairLegs, repairSlotLlm, slotLadder, postPickedItem, runSlot, runBurst, runBreaking, pickFreshItem, searchKeenable, searchSerper, parseSerperDate, searchYoucom, parseYoucomSSE, mapYoucomResults, callLLM, llmLegs, loadBreakers, LLM_SLOT_PROMPT, LLM_SLOT_PROMPT_HAYA, LLM_REPAIR_PROMPT, LLM_SYSTEM_PROMPT_SPORTS, SLOT_LADDER_DEADLINE_MS, scoreSlotItem, hasConcreteFact, fnv1a, guardianArticlePhotoFromHtml, fetchGuardianArticlePhoto, upgradeGuardianPhotos, isGuardianItem, checkSlotFacts, checkRestorationVerbs, checkRestorationContext, checkStaleFraming, checkWriterMeaning, isRestorationStory, isDecisionRestoration, normArTokens, slotSourceText, checkArabicTypos, extractMatchKey, extractMatchTeams, isMatchStory, loadPostedMatches, savePostedMatches, normArKey, normLatin, stripArTeamPrefix, arTeamTokens, canonicalizeArNames, checkGenderAgreement, finalizeSlotText, isWomensStory, AR_NAME_FIXES, extractScorerClaims, applyClaimVerdicts, crosscheckBreakingScorers, tokenOverlap, eventMatchesTitle, readBreakingEvents, readBreakingEventsWindow, recordBreakingEvent, claimBreakingEvent, prevAlgiersDate, breakingLatinTeams, fmFindMatch, fmScorerCounts, fmTeamKey, arNameSkeleton, latinNameSkeleton, scorerNamesMatch, foreignScriptLetters, checkScriptPurity, correctNearMissTeamNames, editDistIsOne, checkNationalTeamCountry, detectSourceCountries, checkWomensQualifier, checkYouthLabel, checkGoallessContradiction, checkPointsDeduction, checkBreakingText, checkLiveMatchFacts, extractScoreClaims, wordedScoreIn, liveGoalsCount, goalCountClaimIn, fmFindMatchEntry, fmHalfTimeScore, checkBareMonths, checkResultDirection, checkEventDate, checkTransferWindow, checkCurrentScoresFreshness, checkCurrentSituationCoverage, checkTechnicalTermGrounding, checkResultHasScore, checkAppointmentRecency, scoreFraming, writerUserMessage, arToLatinTeamMap, isRoundupDraft, extractStoryIdentity, storyClasses, storyEntity, extractStoryTeams, storySubject, latinTeamTokens, storyEventMatches, isLiveStoryEvent, storyEventAgeMs, readStoryEvents, readStoryEventsStrict, readStoryEventsWindow, readStoryEventsWindowStrict, readStoryEventsForPick, recordStoryEvent, claimStoryEvent, storyEventsKey, STORY_EVENT_MAX_AGE_MS, STORY_EVENTS_MAX };
+export { diagnoseSlotLlm, gradeSlotDiag, parseSlotLlm, validArabicText, arabicRatio, repairLegs, repairSlotLlm, slotLadder, postPickedItem, runSlot, runBurst, runBreaking, pickFreshItem, searchKeenable, searchSerper, parseSerperDate, searchYoucom, parseYoucomSSE, mapYoucomResults, callLLM, llmLegs, loadBreakers, LLM_SLOT_PROMPT, LLM_SLOT_PROMPT_HAYA, LLM_REPAIR_PROMPT, LLM_SYSTEM_PROMPT_SPORTS, SLOT_LADDER_DEADLINE_MS, scoreSlotItem, hasConcreteFact, fnv1a, guardianArticlePhotoFromHtml, fetchGuardianArticlePhoto, upgradeGuardianPhotos, isGuardianItem, checkSlotFacts, checkRestorationVerbs, checkRestorationContext, checkStaleFraming, checkWriterMeaning, isRestorationStory, isDecisionRestoration, normArTokens, slotSourceText, checkArabicTypos, extractMatchKey, extractMatchTeams, isMatchStory, loadPostedMatches, savePostedMatches, normArKey, normLatin, stripArTeamPrefix, arTeamTokens, canonicalizeArNames, checkGenderAgreement, finalizeSlotText, isWomensStory, AR_NAME_FIXES, extractScorerClaims, applyClaimVerdicts, crosscheckBreakingScorers, tokenOverlap, eventMatchesTitle, readBreakingEvents, readBreakingEventsWindow, recordBreakingEvent, claimBreakingEvent, prevAlgiersDate, breakingLatinTeams, fmFindMatch, fmScorerCounts, fmTeamKey, arNameSkeleton, latinNameSkeleton, scorerNamesMatch, foreignScriptLetters, checkScriptPurity, correctNearMissTeamNames, editDistIsOne, checkNationalTeamCountry, detectSourceCountries, checkWomensQualifier, checkYouthLabel, checkGoallessContradiction, checkPointsDeduction, checkBreakingText, checkLiveMatchFacts, extractScoreClaims, wordedScoreIn, liveGoalsCount, goalCountClaimIn, fmFindMatchEntry, fmHalfTimeScore, checkBareMonths, wordNumsIn, allNumsIn, scorePairsIn, dateMentionsIn, bareMonthsIn, checkResultDirection, checkEventDate, checkTransferWindow, checkCurrentScoresFreshness, checkCurrentSituationCoverage, checkTechnicalTermGrounding, checkResultHasScore, checkAppointmentRecency, scoreFraming, writerUserMessage, arToLatinTeamMap, isRoundupDraft, extractStoryIdentity, storyClasses, storyEntity, extractStoryTeams, storySubject, latinTeamTokens, storyEventMatches, isLiveStoryEvent, storyEventAgeMs, readStoryEvents, readStoryEventsStrict, readStoryEventsWindow, readStoryEventsWindowStrict, readStoryEventsForPick, recordStoryEvent, claimStoryEvent, storyEventsKey, STORY_EVENT_MAX_AGE_MS, STORY_EVENTS_MAX };
 
 // N1 fact-date gate (PR #91)
 export {
