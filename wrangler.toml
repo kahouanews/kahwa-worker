@@ -39,7 +39,8 @@ BREAKING_ENABLED = "true"   # breaking sports robot (PR #34): owner RESUMED brea
 TEXT_ONLY = "true"           # owner 2026-11-20 / deploy 21 Nov 10:00 CET (PR #46): text-only news posts until Meta answers the photo question — no photo attached/fetched/rendered; flip back to "false" only on his order
 WORKER_ENABLED = "true"        # "false" = Worker does nothing at all (second kill switch)
 HAYA_POST_ENABLED = "true"    # "false" = Haya (tech) slots are CHECK-ONLY: the Worker never posts for Haya (GLUE.md §1.2 — no verified Haya publish step). Flip to "true" only when a Haya publish step is confirmed and the owner approves.
-NEWS_POST_ENABLED = "false"   # owner-ordered NEWS STOP 21 Nov 2026 19:37 CET: "false" = the Worker never posts for News (slots, /burst, /desk-post, /slot-check, sweep, /run). Sports + Haya keep publishing. Flip back to "true" ONLY on the owner's order.
+NEWS_POST_ENABLED = "false"   # owner-ordered NEWS STOP 21 Nov 2026 19:37 CET: "false" = the Worker never posts for News (slots, /burst, /desk-post, /slot-check, sweep, /run). Haya keeps publishing. Flip back to "true" ONLY on the owner's order.
+SPORTS_POST_ENABLED = "false" # owner-ordered SPORTS STOP 30 Nov 2026 00:46 CET: "false" = the Worker never posts for Sports (slots, /burst, breaking, /slot-check, sweep, /run). Fail-closed default in worker.js: an unset var stops Sports too. Flip back to "true" ONLY on the owner's order.
 HAYA_HC_CHECK_UUID = "2f5c74cde011967010ad4824ea575c808ce69bf4"  # Hermes T2 (radical-2 2026-11-19): Healthchecks ping key for haya-0800 — NOT a secret; plain var so the Worker can ping it. Keep in sync with the literal fallback in hcPingHaya (worker.js).
 
 # CAPACITY (vs schedule — see worker.js CAPACITY note):
