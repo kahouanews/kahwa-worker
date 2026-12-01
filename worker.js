@@ -3291,6 +3291,30 @@ function nameSkeletonLinks(clause, sent) {
   return matches >= 2;
 }
 const FACT_DATE_COUNTERS = { fail: 0, repaired: 0 };
+// False-positive tokens for the BG-noun EN stems: a word-boundary
+// match alone is not enough for these — "bank" starts with the "ban"
+// stem, "borne" with "born", "renewable" with "renew", "courted" /
+// "courtyard" with "court".
+const BG_EN_FALSE_POSITIVES = new Set([
+  "bank", "banks", "banking", "band", "bands", "banner", "banners",
+  "banquet", "banquets", "renewable", "renewables", "borne",
+  "courted", "courtyard", "courtyards", "courting",
+]);
+function bgEnWordHit(sLow, w) {
+  // Word-boundary start keeps the stems (diagnos/retir/injur/sentenc/
+  // ban/renew/born/court/...) matching their inflections, while
+  // "urban" / "unsigned" / "unnamed" / "reborn" / "disappointed" never
+  // match (no boundary before the stem). A matched token that is a
+  // known false positive (bank, renewable, borne, courted, ...) is
+  // rejected. Multi-word phrases ("contract extension", "named as")
+  // use the same boundary test.
+  const esc = w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const m = new RegExp(`\\b${esc}`).exec(sLow);
+  if (!m) return false;
+  let end = m.index + w.length;
+  while (end < sLow.length && /[a-z]/.test(sLow[end])) end++;
+  return !BG_EN_FALSE_POSITIVES.has(sLow.slice(m.index, end));
+}
 function checkFactDate(headline, body, item) {
   // -> { ok:true } or { ok:false, why:"fact_month_contradicted" |
   // "fact_month_unsupported", bad:[...], spans:[{part, month, phrase, clause}] }.
@@ -3310,7 +3334,7 @@ function checkFactDate(headline, body, item) {
         const nouns = bgNounsIn(cl);
         let licensed = false, contradicted = false;
         for (const s of sentences) {
-          const nounLinked = nouns.some((n) => n.en.some((w) => s.toLowerCase().includes(w)));
+          const nounLinked = nouns.some((n) => n.en.some((w) => bgEnWordHit(s.toLowerCase(), w)));
           const nameLinked = !nounLinked && nameSkeletonLinks(cl, s);
           if (!nounLinked && !nameLinked) continue;
           const claim = enDateClaim(s, item?.pubDate || "");
@@ -13149,7 +13173,7 @@ export { diagnoseSlotLlm, gradeSlotDiag, parseSlotLlm, validArabicText, arabicRa
 export {
   checkFactDate, stripFactDateMarkers, stripFactDateUnsupported,
   clauseKindAr, enDateClaim, enSeasonsIn, bgNounsIn, factDateMarkersIn,
-  nameSkeletonLinks, BG_FACT_NOUNS, FACT_DATE_COUNTERS,
+  nameSkeletonLinks, BG_FACT_NOUNS, FACT_DATE_COUNTERS, bgEnWordHit,
 };
 
 // Man City result-claims gate (2026-11-29): test-only named exports
