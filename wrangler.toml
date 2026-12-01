@@ -313,7 +313,6 @@ FB_API_VERSION = "v26.0"
 #   ITERACOMPUTE_API_KEY IteraCompute key "kahwa-auto" — rank 19, model Auto, verified live 2026-11-17 (last-4 7f48); 30M free tokens/mo, $0, resets 1 Dec 2026. CAUTION: FREE PROMO ENDS Nov 24, 2026 00:00 Pacific — re-check / demote if it ends without renewal. (Old rank-6 leg removed 2026-11-11; this is a NEW leg under the new key/promo.)
 #   NUMES_API_KEY        Numes key "kahwa-nume" (Inference) — rank 20, model moonshotai/kimi-k3.1-pro (UNVERIFIED best guess — confirm via live GET /models with the key, or Momo reading numes.ai/models; correct with NO deploy via KV "kahwa:llm-models" {"numes": "<exact id>"})
 #   COARENA_API_KEY      Coarena key — rank 21, model gpt-6-luna, $1/day, 10 RPM, concurrency 2; NON-SENSITIVE public text only (Coarena stores data for training)
-#   HETZNER_API_KEY      REMOVED 2026-11-11 (hopeless-legs PR) — rank 7, no new keys issued
 #   NIM_API_KEY          NVIDIA NIM key (build.nvidia.com) — rank-26 leg RE-POINTED 22 Nov 2026 (moonshotai/kimi-k3.1-pro + auto-failover chain, all live-probed; eval-only, Trial Terms bar production use).
 #   MISTRAL_API_KEY      Mistral key — rank 10, legacy last-resort
 #   LLM7_API_KEY         LLM7 key — rank 11, legacy (expires 2026-12-01)
@@ -321,12 +320,8 @@ FB_API_VERSION = "v26.0"
 #   INFERX_API_KEY       InferX key — rank 13, legacy
 #   ZRO_API_KEY          Zro key — rank 14, legacy
 #   OPENROUTER_API_KEY   OpenRouter key — rank 15, legacy
-#   SAMBANOVA_API_KEY    SambaNova key — rank 16, DeepSeek-V3.1, eval/backup A/B only, known-dead for new accounts
 #   COHERE_API_KEY       Cohere trial key — rank 17, legacy, eval-only
 #   BEATAPI_API_KEY      BeatAPI key — rank 18, legacy
-#   IONET_API_KEY        REMOVED 2026-11-11 (hopeless-legs PR) — rank 21, no verified free tier
-#   HF_API_KEY           Hugging Face token — rank 21, known-dead ($0 credit)
-#   GITHUB_MODELS_TOKEN  GitHub PAT — rank 22, known-dead (retired)
 #   FB_PAGE_TOKEN_NEWS   Long-lived Page access token, Kahwa News page
 #   FB_PAGE_TOKEN_SPORTS Long-lived Page access token, Kahwa Sports page
 #   FB_PAGE_TOKEN_TECH   Long-lived Page access token, Haya Tech page
