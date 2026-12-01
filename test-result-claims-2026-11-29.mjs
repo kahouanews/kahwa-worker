@@ -13,6 +13,7 @@ import {
   checkResultClaims, extractFormClaims, extractManagerClaims,
   stripResultClaims, espnTeamKey, ESPN_TEAM_IDS, gradeSlotDiag,
   arToLatinTeamMap, resultFactsBlock, resultRetryEligible,
+  checkClaimVsFixtures, espnFixturesVs, unparsedNumberIn,
 } from "./worker.js";
 
 let pass = 0, fail = 0;
@@ -440,6 +441,29 @@ const N1_B = "انضم المهاجم النرويجي يورغن ستراند �
   resetCfg();
   const r = await gate("", "فاز مانشستر سيتي على ليفربول بثلاثة أهداف وربع.");
   check("v2 unparsed claim carries score facts (TQ3)", r.ok === false && r.reason === "unparsed_result_claim" && r.facts && r.facts.kind === "score" && r.facts.score_for === 3 && resultRetryEligible(r) === true, JSON.stringify(r));
+}
+
+
+// ---------- w71-F01: winner check uses the month-matching fixture ----------
+{
+  const claim = { clause: "فاز مانشستر سيتي على مانشستر يونايتد 2-1 في أكتوبر", firstId: "مانشستر سيتي", pair: ["مانشستر سيتي", "مانشستر يونايتد"], score: { a: 2, b: 1 }, oriented: false };
+  const fixtures = [
+    { dateMs: Date.parse("2026-11-15T12:00:00Z"), firstGoals: 1, otherGoals: 2 },
+    { dateMs: Date.parse("2026-10-04T12:00:00Z"), firstGoals: 2, otherGoals: 1 },
+  ];
+  const r = checkClaimVsFixtures(claim, fixtures, { month: 10, day: null }, false, "espn");
+  check("w71-F01 October claim judged on the October fixture", r.ok === true, JSON.stringify(r));
+  // Control: no month given — the newest fixture still decides (unchanged).
+  const r2 = checkClaimVsFixtures(claim, fixtures, null, false, "espn");
+  check("w71-F01 no-month control still judges the newest", r2.ok !== true && r2.reason === "result_inverted", JSON.stringify(r2));
+  // Control: a November claim is judged on the November fixture.
+  const claimNov = { clause: "فاز مانشستر يونايتد على مانشستر سيتي 2-1 في نوفمبر", firstId: "مانشستر يونايتد", pair: ["مانشستر يونايتد", "مانشستر سيتي"], score: { a: 2, b: 1 }, oriented: false };
+  const fixturesNov = [
+    { dateMs: Date.parse("2026-11-15T12:00:00Z"), firstGoals: 2, otherGoals: 1 },
+    { dateMs: Date.parse("2026-10-04T12:00:00Z"), firstGoals: 1, otherGoals: 2 },
+  ];
+  const r3 = checkClaimVsFixtures(claimNov, fixturesNov, { month: 11, day: null }, false, "espn");
+  check("w71-F01 November claim judged on the November fixture", r3.ok === true, JSON.stringify(r3));
 }
 
 restoreFetch();
