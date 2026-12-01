@@ -13,6 +13,7 @@ import {
   checkResultClaims, extractFormClaims, extractManagerClaims,
   stripResultClaims, espnTeamKey, ESPN_TEAM_IDS, gradeSlotDiag,
   arToLatinTeamMap, resultFactsBlock, resultRetryEligible,
+  checkClaimVsFixtures, espnFixturesVs, unparsedNumberIn,
 } from "./worker.js";
 
 let pass = 0, fail = 0;
@@ -440,6 +441,29 @@ const N1_B = "انضم المهاجم النرويجي يورغن ستراند �
   resetCfg();
   const r = await gate("", "فاز مانشستر سيتي على ليفربول بثلاثة أهداف وربع.");
   check("v2 unparsed claim carries score facts (TQ3)", r.ok === false && r.reason === "unparsed_result_claim" && r.facts && r.facts.kind === "score" && r.facts.score_for === 3 && resultRetryEligible(r) === true, JSON.stringify(r));
+}
+
+
+// ---------- w71-F02: shootout premise uses a draw in the claimed month ----------
+{
+  const claim = { clause: "فاز مانشستر سيتي على مانشستر يونايتد بركلات الترجيح في أكتوبر", firstId: "مانشستر سيتي", pair: ["مانشستر سيتي", "مانشستر يونايتد"], oriented: false };
+  const fixtures = [
+    { dateMs: Date.parse("2026-11-15T12:00:00Z"), firstGoals: 1, otherGoals: 0 },
+    { dateMs: Date.parse("2026-10-04T12:00:00Z"), firstGoals: 1, otherGoals: 1 },
+  ];
+  const r = checkClaimVsFixtures(claim, fixtures, { month: 10, day: null }, true, "espn");
+  check("w71-F02 October shootout judged on the October draw", r.ok === true && r.shootout === true, JSON.stringify(r));
+  // Control: no month given — any draw still satisfies the premise.
+  const r2 = checkClaimVsFixtures(claim, fixtures, null, true, "espn");
+  check("w71-F02 no-month control uses the draw", r2.ok === true && r2.shootout === true, JSON.stringify(r2));
+  // Control: no draw at all — the old failure shape is preserved.
+  const noDraw = [{ dateMs: Date.parse("2026-11-15T12:00:00Z"), firstGoals: 1, otherGoals: 0 }];
+  const r3 = checkClaimVsFixtures(claim, noDraw, { month: 10, day: null }, true, "espn");
+  check("w71-F02 no draw anywhere still fails as score mismatch", r3.ok !== true && r3.reason === "result_score_mismatch", JSON.stringify(r3));
+  // Control: the only draw is outside the claimed month — month mismatch.
+  const wrongMonth = [{ dateMs: Date.parse("2026-11-15T12:00:00Z"), firstGoals: 1, otherGoals: 1 }];
+  const r4 = checkClaimVsFixtures(claim, wrongMonth, { month: 10, day: null }, true, "espn");
+  check("w71-F02 draw outside the claimed month is a month mismatch", r4.ok !== true && r4.reason === "result_month_mismatch", JSON.stringify(r4));
 }
 
 restoreFetch();
