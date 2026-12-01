@@ -442,11 +442,12 @@ async function tick(env, opts = {}) {
   const today = new Date(now).toISOString().slice(0, 10);
   const daily = opts.daily || (H(now) >= 5 && (st.daily || "") !== today);
   if (daily) {
+    const errsBefore = Object.keys(ctx.errors || {}).length; // only mark the day done if the pass actually completed
     await step("make", () => checkMake(env, ctx));
     await step("models", () => checkModels(env, ctx));
     await step("sources", () => checkSources(env, ctx, st));
     await step("cloudinary", () => checkCloudinary(env, ctx));
-    if (!dry) st.daily = today;
+    if (!dry && Object.keys(ctx.errors || {}).length === errsBefore) st.daily = today;
   } else { // keep yesterday's daily-only issues until the next daily pass re-evaluates them
     for (const [k, v] of Object.entries(st.issues || {})) if (/^(make_|model_|source_|cloudinary_)/.test(k)) I[k] = { msg: v.msg, human: v.human, grace: v.grace || 0 };
   }
