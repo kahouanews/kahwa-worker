@@ -12548,7 +12548,20 @@ async function pickBreakingItem(env, date, nowMs) {
   } catch {
     return { picked: null, reason: "seen-kv-unavailable", seen: new Set(), unimportant: 0, eventDupes: 0, matchDupes: 0 };
   }
-  const seen = new Set(seenRaw ? JSON.parse(seenRaw) : []);
+  // w74-F04: the parse is inside the fail-closed boundary — a corrupt
+  // seen payload returns seen-kv-unavailable like a rejected get,
+  // instead of throwing out of the pick (dead tick / unhandled 500).
+  // A non-array JSON value is corrupt too (same Array.isArray guard
+  // wave-6 w48-F01 added at the pickFreshItem site, which returns
+  // seen-corrupt there).
+  let seen;
+  try {
+    const parsed = seenRaw ? JSON.parse(seenRaw) : [];
+    if (!Array.isArray(parsed)) throw new TypeError("seen payload is not an array");
+    seen = new Set(parsed);
+  } catch {
+    return { picked: null, reason: "seen-kv-unavailable", seen: new Set(), unimportant: 0, eventDupes: 0, matchDupes: 0 };
+  }
   // D13: today + yesterday's events (midnight rollover) + the 72 h
   // match registry the slot pick reads (breaking never read it).
   let events;
