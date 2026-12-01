@@ -11741,8 +11741,8 @@ async function checkLiveMatchFacts(env, headline, body, item, nowMs, base = {}) 
 // today/yesterday's FotMob bundles, and a 47-day-old fixture is
 // outside its window. This gate closes that hole.
 // Placement: slotLadder, right after the checkWriterMeaning block,
-// before checkSlotFacts — checkFactDate does not exist on main
-// (PR #91 unmerged), and checkWriterMeaning is sync so the async
+// before checkSlotFacts — checkFactDate has since landed on main
+// (PR #91, merged; defined L3297), and checkWriterMeaning is sync so the async
 // gate cannot live inside it. Fail is Grade C (re-pick, never
 // repair), like every other invented-fact gate in this file.
 // Scope limits (v1, documented in the PR body): the FotMob fallback
@@ -11761,7 +11761,9 @@ async function checkLiveMatchFacts(env, headline, body, item, nowMs, base = {}) 
 // shootout_tally_unverified on a pass. Fable's retry-with-facts is NOT
 // implemented in v1 (it needs a prompt change): when stripping
 // leaves nothing, the ladder advances instead — the convergent
-// effect (no bad post publishes) is the same. Opus's hold timings
+// effect (no bad post publishes) is the same. (v2, PR #93:
+// retry-with-facts IS implemented — resultRetryEligible L5829 — the
+// ladder now retries with facts instead of advancing.) Opus's hold timings
 // (15 min x2; Opus-2: 10 min x1) were considered and NOT adopted:
 // the §6 pick is Fable/GPT-6.2 drop-and-advance.
 // ESPN team ids, seeded 29 Nov 2026 from live site.api.espn.com
