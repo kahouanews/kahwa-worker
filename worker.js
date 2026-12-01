@@ -4484,23 +4484,61 @@ const AWARD_EN_MARKERS = [/player of the (?:week|month|season)/i, /team of the (
 // and the blended XI passed every guard by dodging them. An XI marker
 // also matches when "التشكيلة" and "الأسبوع"/"الموسم" appear within
 // two words of each other ("التشكيلة الرسمية للأسبوع").
+// w6w26 fix (w29-F01): the regex arms spelled the word with ه
+// ("تشكيله") but normTemporalAr never folds ة→ه, so they were dead
+// on ة-spelled text — the list arm was the only live one. The arms
+// now match either spelling: تشكيل[ةه]. The tails are ل?اسبوع /
+// ل?موسم, not الاسبوع / الموسم: after the preposition ل the article
+// alif is elided in writing, so "للأسبوع" normalises to "للاسبوع"
+// (ل،ل،ا،س،ب،و،ع), which does NOT contain "الاسبوع" as a substring
+// — the old \S*الاسبوع tail could never match the li-form, the most
+// common phrasing ("تشكيلة النجوم للموسم", "التشكيلة المميزة
+// للأسبوع"). The ل? form still matches "الاسبوع"/"بالاسبوع"/
+// "والاسبوع" (via \S*) and the bare "اسبوع".
 function hasXiMarker(draftNorm) {
   const d = normTemporalAr(draftNorm); // idempotent: callers pass raw or normalised text
   if (AWARD_XI_MARKERS.some((m) => d.includes(normTemporalAr(m)))) return true;
-  return /تشكيله(?:\s+[\u0600-\u06FF]+){0,2}\s+\S*الاسبوع/.test(d)
-    || /تشكيله(?:\s+[\u0600-\u06FF]+){0,2}\s+\S*الموسم/.test(d);
+  return /تشكيل[ةه](?:\s+[\u0600-\u06FF]+){0,2}\s+\S*ل?اسبوع/.test(d)
+    || /تشكيل[ةه](?:\s+[\u0600-\u06FF]+){0,2}\s+\S*ل?موسم/.test(d);
 }
 const AWARD_COUNT_RES = [
   // Number-word counts FIRST: "ثلاثة لاعبين" contains "لاعبين", so
   // the dual pattern below must never run before these (audit E5:
   // "ثلاثة لاعبين" was read as 2).
-  { n: 3, re: /(ثلاثة|ثلاث) لاعب/ },
-  { n: 4, re: /(أربعة|أربع) لاعب/ },
-  { n: 5, re: /(خمسة|خمس) لاعب/ },
-  { n: 6, re: /(ستة|ست) لاعب/ },
-  { n: 2, re: /(لاعبان|لاعبين|لاعبا|لاعبي)(?![\u0600-\u06FF])/ },
+  // Left edge (w6w26, w29-F02): a number word must start its word —
+  // the bare substring matched mid-word, so "ليست لاعبة" claimed 6
+  // (the "ست" inside "ليست") and "لست لاعبا" the same. The prefix
+  // alternatives keep the genuine prefixed counts claiming:
+  // "الثلاثة لاعبين", "الستة لاعبين", "وستة لاعبين" still claim.
+  // "اربعة" is spelled without hamza on purpose: the count check
+  // runs on normTemporalAr text (draftNums), where أ folds to ا —
+  // the hamza spelling never matched, so "أربعة لاعبين" fell through
+  // to the dual pattern and claimed 2 (w6w26 probe).
+  { n: 3, re: /(?:^|[^\u0600-\u06FF]|ال|وال|و)(ثلاثة|ثلاث) لاعب/ },
+  { n: 4, re: /(?:^|[^\u0600-\u06FF]|ال|وال|و)(اربعة|اربع) لاعب/ },
+  { n: 5, re: /(?:^|[^\u0600-\u06FF]|ال|وال|و)(خمسة|خمس) لاعب/ },
+  { n: 6, re: /(?:^|[^\u0600-\u06FF]|ال|وال|و)(ستة|ست) لاعب/ },
+  // Dual (w6w26, w29-F02): "لاعبي الأسبوع/الشهر/الموسم/الجولة/الدوري"
+  // is the generic plural ("players of the week"), not a count of
+  // two — a period/collective noun right after the dual form vetoes
+  // the claim (the nouns are normTemporalAr spellings: الاسبوع).
+  // The bare dual ("لاعبان", "لاعبان من الفريق") still claims 2.
+  // Residual, trio: "لاعبي هذا الأسبوع", other collective nouns.
+  { n: 2, re: /(لاعبان|لاعبين|لاعبا|لاعبي)(?! +(?:الاسبوع|الشهر|الموسم|الجولة|الدوري))(?![\u0600-\u06FF])/ },
 ];
-const AWARD_LABEL_RE = /(يويفا|رسمي|365|فوت موب|فوتموب|سوفا سكور|سوفاسكور|لايف سكور|لايفسكور|فلاش سكور|فلاشسكور|هو سكورد|هوسكورد|fotmob|sofascore|livescore|flashscore|whoscored)/;
+// w6w26 (w29-F03): "رسمي" must not match under an explicit
+// negation — "التشكيلة غير الرسمية" used to satisfy the label gate
+// (a draft disclaiming official status named no list). The
+// lookbehinds veto غير/ليس/ليست immediately before رسمي, allowing
+// the optional ال of "الرسمية" in between ("غير الرسمية" — the ال
+// sits between the negation and رسمي, so a bare (?<!غير ) lookbehind
+// never fires). Shape matters: the optional ال is grouped with ITS
+// trailing space, (?:ال\s*)? — a bare \s*ال?\s* misbehaves in V8
+// lookbehind (it stops matching the no-ال case; probe-verified in
+// work/wave6/w6w26/dbg2.mjs). A draft that also names a real label
+// (يويفا, 365, ...) still passes via that alternative. Draft text
+// here is normTemporalAr output.
+const AWARD_LABEL_RE = /(يويفا|(?<!غير\s*(?:ال\s*)?)(?<!ليس\s*(?:ال\s*)?)(?<!ليست\s*(?:ال\s*)?)رسمي|365|فوت موب|فوتموب|سوفا سكور|سوفاسكور|لايف سكور|لايفسكور|فلاش سكور|فلاشسكور|هو سكورد|هوسكورد|fotmob|sofascore|livescore|flashscore|whoscored)/;
 const AWARD_NAME_STOP = new Set(["the", "champions", "league", "player", "team", "week", "month", "season", "award", "awards", "club", "cup", "football", "soccer", "news", "breaking", "live", "official", "uefa", "fifa", "caf", "golden", "boot", "ballon", "dor", "year", "years", "world", "europa", "conference", "premier", "serie", "bundesliga", "ligue", "la", "liga", "group", "stage", "matchday", "round"]);
 let _awardTeamLatin = null;
 function awardTeamLatin() {
@@ -4511,7 +4549,13 @@ function awardTeamLatin() {
   return _awardTeamLatin;
 }
 function extractAwardLatinNames(item) {
-  const src = (item?.title || "") + " " + slotSourceText(item || {});
+  // w6w26: the title/description join needs a sentence boundary —
+  // with a bare space, a capitalised run spans the join and the
+  // trailing title name merges with the description's first words
+  // ("Jude Bellingham" + "Real Madrid ..." became the phantom name
+  // "Jude Bellingham Real Madrid"), which broke the exact-11
+  // extractSourceXi gate. A period can never occur inside a name.
+  const src = (item?.title || "") + " . " + slotSourceText(item || {});
   const phrases = src.match(/\p{Lu}\p{Ll}{2,}(?: \p{Lu}\p{Ll}{2,})+/gu) || [];
   const out = [];
   for (const p of phrases) {
@@ -4551,7 +4595,7 @@ function awardNameMatches(arWindow, latinName) {
 // token, which let the word "week" itself count as a name (audit E5
 // probe: the Arabic-source nameless draft passed on "متفوقا" and
 // "الاسبوع" before this was fixed).
-const AWARD_AR_STOP_RAW = ["في", "من", "إلى", "على", "أن", "إن", "كان", "كانت", "هذا", "هذه", "الذي", "التي", "ما", "لا", "لم", "لن", "قد", "هو", "هي", "هم", "نحن", "مع", "بعد", "قبل", "عند", "بين", "دون", "غير", "كل", "أي", "أو", "ثم", "كما", "لكن", "حيث", "منذ", "حتى", "عن", "لدى", "نحو", "ضد", "خلال", "أمام", "خلف", "فوق", "تحت", "بلا", "سوى", "إذا", "عندما", "بينما", "رغم", "مباراة", "المباراة", "مباريات", "فريق", "الفريق", "نادي", "النادي", "منتخب", "المنتخب", "دوري", "الدوري", "بطولة", "البطولة", "هدف", "الهدف", "أهداف", "جولة", "الجولة", "موسم", "الموسم", "لاعب", "اللاعب", "لاعبين", "لاعبان", "مدرب", "المدرب", "حارس", "دفاع", "هجوم", "وسط", "تشكيلة", "التشكيلة", "جائزة", "الجائزة", "أسبوع", "الأسبوع", "شهر", "الشهر", "كرة", "الكرة", "ذهبية", "الذهبية", "أفضل", "نجم", "النجم", "نجوم", "مهاجم", "المهاجم", "لاعبة", "اللاعبة", "نجمة", "النجمة", "قائد", "القائد", "قائدة", "كابتن", "مرمى", "شباك", "ملعب", "الملعب", "جماهير", "الجماهير", "نتيجة", "النتيجة", "فوز", "الفوز", "خسارة", "الخسارة", "تعادل", "التعادل", "صدارة", "الصدارة", "ترتيب", "الترتيب", "نقاط", "النقاط", "تصفيات", "نهائي", "النهائي", "نصف", "ربع", "أوروبا", "أبطال", "سجل", "سجلت", "فاز", "فازت", "خسر", "خسرت", "قاد", "قادت", "أعلن", "أعلنت", "أكد", "قال", "قالت", "أضاف", "حقق", "حققت", "تألق", "شارك", "شاركت", "لعب", "لعبت", "غاب", "غابت", "عاد", "عادت", "انتقل", "وقع", "وقعت", "جدد", "توج", "توجت", "نال", "نالت", "حصد", "حصل", "حصلت", "قدم", "قدمت", "ساهم", "اختير", "تم", "يتم", "جرت", "أقيمت", "واحد", "واحدة", "اثنان", "اثنين", "ثلاثة", "ثلاث", "أربعة", "أربع", "خمسة", "خمس", "ستة", "ست", "سبعة", "سبع", "ثمانية", "ثمان", "تسعة", "تسع", "عشرة", "عشر", "يناير", "فبراير", "مارس", "أبريل", "مايو", "يونيو", "يوليو", "أغسطس", "سبتمبر", "أكتوبر", "نوفمبر", "ديسمبر", "متفوق", "متفوقا", "متفوقة", "تفوق", "الماضي", "الماضية", "الجاري", "المقبل", "المقبلة", "الحالي", "الحالية", "السابق", "السابقة", "الأخير", "الأخيرة", "القادم", "القادمة", "تألق", "تألقه", "ثنائيته", "ثنائية", "ثلاثية", "رباعية", "خماسية"];
+const AWARD_AR_STOP_RAW = ["في", "من", "إلى", "على", "أن", "إن", "كان", "كانت", "هذا", "هذه", "الذي", "التي", "ما", "لا", "لم", "لن", "قد", "هو", "هي", "هم", "نحن", "مع", "بعد", "قبل", "عند", "بين", "دون", "غير", "كل", "أي", "أو", "ثم", "كما", "لكن", "حيث", "منذ", "حتى", "عن", "لدى", "نحو", "ضد", "خلال", "أمام", "خلف", "فوق", "تحت", "بلا", "سوى", "إذا", "عندما", "بينما", "رغم", "مباراة", "المباراة", "مباريات", "فريق", "الفريق", "نادي", "النادي", "منتخب", "المنتخب", "دوري", "الدوري", "بطولة", "البطولة", "هدف", "الهدف", "أهداف", "جولة", "الجولة", "موسم", "الموسم", "لاعب", "اللاعب", "لاعبين", "لاعبان", "مدرب", "المدرب", "حارس", "دفاع", "هجوم", "وسط", "تشكيلة", "التشكيلة", "جائزة", "الجائزة", "أسبوع", "الأسبوع", "شهر", "الشهر", "كرة", "الكرة", "ذهبية", "الذهبية", "أفضل", "نجم", "النجم", "نجوم", "مهاجم", "المهاجم", "لاعبة", "اللاعبة", "نجمة", "النجمة", "قائد", "القائد", "قائدة", "كابتن", "مرمى", "شباك", "ملعب", "الملعب", "جماهير", "الجماهير", "نتيجة", "النتيجة", "فوز", "الفوز", "خسارة", "الخسارة", "تعادل", "التعادل", "صدارة", "الصدارة", "ترتيب", "الترتيب", "نقاط", "النقاط", "تصفيات", "نهائي", "النهائي", "نصف", "ربع", "أوروبا", "أبطال", "سجل", "سجلت", "فاز", "فازت", "خسر", "خسرت", "قاد", "قادت", "أعلن", "أعلنت", "أكد", "قال", "قالت", "أضاف", "حقق", "حققت", "تألق", "شارك", "شاركت", "لعب", "لعبت", "غاب", "غابت", "عاد", "عادت", "انتقل", "وقع", "وقعت", "جدد", "توج", "توجت", "نال", "نالت", "حصد", "حصل", "حصلت", "قدم", "قدمت", "ساهم", "اختير", "تم", "يتم", "جرت", "أقيمت", "واحد", "واحدة", "اثنان", "اثنين", "ثلاثة", "ثلاث", "أربعة", "أربع", "خمسة", "خمس", "ستة", "ست", "سبعة", "سبع", "ثمانية", "ثمان", "تسعة", "تسع", "عشرة", "عشر", "يناير", "فبراير", "مارس", "أبريل", "مايو", "يونيو", "يوليو", "أغسطس", "سبتمبر", "أكتوبر", "نوفمبر", "ديسمبر", "متفوق", "متفوقا", "متفوقة", "تفوق", "الماضي", "الماضية", "الجاري", "المقبل", "المقبلة", "الحالي", "الحالية", "السابق", "السابقة", "الأخير", "الأخيرة", "القادم", "القادمة", "تألقه", "ثنائيته", "ثنائية", "ثلاثية", "رباعية", "خماسية"];
 const AWARD_AR_STOP = new Set(AWARD_AR_STOP_RAW.map((w) => normArKey(w)));
 let _awardTeamAr = null;
 function awardTeamAr() {
@@ -4573,13 +4617,27 @@ function awardTeamArToks() {
   return _awardTeamArToks;
 }
 function extractAwardArWindows(text) {
-  const toks = [...normTemporalAr(text).matchAll(/[\u0600-\u06FF]+/g)].map((m) => m[0]);
+  // w6w26: window within one sentence/list segment, never across
+  // sentence or list punctuation. The old whole-text token stream
+  // joined the last token of one sentence to the first token of the
+  // next, forging phantom person windows: "…إلى محمد. صلاح كان…"
+  // produced the window "محمد صلاح", and "محمد صلاح – أحمد علي"
+  // produced "صلاح أحمد" — either one counts as a reproduced name
+  // in the Arabic-source nameless check. A real person name never
+  // spans . ! … , ; : – —, so segmenting cannot lose a real window.
+  // Deliberately NOT split on ، ؛ ؟ (U+060C/U+061B/U+061F): they sit
+  // inside the [\u0600-\u06FF] token range, so they glue to their
+  // token and can never forge a clean-name window (probe-verified);
+  // and NOT on newlines, where a real name could wrap mid-name.
   const out = new Set();
-  for (let i = 0; i + 1 < toks.length; i++) {
-    if (AWARD_AR_STOP.has(normArKey(toks[i])) || AWARD_AR_STOP.has(normArKey(toks[i + 1]))) continue;
-    const w = toks[i] + " " + toks[i + 1];
-    if (awardTeamAr().has(normArKey(w))) continue;
-    out.add(normArKey(w));
+  for (const seg of normTemporalAr(text).split(/[.!…,:;–—]+/)) {
+    const toks = [...seg.matchAll(/[\u0600-\u06FF]+/g)].map((m) => m[0]);
+    for (let i = 0; i + 1 < toks.length; i++) {
+      if (AWARD_AR_STOP.has(normArKey(toks[i])) || AWARD_AR_STOP.has(normArKey(toks[i + 1]))) continue;
+      const w = toks[i] + " " + toks[i + 1];
+      if (awardTeamAr().has(normArKey(w))) continue;
+      out.add(normArKey(w));
+    }
   }
   return out;
 }
