@@ -3168,6 +3168,21 @@ function enDateClaim(sent, pubDate) {
   if (/\bthis year\b|\blast year\b|\bin (?:19|20)\d{2}\b/.test(low)) return { kind: "year", months: new Set(), contradictsYear: false };
   return { kind: "none", months: new Set(), contradictsYear: false };
 }
+// w20-F02: bare "شخص" is "a person", not a diagnosis, in a reporting
+// slot — preceded by a reporting verb ("قال شخص مقرب…") or followed by
+// one / an epithet ("شخص قال…", "شخص مقرب…", "شخص ما…"). A diagnosis is
+// "تشخيص" / "شُخّص بـ…" (verb + بـ/disease), never a bare person noun
+// there. Words below are in normTemporalAr form (hamza أ→ا).
+const PERSON_REPORT_VERBS = new Set(["قال", "يقول", "اكد", "يؤكد", "اشار", "يشير", "اوضح", "يوضح", "ذكر", "يذكر", "اضاف", "يضيف", "صرح", "يصرح", "تحدث", "يتحدث"]);
+const PERSON_AFTER_WORDS = new Set(["قال", "يقول", "اكد", "يؤكد", "اشار", "يشير", "اوضح", "يوضح", "ذكر", "يذكر", "مقرب", "مطلع", "ما"]);
+function isPersonNounUse(norm, idx) {
+  const before = norm.slice(0, idx).replace(/[^\u0621-\u064A]+$/, "");
+  const prevWord = (before.match(/[\u0621-\u064A]+$/) || [""])[0];
+  if (PERSON_REPORT_VERBS.has(prevWord)) return true;
+  const after = norm.slice(idx + 4).replace(/^[^\u0621-\u064A]+/, "");
+  const nextWord = (after.match(/^[\u0621-\u064A]+/) || [""])[0];
+  return PERSON_AFTER_WORDS.has(nextWord);
+}
 function bgNounsIn(clause) {
   // -> BG_FACT_NOUNS entries whose AR key occurs in the clause
   // (tashkeel/hamza-normalised). Substring guards: bare "شخص" must
@@ -3180,6 +3195,9 @@ function bgNounsIn(clause) {
   // eyes). What these guards CANNOT tell apart (left to the trio):
   // bare "شخص" = a person vs diagnosed "شُخّص", and clause-initial
   // "عقد" = held (a meeting) vs a contract — both need syntax.
+  // w20-F02: …except the two cases below, which narrow string guards
+  // DO tell apart — a reporting-slot "شخص" (isPersonNounUse) and a
+  // clause-initial "عقد … اجتماعا/جلسة/مؤتمر/لقاء" verb slot.
   const norm = normTemporalAr(clause);
   const out = [];
   for (const n of BG_FACT_NOUNS) {
@@ -3189,6 +3207,8 @@ function bgNounsIn(clause) {
       let idx = norm.indexOf(k);
       while (idx !== -1) {
         if (k === "شخص" && (norm.slice(idx, idx + 5).startsWith("شخصي") || norm.slice(idx, idx + 5) === "شخصان")) { idx = norm.indexOf(k, idx + 1); continue; }
+        if (k === "شخص" && isPersonNounUse(norm, idx)) { idx = norm.indexOf(k, idx + 1); continue; }
+        if (k === "عقد" && idx === 0 && /^\s*(?:\S+\s+)?(اجتماع|جلسة|مؤتمر|لقاء)/.test(norm.slice(idx + 3))) { idx = norm.indexOf(k, idx + 1); continue; }
         if (k === "عقد" && ((idx > 0 && "متني".includes(norm[idx - 1])) || norm[idx + 3] === "ة")) { idx = norm.indexOf(k, idx + 1); continue; }
         if (k === "عين" && (norm.slice(idx, idx + 4) === "عينه" || ["عينين", "عينان", "عينيه", "عيناه", "عيناي"].includes(norm.slice(idx, idx + 5)) || norm.slice(Math.max(0, idx - 2), idx) === "ال")) { idx = norm.indexOf(k, idx + 1); continue; }
         hit = true;
