@@ -446,6 +446,11 @@ async function tick(env, opts = {}) {
   // merge issues
   const prev = st.issues || {}, next = {}, iso = new Date(now).toISOString();
   for (const [k, v] of Object.entries(I)) next[k] = { ...v, first: prev[k]?.first || iso, last: iso, emailed: prev[k]?.emailed || null, notified: prev[k]?.notified || null, seen: (prev[k]?.seen || 0) + 1 };
+  // Slot-closure alerts are raised only on the closing tick (slotDay/runSlot return early once
+  // rec.closed), so without this they evaporate from state one tick later — including when the
+  // alert dispatch itself failed. Keep an undelivered slot-closure human alert visible (and due
+  // for retry) until its delivery is confirmed; once notified it may leave the state.
+  for (const [k, v] of Object.entries(prev)) if (!next[k] && v.human && !v.notified && /^(bulletin_.+_failed|slot_.+_never_ran)$/.test(k)) next[k] = { ...v, last: iso, seen: (v.seen || 0) + 1 };
   st.issues = next;
   const due = Object.entries(next).filter(([, v]) => v.human && v.seen > (v.grace || 0) && (!v.notified || now - Date.parse(v.notified) > 72 * 3600e3));
   if (due.length && !dry && stOk) { // human alert = every automatic layer failed. Channel 1: GitHub alert.yml (fails on purpose -> GitHub e-mail). Channel 2: Resend if configured.
