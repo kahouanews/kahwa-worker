@@ -6284,12 +6284,45 @@ function templateText(item) {
 // the signature for that future exclusive path.
 function buildMessage(category, headline, body, sourceName) {
   const meta = CATEGORY_META[category];
+  // w37-F02 (round-3 w06): safe truncation — cut at the last whitespace,
+  // never inside a scoreline (\d+[-–]\d+), never splitting a surrogate
+  // pair; the result is at most maxLen chars and ends with "…" when cut.
+  const cutSafe = (s, maxLen) => {
+    if (s.length <= maxLen) return s;
+    let end = Math.max(0, maxLen - 1); // reserve one char for "…"
+    // Never split a surrogate pair: cutting after a high surrogate
+    // would leave a lone half behind.
+    if (end > 0 && end < s.length) {
+      const c = s.charCodeAt(end - 1);
+      if (c >= 0xd800 && c <= 0xdbff) end -= 1;
+    }
+    // Never cut inside a scoreline: back off to before the score so a
+    // published post never reads "3…" instead of "3-1".
+    for (const m of s.matchAll(/\d+[-–]\d+/g)) {
+      if (m.index < end && end < m.index + m[0].length) { end = m.index; break; }
+    }
+    // Cut at the last whitespace at or before the cut point.
+    let ws = -1;
+    for (let i = end - 1; i >= 0; i--) { if (/\s/.test(s[i])) { ws = i; break; } }
+    if (ws > 0) end = ws;
+    return s.slice(0, end).trimEnd() + "…";
+  };
+  let cutBody = body;
+  let cutHead = headline;
   let msg = `${meta.emoji} ${headline}\n\n${body}\n\n${meta.hashtag}`;
   if (msg.length > MAX_POST_CHARS) {
-    // Trim the body first; headline stays intact.
+    // Trim the body first; headline stays intact when it fits.
     const over = msg.length - MAX_POST_CHARS;
-    const cutBody = body.slice(0, Math.max(0, body.length - over - 1)).trimEnd() + "…";
+    cutBody = cutSafe(body, Math.max(1, body.length - over - 1));
     msg = `${meta.emoji} ${headline}\n\n${cutBody}\n\n${meta.hashtag}`;
+  }
+  if (msg.length > MAX_POST_CHARS) {
+    // The headline alone is over the cap: trim it the same safe way
+    // (the old code never trimmed the headline, so a 590-char headline
+    // posted at 607 chars).
+    const fixed = meta.emoji.length + 1 + 2 + cutBody.length + 2 + meta.hashtag.length;
+    cutHead = cutSafe(headline, Math.max(1, MAX_POST_CHARS - fixed));
+    msg = `${meta.emoji} ${cutHead}\n\n${cutBody}\n\n${meta.hashtag}`;
   }
   return msg;
 }
@@ -7654,18 +7687,24 @@ async function callHermoso(env, page, message, dueAtMs, mediaUrl) {
 
 // Dry-run probes (mirror the goalbot's ?ptest=sched shapes, which are
 // live-proven): a far-future 2027 post/draft is created, read back,
-// then deleted — nothing public. Each runs at most once per marker
+// then deleted — nothing public. Each page runs at most once per marker
 // TTL (7 days Shapeless, 30 days Hermoso — the Hermoso proof costs
 // 1 of the 5 monthly posts IF the provider counts drafts, so it is
 // monthly at most). Never blocks the slot. The probes do NOT touch
 // the shared-budget counters (a probe is not a published post).
-const SHAPELESS_PROBE_MARKER = "kahwa:shapeless_probe_done";
-const HERMOSO_PROBE_MARKER = "kahwa:hermoso_probe_done";
+// Probe markers are PER PAGE (w44-F03): the connection/page binding
+// a probe proves is per page (SHAPELESS_CONN_<PAGE>, hermosoPageIdFor),
+// but the old marker was one global key, so whichever page ran first
+// set it and the other two pages never probed their connections for
+// the whole TTL window. (The old global keys are left to expire; they
+// are never read again.)
+const shapelessProbeMarker = (page) => "kahwa:shapeless_probe_done:" + page;
+const hermosoProbeMarker = (page) => "kahwa:hermoso_probe_done:" + page;
 const LEG_PROBE_DATE_ISO = "2027-06-01T10:00:00Z";
 
 async function shapelessDryRunProbe(env, page) {
   let done = null;
-  try { done = await env.KAHWA_STATE.get(SHAPELESS_PROBE_MARKER); } catch { /* marker read failed: probe anyway */ }
+  try { done = await env.KAHWA_STATE.get(shapelessProbeMarker(page)); } catch { /* marker read failed: probe anyway */ }
   if (done) return;
   const key = env.SHAPELESS_KEY;
   const conn = shapelessConnFor(env, page);
@@ -7690,7 +7729,7 @@ async function shapelessDryRunProbe(env, page) {
     // written only on x.ok), so orphans accumulated one per slot. The
     // orphan is now logged with its id instead; the marker stops the
     // re-probe loop.
-    await env.KAHWA_STATE.put(SHAPELESS_PROBE_MARKER, "1", { expirationTtl: 7 * 24 * 3600 }).catch(() => {});
+    await env.KAHWA_STATE.put(shapelessProbeMarker(page), "1", { expirationTtl: 7 * 24 * 3600 }).catch(() => {});
     const g = await fetchWithTimeout("https://shapelessai.com/api/posts/" + encodeURIComponent(d.id), { headers: AH });
     const gd = await g.json().catch(() => ({}));
     const x = await fetchWithTimeout("https://shapelessai.com/api/posts/" + encodeURIComponent(d.id), { method: "DELETE", headers: AH });
@@ -7703,7 +7742,7 @@ async function shapelessDryRunProbe(env, page) {
 
 async function hermosoDryRunProbe(env, page) {
   let done = null;
-  try { done = await env.KAHWA_STATE.get(HERMOSO_PROBE_MARKER); } catch { /* marker read failed: probe anyway */ }
+  try { done = await env.KAHWA_STATE.get(hermosoProbeMarker(page)); } catch { /* marker read failed: probe anyway */ }
   if (done) return;
   const key = env.HERMOSO_KEY;
   const pageId = hermosoPageIdFor(env, page);
@@ -7725,7 +7764,7 @@ async function hermosoDryRunProbe(env, page) {
     }
     // Marker on create, not on delete (w44-F01) — same orphan-loop
     // shape as the Shapeless probe above.
-    await env.KAHWA_STATE.put(HERMOSO_PROBE_MARKER, "1", { expirationTtl: 30 * 24 * 3600 }).catch(() => {});
+    await env.KAHWA_STATE.put(hermosoProbeMarker(page), "1", { expirationTtl: 30 * 24 * 3600 }).catch(() => {});
     const g = await fetchWithTimeout("https://app.hermoso.ai/v1/posts/" + encodeURIComponent(d.id), { headers: AH });
     const gd = await g.json().catch(() => ({}));
     const x = await fetchWithTimeout("https://app.hermoso.ai/v1/posts/" + encodeURIComponent(d.id), { method: "DELETE", headers: AH });
@@ -8294,6 +8333,10 @@ async function searchYoucom(env, page) {
       return [];
     }
   } catch { /* cap read is best-effort; proceed */ }
+  // w48-F02 (1 Dec 2026): claim the attempt UP FRONT — a 429/5xx/timeout
+  // consumes a you.com request, so the local daily cap must count the
+  // attempt, not only successes. (Was: claim after res.ok only.)
+  await budgetClaim(env, key, YOUCOM_DAY_TTL_S);
   try {
     const res = await fetch(YOUCOM_MCP_URL, { method: "POST",
       headers: { "Content-Type": "application/json", "Accept": "application/json, text/event-stream", "User-Agent": "kahwa-worker/1.0" },
@@ -8301,7 +8344,6 @@ async function searchYoucom(env, page) {
         params: { name: "you-search", arguments: { query, count: 5, freshness: "day" } } }),
       signal: AbortSignal.timeout(10000) });
     if (!res.ok) { log("search_youcom_fail", { page, status: res.status }); return []; }
-    await budgetClaim(env, key, YOUCOM_DAY_TTL_S);
     const result = parseYoucomSSE(await res.text());
     const items = mapYoucomResults(result);
     log("search_youcom_used", { page, query, count: items.length });
@@ -8920,7 +8962,7 @@ async function postPickedItem(env, page, date, picked, seen, recordKey, base, at
       await vohoDryRunPhotoProbe(env, page, picked.image).catch(() => {});
     }
     // Dry-run leg proofs (Shapeless/Hermoso): a far-future 2027 post/
-    // draft is created + read back + deleted — nothing public. Each
+    // draft is created + read back + deleted — nothing public. Each page
     // runs at most once per marker TTL (7 days Shapeless, 30 days
     // Hermoso — the Hermoso proof costs 1 of the 5 monthly posts IF
     // the provider counts drafts, so it is monthly at most). Never
