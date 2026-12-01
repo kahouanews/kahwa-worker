@@ -4673,7 +4673,19 @@ function minuteWordsAlt() {
   return [...minuteWordMap().keys()].sort((a, b) => b.length - a.length).join("|");
 }
 function extractDraftMinutes(text) {
-  const t = normDigitsStr(normTemporalAr(text || ""));
+  let t = normDigitsStr(normTemporalAr(text || ""));
+  // w28-F04 (compound-tens half): fold compound tens ordinals to digits
+  // in a minute context ONLY, before re1/re2 — "الخامسة والعشرون" -> 25,
+  // "الحادي والعشرون" -> 21. Anchored to الدقيقة / بعد (مرور) so
+  // "الجولة الخامسة والعشرون" is untouched. Oblique -ين tens
+  // ("والعشرين", the common press form after في) fold the same way.
+  // (Normalized spelling: normTemporalAr maps أإآٱ->ا, ى->ي; ة is kept.)
+  const compoundUnits = { "اولي": 1, "حادية": 1, "اول": 1, "حادي": 1, "ثانية": 2, "ثاني": 2, "ثالثة": 3, "ثالث": 3, "رابعة": 4, "رابع": 4, "خامسة": 5, "خامس": 5, "سادسة": 6, "سادس": 6, "سابعة": 7, "سابع": 7, "ثامنة": 8, "ثامن": 8, "تاسعة": 9, "تاسع": 9 };
+  const compoundTens = { "عشرون": 20, "ثلاثون": 30, "اربعون": 40, "خمسون": 50, "ستون": 60, "سبعون": 70, "ثمانون": 80, "تسعون": 90, "عشرين": 20, "ثلاثين": 30, "اربعين": 40, "خمسين": 50, "ستين": 60, "سبعين": 70, "ثمانين": 80, "تسعين": 90 };
+  const compoundUnitAlt = Object.keys(compoundUnits).sort((a, b) => b.length - a.length).join("|");
+  const compoundTensAlt = Object.keys(compoundTens).sort((a, b) => b.length - a.length).join("|");
+  t = t.replace(new RegExp(`(الدقيق[ةه]\\s+(?:ال)?|بعد\\s+(?:مرور\\s+)?)(?:ال)?(${compoundUnitAlt})\\s+و\\s*(?:ال)?(${compoundTensAlt})`, "g"),
+    (_, ctx, u, ten) => `${ctx}${compoundUnits[u] + compoundTens[ten]}`);
   const words = minuteWordsAlt();
   const out = [];
   const num = (tok) => /^\d+$/.test(tok) ? +tok : minuteWordMap().get(tok);
