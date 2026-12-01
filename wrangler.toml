@@ -348,6 +348,24 @@ FB_API_VERSION = "v26.0"
 #                        previously undocumented in this list (added in
 #                        the 2026-11-14 drift audit). Set via
 #                        `wrangler secret put` — never put the value here.
+#                        SCHED_WEBHOOKS JSON keys (worker.js reads these; the
+#                        secret's contents are not recorded here):
+#                        latenode, albato_news, albato_sports, albato_haya,
+#                        ifttt. Each is ALSO read as a direct env fallback
+#                        (none is a live binding — see below):
+#                          LATENODE_WEBHOOK_URL (wh.latenode fallback)
+#                          ALBATO_WEBHOOK_URL_NEWS / _SPORTS / _HAYA
+#                            (wh.albato_news / _sports / _haya fallbacks)
+#                          IFTTT_WEBHOOK_URL (wh.ifttt fallback)
+#                        Other env names worker.js reads that are neither a
+#                        [vars] entry nor a secret in this list:
+#                          DESK_MAX_PER_DAY — desk-post daily cap, code
+#                            default "12" when unset (not live anywhere).
+#                          OVH_API_KEY — optional; the OVH leg is keyless
+#                            (noKey), the read is `env.OVH_API_KEY || ""`.
+#                        NOTE: Make and FastHook have NO wh.* fallback —
+#                        they read only env.MAKE_WEBHOOK_URL /
+#                        env.FASTHOOK_WEBHOOK_URL (see wk-toml-F02).
 #   KEENABLE_API_KEY     Keenable search API key — search fallback leg
 #                        (key "Key 2", last-4 e96e, 100k req/mo free).
 #                        Set live 22 Nov 2026 via `wrangler secret put`.
