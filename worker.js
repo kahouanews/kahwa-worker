@@ -13690,7 +13690,8 @@ export default {
       if (!PAGES.includes(page)) return Response.json({ ok: false, error: "page must be news|sports|haya" }, { status: 400 });
       if (!["done", "dry-run-done", "failed", "claimed"].includes(status)) return Response.json({ ok: false, error: "status must be done|dry-run-done|failed|claimed" }, { status: 400 });
       const key = slotKey(page, date, slot);
-      // Never let a late "claimed" overwrite a finished slot.
+      // Never let a late "claimed" or "failed" overwrite a finished slot,
+      // and never let a late "dry-run-done" regress a posted ("done") slot.
       let existing;
       try {
         existing = await readSlotStateStrict(env, page, date, slot);
@@ -13699,7 +13700,8 @@ export default {
         // writing over a possibly-finished slot could regress it.
         return Response.json({ ok: false, error: "slot-state KV read failed" }, { status: 503 });
       }
-      if (status === "claimed" && (existing?.status === "done" || existing?.status === "dry-run-done")) {
+      const finished = existing?.status === "done" || existing?.status === "dry-run-done";
+      if (finished && (status === "claimed" || status === "failed" || (status === "dry-run-done" && existing?.status === "done"))) {
         return Response.json({ recorded: false, key, reason: "slot already done" });
       }
       const value = {
@@ -13710,6 +13712,11 @@ export default {
         story_title: typeof body.story_title === "string" ? body.story_title : null,
         pipeline_id: typeof body.pipeline_id === "string" ? body.pipeline_id : null,
         updated_utc: Date.now(),
+        // A late "done" over a verified "done" must not strip the
+        // verification (w76-F03): keep the fb-id proof and the attempt
+        // count of the record it refreshes.
+        ...(existing?.status === "done" && status === "done" && existing?.verified ? { verified: existing.verified } : {}),
+        ...(existing?.status === "done" && status === "done" && existing?.attempts !== undefined ? { attempts: existing.attempts } : {}),
       };
       await env.KAHWA_STATE.put(key, JSON.stringify(value), { expirationTtl: KV_TTL_SLOT_S });
       return Response.json({ recorded: true, key });
