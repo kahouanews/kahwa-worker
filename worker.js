@@ -9490,6 +9490,15 @@ async function readSlotState(env, page, date, slot) {
   return env.KAHWA_STATE.get(slotKey(page, date, slot), "json").catch(() => null);
 }
 
+// Fail-CLOSED variant (w76-F01, 1 Dec 2026): a rejected KV read THROWS
+// instead of masquerading as "no record". The glue endpoints must never
+// treat a KV blip as an untouched slot — that defeats the dedupe and can
+// double-post (slot-check backup, slot-state gate, sweep mass recovery)
+// or blind the mark-done guard. Callers below fail closed (503 / skip).
+async function readSlotStateStrict(env, page, date, slot) {
+  return env.KAHWA_STATE.get(slotKey(page, date, slot), "json");
+}
+
 async function reFireCircleCI(env, date, slot, page) {
   // One CircleCI pipeline re-fire (sweep only). Returns true on 2xx.
   // No token configured = cannot re-fire (caller falls back to the
@@ -12844,7 +12853,14 @@ export default {
       if (!auth.ok) return Response.json({ ok: false, error: auth.error }, { status: auth.status });
       const p = parseSlotParams(url);
       if (!p.ok) return Response.json({ ok: false, error: p.error }, { status: 400 });
-      const state = await readSlotState(env, p.page, p.date, p.slot);
+      let state;
+      try {
+        state = await readSlotStateStrict(env, p.page, p.date, p.slot);
+      } catch {
+        // Fail CLOSED (w76-F01): a KV blip must not look like an untouched
+        // slot — scheduling a backup run here could double-post.
+        return Response.json({ ok: false, error: "slot-state KV read failed" }, { status: 503 });
+      }
       const live = isLive(env);
       if (state?.status === "done" || (state?.status === "dry-run-done" && !live)) {
         return Response.json({ slot: p.slot, date: p.date, page: p.page, status: "already-done", leg: state.leg || null, post_id: state.post_id || null });
@@ -12915,7 +12931,14 @@ export default {
       if (!["done", "dry-run-done", "failed", "claimed"].includes(status)) return Response.json({ ok: false, error: "status must be done|dry-run-done|failed|claimed" }, { status: 400 });
       const key = slotKey(page, date, slot);
       // Never let a late "claimed" overwrite a finished slot.
-      const existing = await readSlotState(env, page, date, slot);
+      let existing;
+      try {
+        existing = await readSlotStateStrict(env, page, date, slot);
+      } catch {
+        // Fail CLOSED (w76-F01): a KV blip must not blind this guard —
+        // writing over a possibly-finished slot could regress it.
+        return Response.json({ ok: false, error: "slot-state KV read failed" }, { status: 503 });
+      }
       if (status === "claimed" && (existing?.status === "done" || existing?.status === "dry-run-done")) {
         return Response.json({ recorded: false, key, reason: "slot already done" });
       }
@@ -12938,7 +12961,14 @@ export default {
       if (!auth.ok) return Response.json({ ok: false, error: auth.error }, { status: auth.status });
       const p = parseSlotParams(url);
       if (!p.ok) return Response.json({ ok: false, error: p.error }, { status: 400 });
-      const state = await readSlotState(env, p.page, p.date, p.slot);
+      let state;
+      try {
+        state = await readSlotStateStrict(env, p.page, p.date, p.slot);
+      } catch {
+        // Fail CLOSED (w76-F01): a KV blip must not answer "missing" —
+        // the CircleCI gate would proceed on a done/claimed slot.
+        return Response.json({ ok: false, error: "slot-state KV read failed" }, { status: 503 });
+      }
       if (!state) return Response.json({ slot: p.slot, date: p.date, page: p.page, status: "missing", leg: null, post_id: null, story_hash: null });
       return Response.json({ slot: p.slot, date: p.date, page: p.page, status: state.status, leg: state.leg || null, post_id: state.post_id || null, story_hash: state.story_hash || null, updated_utc: state.updated_utc || null });
     }
@@ -12952,11 +12982,18 @@ export default {
       const now = Date.now();
       const states = await Promise.all(
         PAGES.flatMap((page) =>
-          Array.from({ length: SLOT_COUNT }, (_, i) => readSlotState(env, page, date, i + 1).then((s) => ({ page, slot: i + 1, s }))),
+          Array.from({ length: SLOT_COUNT }, (_, i) => readSlotStateStrict(env, page, date, i + 1)
+            .then((s) => ({ page, slot: i + 1, s }))
+            // Fail CLOSED (w76-F01): an unreadable slot is excluded from
+            // recovery, never treated as missed — a KV blip must not mass
+            // re-fire every past-T+90 slot.
+            .catch(() => ({ page, slot: i + 1, s: null, readError: true }))),
         ),
       );
+      const readErrors = states.filter((e) => e.readError).map(({ page, slot }) => ({ page, slot }));
       const toRecover = states
-        .filter(({ s, slot }) => {
+        .filter(({ s, slot, readError }) => {
+          if (readError) return false;
           // F3 (2026-11-21): a "done" slot is trusted only when the post
           // was VERIFIED on Facebook (verified:"fb-id"). A queued /
           // legacy "done" (scheduler-leg acceptance, never confirmed)
@@ -12974,7 +13011,7 @@ export default {
       // land in KV and are visible via /health. "still_missed" here
       // = slots still missed at response time.
       if (toRecover.length > 0) ctx.waitUntil(sweepRecover(env, date, toRecover));
-      return Response.json({ date, checked: PAGES.length * SLOT_COUNT, recovery_started: toRecover.length, still_missed: toRecover });
+      return Response.json({ date, checked: PAGES.length * SLOT_COUNT, recovery_started: toRecover.length, still_missed: toRecover, read_errors: readErrors });
     }
 
     // --- POST /burst: capacity leg (GLUE.md §3.1) ---
