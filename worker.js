@@ -7273,7 +7273,13 @@ async function callAmpli(env, page, message, storyHash, dueAtMs) {
       return { ok: false, status: res.status };
     }
     const id = j?.id || j?.data?.id || null;
-    return { ok: true, postId: id ? String(id) : null };
+    // A 2xx with no post id is a failure, not a success (w43-F01):
+    // the dispatcher would otherwise log sched_ok and clear the leg's
+    // breaker with no provider post id to audit or verify against —
+    // the same fail-closed shape WoopSocial / Shapeless / Hermoso
+    // already use ("<leg>: no post id returned").
+    if (!id) return { ok: false, status: 200, detail: "ampli: no post id returned" };
+    return { ok: true, postId: String(id) };
   } catch (e) {
     return { ok: false, code: "network", detail: String(e?.name || e).slice(0, 80) };
   } finally {
