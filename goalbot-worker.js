@@ -1242,7 +1242,7 @@ async function ytRun(env, dry = false) {
       msg = tagify(await resolve(msg, env));
       if (isBanned(msg) || isBanned(e.title)) continue;
       out.push({ kind: hl ? "highlights" : "press", title: e.title, message: msg, link: e.link });
-      if (dry) { await env.STATE.put(mk, "1"); continue; }
+      if (dry) continue; // wg15-F04: dry runs are read-only — the old no-TTL write of the dedupe key suppressed that fixture's post forever (the live path writes the same key with a 24h TTL)
       await env.STATE.put(mk, "1", { expirationTtl: 86400 });
       await env.STATE.put("yt:" + e.id, "1", { expirationTtl: 1209600 });
       if (env.ENABLED2 === "true" && env.MAKE_WEBHOOK2) {
@@ -4675,7 +4675,7 @@ const GOALBOT = {
     const job = new URL(req.url).searchParams.get("job");
     if (job === "table2") { const q = new URL(req.url).searchParams; return Response.json(await table2Tick(env, { dry: true, force: true, lg: q.get("lg") || "eng.1", kind: q.get("kind") || "round" })); }
     if (job) { const f = { fixtures: fixturesRun, lineup: lineupRun, kickoff: (e) => kickoffTick(e, true), standings: (e) => standingsRun(e, true, true), scorers: async (e) => { const o = [], lg = new URL(req.url).searchParams.get("lg"); for (const L of ESPN_LG.filter((x) => LG_LOGO[x.k] && (!lg || x.k === lg))) await scorersCard(e, L, true, o); return o; }, otd: onThisDayRun, cup: (e, d) => cupRun(e, d, new URL(req.url).searchParams.get("lg")), bracket: (e, d) => bracketRun(e, d, new URL(req.url).searchParams.get("lg"), +new URL(req.url).searchParams.get("y") || null) }[job]; if (f) return Response.json(await f(env, true)); }
-    if (new URL(req.url).searchParams.get("yt") === "1") return Response.json(await ytRun(env, true));
+    if (new URL(req.url).searchParams.get("yt") === "1") { if (!env.QUOTA_KEY || req.headers.get("x-kahwa-key") !== env.QUOTA_KEY.trim()) return new Response("no", { status: 403 }); return Response.json(await ytRun(env, true)); } // wg15-F04: the dry endpoint used to write live KV (see ytRun) — gate it like the neighbouring ?name= test endpoint
     const dry = new URL(req.url).searchParams.get("dry") === "1";
     if (dry) { const out = await run(env, true); const ko = await kickoffTick(env, true); const fo = await foEvaluate(env, true); return Response.json({ out, kickoff: ko, failover: fo }); } // dry-run shows the kickoff detector + failover liveness check (read-only)
     return Response.json(await run(env, dry));
