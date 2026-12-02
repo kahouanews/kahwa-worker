@@ -11248,7 +11248,12 @@ function scoreBreakingItem(it) {
   // must not earn the official boost (Asian award leak, 19 Nov).
   if (has("تسريب", "leak")) { score -= 20; reasons.push("leak"); }
   // A question title is a Q&A / preview / interactive, never breaking news.
-  if (title.includes("?") || title.includes("answering your questions") || title.includes("your questions") || title.includes("أسئلة") || title.includes("سؤال")) { score -= 30; reasons.push("qna"); }
+  // w62-F1 (round-3 w11, 2 Dec 2026): the Arabic question mark ؟ (U+061F)
+  // is the question mark of the feed's primary language — the ASCII-only
+  // check let Arabic question titles through (60, crosses the 50
+  // threshold) while the identical ASCII-? title scored 30. One extra
+  // includes() on the title; values (-30) and the threshold untouched.
+  if (title.includes("?") || title.includes("؟") || title.includes("answering your questions") || title.includes("your questions") || title.includes("أسئلة") || title.includes("سؤال")) { score -= 30; reasons.push("qna"); }
   return { score: Math.max(0, Math.min(100, score)), reasons };
 }
 
