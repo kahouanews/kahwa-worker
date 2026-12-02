@@ -1149,13 +1149,14 @@ async function run__0(env, dry = false) {
         const okb = await bufferPost(env, ar, image);
         if (okb === true && storyable) STORY_AFTER.push({ kind, text: ar.split("\n")[0], card: image });
         if (okb) { if (okb !== true) { await capUndo(env); if (evK) await unclaim(env, evK); } continue; } // guard_block / dup_block / quota_skip: nothing went out; release the ev claim so a later retry can post
-        const mon = "count:" + new Date().toISOString().slice(0, 7);
-        const n = parseInt((await env.STATE.get(mon)) || "0");
-        const apk = "apcount:" + new Date().toISOString().slice(0, 7);
-        const useAP = env.AP_WEBHOOK && ((await env.STATE.get("aptest")) || (env.AP_OVERFLOW === "true" && n >= parseInt(env.MONTHLY_CAP || "480") && parseInt((await env.STATE.get(apk)) || "0") < 900));
+        const mon = "count:" + new Date().toISOString().slice(0, 7), rawMon = (await env.STATE.get(mon)) || "0", nRaw = parseInt(rawMon), capRaw = parseInt(env.MONTHLY_CAP || "480");
+        const n = Number.isFinite(nRaw) ? nRaw : 0, cap = Number.isFinite(capRaw) ? capRaw : 480;
+        if (n !== nRaw || cap !== capRaw) await guardLog(env, "monthly_cap_nan", `count=${rawMon} cap=${env.MONTHLY_CAP}`, [actor]); // wg15-F02: corrupt counter/cap: repair to 0/480 instead of silently bypassing the monthly cap (a NaN count wrote "NaN" back and never self-healed)
+        const apk = "apcount:" + new Date().toISOString().slice(0, 7), rawApk = (await env.STATE.get(apk)) || "0", apn = Number.isFinite(parseInt(rawApk)) ? parseInt(rawApk) : 0;
+        const useAP = env.AP_WEBHOOK && ((await env.STATE.get("aptest")) || (env.AP_OVERFLOW === "true" && n >= cap && apn < 900));
         if (useAP) {
           await env.STATE.delete("aptest");
-          await env.STATE.put(apk, String(parseInt((await env.STATE.get(apk)) || "0") + 1), { expirationTtl: 3456000 });
+          await env.STATE.put(apk, String(apn + 1), { expirationTtl: 3456000 });
           await env.STATE.put("aplast", JSON.stringify({ t: new Date().toISOString(), message: ar.slice(0, 120) }), { expirationTtl: 604800 });
           // wg15-F01: an unchecked AP post counted as posted even on HTTP failure, and a throw aborted the whole tick (remaining actors + HWM + stories lost) — check the status, release the ev claim, refund the day-cap slot, never throw
           let apRes = null;
@@ -1163,7 +1164,7 @@ async function run__0(env, dry = false) {
           if (!apRes || !apRes.ok) { if (apRes) await guardLog(env, "ap_http_" + apRes.status, ar, [actor]); await capUndo(env); if (evK) await unclaim(env, evK); continue; }
           continue;
         }
-        if (n >= parseInt(env.MONTHLY_CAP || "480")) { await capUndo(env); continue; } // Make free = 1000 ops/month, 2 ops per post
+        if (n >= cap) { await capUndo(env); continue; } // Make free = 1000 ops/month, 2 ops per post
         await env.STATE.put(mon, String(n + 1), { expirationTtl: 3456000 });
         // wg15-F01: same as the AP leg above — a failed Make post must not consume the monthly cap, queue the story, or hold the ev claim
         let mkRes = null;
@@ -1246,9 +1247,10 @@ async function ytRun(env, dry = false) {
       await env.STATE.put("yt:" + e.id, "1", { expirationTtl: 1209600 });
       if (env.ENABLED2 === "true" && env.MAKE_WEBHOOK2) {
         if (await bufferPost(env, msg)) continue;
-        const mon = "count2:" + new Date().toISOString().slice(0, 7);
-        const c = parseInt((await env.STATE.get(mon)) || "0");
-        if (c >= parseInt(env.MONTHLY_CAP2 || "450")) continue;
+        const mon = "count2:" + new Date().toISOString().slice(0, 7), rawMon = (await env.STATE.get(mon)) || "0", cRaw = parseInt(rawMon), capRaw = parseInt(env.MONTHLY_CAP2 || "450");
+        const c = Number.isFinite(cRaw) ? cRaw : 0, cap = Number.isFinite(capRaw) ? capRaw : 450;
+        if (c !== cRaw || cap !== capRaw) await guardLog(env, "monthly_cap_nan", `count2=${rawMon} cap2=${env.MONTHLY_CAP2}`, ["yt"]); // wg15-F02: corrupt counter/cap: repair to 0/450 instead of silently bypassing the monthly cap
+        if (c >= cap) continue;
         await env.STATE.put(mon, String(c + 1), { expirationTtl: 3456000 });
         // wg15-F01: an unchecked Make post counted as posted on HTTP failure, and a throw aborted ytRun (lineup + cup ticks skipped) — check the status, refund the cap, release the dedupe keys so a later tick can retry, never throw
         let ytRes = null;
