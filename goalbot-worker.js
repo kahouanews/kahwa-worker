@@ -4246,7 +4246,7 @@ async function cxTsdbCrest(env, name) { // Algerian / other clubs without ESPN i
   const k = "crest:w" + t2hash(name), c = await env.STATE.get(k); if (c) return c === "none" ? "" : c;
   if (await env.STATE.get("tsdb429")) return "";
   try { const r = await fetch(`https://www.thesportsdb.com/api/v1/json/123/searchteams.php?t=${encodeURIComponent(name)}`, EH); if (r.status === 429) { await env.STATE.put("tsdb429", "1", { expirationTtl: 600 }); return ""; }
-    const j = await r.json(); const x = (j.teams || []).find((t) => t.strSport === "Soccer" && t.strBadge && teamKey(t.strTeam).k === teamKey(name).k) || (j.teams || []).find((t) => t.strSport === "Soccer" && t.strBadge && CX_AFRICA.test(t.strCountry || ""));
+    const j = await r.json(); const x = (j.teams || []).find((t) => t.strSport === "Soccer" && t.strBadge && teamKey(t.strTeam).k === teamKey(name).k); // name match only: the old African-country fallback could return a DIFFERENT club's badge (wg43-F01)
     await env.STATE.put(k, x ? x.strBadge : "none", { expirationTtl: x ? 400 * 86400 : 7 * 86400 }); return x ? x.strBadge : ""; } catch { return ""; }
 }
 // b: {t1,t2,s1,s2,p1,p2,win,ko}; champion (fin) or qualified card + caption
