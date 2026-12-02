@@ -111,7 +111,10 @@ function reset(mode) {
 }
 
 // T1: short reply ("Hello!", 6 chars) — the 19:37:09Z failure, reproduced.
-// Named badshape short_reply, NOT retried, one breaker failure.
+// Named badshape short_reply, NOT retried. F-17-1 (Opus part 17, APPLY21):
+// a status-200 content shape is NOT leg ill-health, so it records NO
+// breaker failure (pre-APPLY21 this asserted one failure — the old rule
+// shared the breaker with callLLM and disabled a healthy leg).
 {
   const kv = reset("short");
   const r = await callChat({ ...baseEnv(), KAHWA_STATE: kv }, { messages: greetMsg });
@@ -119,7 +122,7 @@ function reset(mode) {
   check("T1: short reply is 502", r.status === 502, `status=${r.status}`);
   check("T1: reason names badshape short_reply (len 6)", a && a.reason === "badshape short_reply (len 6) (finish_reason stop)", JSON.stringify(a));
   check("T1: short reply NOT retried (1 fetch)", fetchLog.filter((u) => u === FANAR_URL).length === 1, `fetches=${fetchLog.length}`);
-  check("T1: one breaker failure recorded", breakersOf(kv).fanar && breakersOf(kv).fanar.failures === 1, JSON.stringify(breakersOf(kv)));
+  check("T1: short reply records NO breaker failure (F-17-1)", !breakersOf(kv).fanar, JSON.stringify(breakersOf(kv)));
 }
 
 // T2: empty-string content.

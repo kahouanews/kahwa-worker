@@ -2398,7 +2398,8 @@ async function callWorkersAIRaw(env, model, messages, maxTokens, temperature, fa
 // Walk the ordered legs top->bottom (strongest -> weakest, ranks 0..25,
 // the SAME order and the SAME KV circuit breakers as callLLM) with
 // caller-supplied messages, and return the first usable text as
-// { text, leg } or null when every leg failed. Mirrors callLLM exactly:
+// { text, leg }, or { attempts } when every leg failed (never null —
+// see DIAGNOSABILITY below). Mirrors callLLM exactly:
 // same skip rules (test-first flag, kind "none", no key, no
 // endpoint/model, breaker OPEN), same breaker recording rules (dead leg
 // -> open till midnight UTC; dailyExhausted -> resetAt/midnight; 3+
@@ -2409,9 +2410,7 @@ async function callWorkersAIRaw(env, model, messages, maxTokens, temperature, fa
 // prompt prepended (the brain's prompts are self-contained and demand
 // ONLY JSON), and log lines use the llm_chat_* prefix so the chat
 // walker is distinguishable from the text leg in Workers Logs.
-// Chat walker: mirrors callLLM exactly (same legs, same skip rules, same
-// breaker rules, same LLM_START_LEG support) with longer timeouts, no
-// system prompt, and llm_chat_* log lines. DIAGNOSABILITY (2026-11-10):
+// DIAGNOSABILITY (2026-11-10):
 // on total failure it returns { attempts } — one entry per visited leg
 // ({ id, outcome: "skip"|"fail"|"not tried", reason, status? }) — so the
 // /chat 502 response names every leg and why it did not answer. No secret
@@ -2524,8 +2523,19 @@ async function callLLMChat(env, messages, opts) {
       const waitMs = res.retryAfter ? res.retryAfter * 1000 : 0;
       openUntil = Date.now() + Math.max(LLM_BREAKER_OPEN_MS, waitMs);
     }
-    breakers[leg.id] = { failures, openUntil };
-    dirty = true;
+    // A status-200 content shape means the leg ANSWERED and the MODEL's
+    // answer was unusable — the same "not leg ill-health" rule as the
+    // 413 above. The breakers KV key is shared with callLLM, so three
+    // unusable /chat answers must not disable a healthy leg for the
+    // slot writer as well. Gateway shapes (empty_choices, error_payload)
+    // and malformed bodies (bad_json, no_message) still count.
+    const contentOnly = res.status === 200 &&
+      (res.badShape === "short_reply" || res.badShape === "empty_content" ||
+        res.badShape === "null_content" || res.badShape === "reasoning_only");
+    if (!contentOnly) {
+      breakers[leg.id] = { failures, openUntil };
+      dirty = true;
+    }
     if (res.status === 200 && res.badShape) {
       // DIAGNOSABILITY (2026-11-13, Fanar Path A probe): the old code
       // logged only status 200 here, so a short reply, an empty body,
@@ -2538,7 +2548,10 @@ async function callLLMChat(env, messages, opts) {
         contentLen: res.contentLen ?? null,
         ...(res.errorCode ? { errorCode: res.errorCode } : {}) });
     }
-    log("llm_chat_fail", { leg: leg.id, status: res.status || 0, failures, openUntil });
+    log("llm_chat_fail", { leg: leg.id, status: res.status || 0,
+      failures: contentOnly ? prev.failures : failures,
+      openUntil: contentOnly ? prev.openUntil : openUntil,
+      ...(contentOnly ? { breakerSkipped: "content shape" } : {}) });
     const reason = res.dailyExhausted
       ? "http 429 daily quota exhausted"
       : res.status === 0
