@@ -11578,9 +11578,8 @@ function arWordRe(word) {
   return [...word].map((ch) => arLetterRe(ch) + `[${AR_DIAC}]*`).join("");
 }
 function countWordRe(word) {
-  const parts = word.split(/\s+/).map(arWordRe);
-  const core = parts.join("\\s+");
-  return parts.length === 1 ? `(?:ال)?${core}` : core;
+  const parts = word.split(/\s+/).map((p) => `(?:ال)?${arWordRe(p)}`);
+  return parts.join("\\s+");
 }
 const SCORER_VERBS = ["سجل", "سجلت", "أحرز", "أحرزت"];
 const VERB_ALT = SCORER_VERBS.map(arWordRe).join("|");
