@@ -340,14 +340,32 @@ async function wiki(full, team = "") { // common name of a footballer via Englis
 async function resolve(txt, env) { return resolveCheap(txt, env); } // single verified name pipeline (2026-10-27)
 
 // "... Home 1–0 Away. [(agg x–y)] [Assist: N.] League" -> {home, hs, as, away, league}
+// Dotted fragments inside team names ("1.", "St.", "U.S.", "P.S.G.") end with
+// ". " too — a ". " is a sentence boundary only if the token before the dot
+// is not such a fragment. A digit token counts only at the start of the team
+// segment ("1. FC …" prefix, never "Mainz 05." — the trailing number).
+const TEAM_DOT_FRAG = /^(?:[A-Z][a-z]?|[A-Za-z](?:\.[A-Za-z])+)$/;
+function sentDot(s, from = 0) { // index of the first REAL ". " at/after `from`, or -1
+  let i = s.indexOf(". ", from);
+  while (i >= 0) {
+    const m = s.slice(0, i).match(/[A-Za-z0-9À-ÿ.]+$/);
+    const tok = m ? m[0] : "", start = i - tok.length;
+    const atSegStart = start === 0 || /—\s$/.test(s.slice(0, start)) || /for\s$/.test(s.slice(0, start)) || /\. $/.test(s.slice(0, start));
+    if (TEAM_DOT_FRAG.test(tok) || (/^\d+$/.test(tok) && atSegStart)) { i = s.indexOf(". ", i + 1); continue; }
+    return i;
+  }
+  return -1;
+}
+const lastSentDot = (s) => { let last = -1, i = sentDot(s, 0); while (i >= 0) { last = i; i = sentDot(s, i + 1); } return last; };
+// "... Home 1–0 Away. [(agg x–y)] [Assist: N.] League" -> {home, hs, as, away, league}
 function parseScore(text) {
   const m = text.match(/(\d+)–(\d+)/);
   if (!m) return null;
   const before = text.slice(0, m.index).trimEnd();
-  const cut = Math.max(before.lastIndexOf(". "), before.lastIndexOf("— "));
+  const cut = Math.max(lastSentDot(before), before.lastIndexOf("— "));
   const home = cut < 0 ? before.trim() : before.slice(cut + 2).trim(); // 2026-11-27 (F-wave P2-N): both -1 (text begins directly with the home team) used to slice(1) and eat the first character ("Barcelona" -> "arcelona")
   let after = text.slice(m.index + m[0].length).trimStart();
-  const dot = after.indexOf(". ");
+  const dot = sentDot(after);
   if (dot < 0) return null;
   const away = after.slice(0, dot).trim();
   let rest = after.slice(dot + 2).replace(/^\(agg [^)]*\)\s*/, "").replace(/^[^.]*on agg\.\s*/, "").replace(/^Assist: (?:[A-Z][a-z]?\. )*[^.]*\.\s*/, "");
