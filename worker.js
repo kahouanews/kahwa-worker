@@ -8340,7 +8340,9 @@ function scoreSlotItem(it) {
   if (has(...SLOT_KNOCKOUT_MARKERS)) add(15, "knockout");
   if (has(...SLOT_TOP_COMPETITIONS)) add(10, "top-competition");
   if (has(...SLOT_DRAW_MARKERS)) add(10, "draw");
-  if (BREAKING_BIG_CLUBS.some((c) => text.includes(c.toLowerCase())) ||
+  // Same "inter"-in-"winter" trap as the breaking scorer (w61-F03): the
+  // big-club half uses whole-word matching; national teams stay substring.
+  if (BREAKING_BIG_CLUBS.some((c) => slotTermMatches(text, c)) ||
       BREAKING_NATIONAL_TEAMS.some((c) => text.includes(c.toLowerCase()))) add(5, "club-team");
   if (it.corroborated) add(10, "corroborated");
   // Feature penalties: quote-led / first-person titles, explainer
@@ -11180,7 +11182,11 @@ function scoreBreakingItem(it) {
   if (hasTitle("الكاف", "الاتحاد الإفريقي", "الفيفا", "fifa", "uefa", "caf")) add(10, "federation");
   if (hasTitle("انتخابات", "election", "رئاسة")) add(10, "election");
   if (hasTitle("شعار", "logo")) add(15, "identity-reveal");
-  if (BREAKING_BIG_CLUBS.some((c) => title.includes(c))) add(10, "big-club");
+  // Bare "inter" is a substring trap (w61-F03): it fired inside "winter" /
+  // "international" / "interview". Latin club names match as whole words
+  // via slotTermMatches (same rule as the slot scorer, w46-F01); Arabic
+  // names keep substring matching (affixation requires it).
+  if (BREAKING_BIG_CLUBS.some((c) => slotTermMatches(title, c))) add(10, "big-club");
   if (BREAKING_NATIONAL_TEAMS.some((c) => title.includes(c))) add(10, "national-team");
   // Penalties: rumour (unless officially confirmed), friendly, FPL, opinion.
   if (!officialWord && !has("رسمي", "رسمياً", "رسميا") && has("تقارير", "يقال", "مهتم", "reports", "interested", "monitoring", "يفكر", "قد يرحل", "could leave", "rumour", "شائعة")) { score -= 15; reasons.push("rumour"); }
