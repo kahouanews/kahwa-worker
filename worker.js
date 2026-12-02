@@ -11236,6 +11236,23 @@ async function readStoryEventsStrict(env, page, date, nowMs = Date.now()) {
   if (!Array.isArray(arr)) throw new TypeError("invalid story events payload");
   return arr.filter((ev) => isLiveStoryEvent(ev, nowMs));
 }
+// Strict-for-write read: like readStoryEventsStrict (a KV get rejection
+// OR a corrupt/non-array value THROWS; a missing key still returns []).
+// Kept as a separate reader so the write path's fail-closed contract
+// does not depend on the pick-time reader's evolution (w60-F02). A
+// write path must never turn a read it could not trust into a
+// destructive overwrite: on a KV get rejection OR a corrupt/non-array
+// value the caller returns false WITHOUT putting, so the stored set
+// survives. (w60-F03 already made readStoryEventsStrict throw on
+// corrupt too; this reader pins the write contract explicitly instead
+// of borrowing the pick-time reader.)
+async function readStoryEventsForWrite(env, page, date, nowMs = Date.now()) {
+  const raw = await env.KAHWA_STATE.get(storyEventsKey(page, date));
+  if (!raw) return [];
+  const arr = JSON.parse(raw);
+  if (!Array.isArray(arr)) throw new Error("story events corrupt: not an array");
+  return arr.filter((ev) => isLiveStoryEvent(ev, nowMs));
+}
 // Pick/post-time read: the strict shared window, plus — for sports
 // only — the legacy breaking window (lenient: a failed legacy get
 // is an empty set; the shared set is authoritative and its failure
@@ -11272,7 +11289,10 @@ async function readStoryEventsWindowStrict(env, page, date, nowMs = Date.now()) 
 // live record with the same identity already present means the
 // story was already recorded — return true WITHOUT writing, so the
 // firstPostedMs anchor never moves. Returns false only when the KV
-// put itself failed (caller logs; the post already happened, so a
+// put itself failed, or when the stored set could not be read (KV get
+// failure or corrupt value — nothing is overwritten then, the stored
+// set survives for the next tick's strict pick-time read to hold on)
+// (caller logs; the post already happened, so a
 // failed record never fails the post — that would make the sweep
 // re-post it, which is worse).
 async function recordStoryEvent(env, page, date, rec) {
@@ -11280,7 +11300,12 @@ async function recordStoryEvent(env, page, date, rec) {
   if (!title) return true;
   const nowMs = rec?.nowMs || Date.now();
   const firstPostedMs = typeof rec?.firstPostedMs === "number" ? rec.firstPostedMs : nowMs;
-  const events = await readStoryEvents(env, page, date, nowMs);
+  let events;
+  try {
+    events = await readStoryEventsForWrite(env, page, date, nowMs);
+  } catch {
+    return false; // unreadable set — never overwrite it with one entry
+  }
   const record = { title, hash: rec?.hash || null, identity: rec?.identity || null, at: new Date(firstPostedMs).toISOString(), firstPostedMs };
   const claimIdx = events.findIndex((ev) => ev && ev.claimed && record.hash && ev.hash === record.hash);
   if (claimIdx >= 0) {
@@ -11299,12 +11324,18 @@ async function recordStoryEvent(env, page, date, rec) {
 
 // Claim the event for 5 min before the LLM/post window (same shape
 // as claimBreakingEvent, per page). Returns true when the event is
-// claimed or was already claimed/recorded, false only when the KV
-// write itself failed.
+// claimed or was already claimed/recorded, false when the stored set
+// could not be read (KV get failure or corrupt value — nothing is
+// overwritten then) or when the KV write itself failed.
 async function claimStoryEvent(env, page, date, title, hash, identity, nowMs = Date.now()) {
   const clean = String(title || "").trim();
   if (!clean) return true;
-  const events = await readStoryEvents(env, page, date, nowMs);
+  let events;
+  try {
+    events = await readStoryEventsForWrite(env, page, date, nowMs);
+  } catch {
+    return false; // unreadable set — never overwrite it with one entry
+  }
   if (storyEventMatches(identity, clean, events, nowMs)) return true; // already claimed/recorded
   events.push({ title: clean, hash: hash || null, identity: identity || null, claimed: true, until: nowMs + BREAKING_EVENT_CLAIM_TTL_MS, at: new Date(nowMs).toISOString() });
   try {
@@ -14442,7 +14473,7 @@ export { checkAwardNames, checkDuplicatedWords, checkDevelopingStoryFreshness, s
 // F2 test surface (2026-11-21): named exports for the node test harness
 // (test-f2-arabic-ladder.mjs) only. The Worker entrypoint is the default
 // export above; these add no runtime behaviour.
-export { diagnoseSlotLlm, gradeSlotDiag, parseSlotLlm, validArabicText, arabicRatio, repairLegs, repairSlotLlm, slotLadder, postPickedItem, runSlot, runBurst, runBreaking, pickFreshItem, searchKeenable, searchSerper, parseSerperDate, searchYoucom, parseYoucomSSE, mapYoucomResults, callLLM, llmLegs, loadBreakers, LLM_SLOT_PROMPT, LLM_SLOT_PROMPT_HAYA, LLM_REPAIR_PROMPT, LLM_SYSTEM_PROMPT_SPORTS, SLOT_LADDER_DEADLINE_MS, scoreSlotItem, hasConcreteFact, fnv1a, guardianArticlePhotoFromHtml, fetchGuardianArticlePhoto, upgradeGuardianPhotos, isGuardianItem, checkSlotFacts, checkRestorationVerbs, checkRestorationContext, checkStaleFraming, checkWriterMeaning, isRestorationStory, isDecisionRestoration, normArTokens, slotSourceText, checkArabicTypos, extractMatchKey, extractMatchTeams, isMatchStory, loadPostedMatches, savePostedMatches, normArKey, normLatin, stripArTeamPrefix, arTeamTokens, canonicalizeArNames, checkGenderAgreement, finalizeSlotText, isWomensStory, AR_NAME_FIXES, extractScorerClaims, applyClaimVerdicts, crosscheckBreakingScorers, tokenOverlap, eventMatchesTitle, readBreakingEvents, readBreakingEventsWindow, recordBreakingEvent, claimBreakingEvent, prevAlgiersDate, breakingLatinTeams, fmFindMatch, fmScorerCounts, fmTeamKey, arNameSkeleton, latinNameSkeleton, scorerNamesMatch, foreignScriptLetters, checkScriptPurity, correctNearMissTeamNames, editDistIsOne, checkNationalTeamCountry, detectSourceCountries, checkWomensQualifier, checkYouthLabel, checkGoallessContradiction, checkPointsDeduction, checkBreakingText, checkLiveMatchFacts, extractScoreClaims, wordedScoreIn, liveGoalsCount, goalCountClaimIn, fmFindMatchEntry, fmHalfTimeScore, checkBareMonths, wordNumsIn, allNumsIn, scorePairsIn, dateMentionsIn, bareMonthsIn, checkResultDirection, checkEventDate, checkTransferWindow, checkCurrentScoresFreshness, checkCurrentSituationCoverage, checkTechnicalTermGrounding, checkResultHasScore, checkAppointmentRecency, scoreFraming, writerUserMessage, arToLatinTeamMap, isRoundupDraft, extractStoryIdentity, storyClasses, storyEntity, extractStoryTeams, storySubject, latinTeamTokens, storyEventMatches, isLiveStoryEvent, storyEventAgeMs, readStoryEvents, readStoryEventsStrict, readStoryEventsWindow, readStoryEventsWindowStrict, readStoryEventsForPick, recordStoryEvent, claimStoryEvent, storyEventsKey, STORY_EVENT_MAX_AGE_MS, STORY_EVENTS_MAX };
+export { diagnoseSlotLlm, gradeSlotDiag, parseSlotLlm, validArabicText, arabicRatio, repairLegs, repairSlotLlm, slotLadder, postPickedItem, runSlot, runBurst, runBreaking, pickFreshItem, searchKeenable, searchSerper, parseSerperDate, searchYoucom, parseYoucomSSE, mapYoucomResults, callLLM, llmLegs, loadBreakers, LLM_SLOT_PROMPT, LLM_SLOT_PROMPT_HAYA, LLM_REPAIR_PROMPT, LLM_SYSTEM_PROMPT_SPORTS, SLOT_LADDER_DEADLINE_MS, scoreSlotItem, hasConcreteFact, fnv1a, guardianArticlePhotoFromHtml, fetchGuardianArticlePhoto, upgradeGuardianPhotos, isGuardianItem, checkSlotFacts, checkRestorationVerbs, checkRestorationContext, checkStaleFraming, checkWriterMeaning, isRestorationStory, isDecisionRestoration, normArTokens, slotSourceText, checkArabicTypos, extractMatchKey, extractMatchTeams, isMatchStory, loadPostedMatches, savePostedMatches, normArKey, normLatin, stripArTeamPrefix, arTeamTokens, canonicalizeArNames, checkGenderAgreement, finalizeSlotText, isWomensStory, AR_NAME_FIXES, extractScorerClaims, applyClaimVerdicts, crosscheckBreakingScorers, tokenOverlap, eventMatchesTitle, readBreakingEvents, readBreakingEventsWindow, recordBreakingEvent, claimBreakingEvent, prevAlgiersDate, breakingLatinTeams, fmFindMatch, fmScorerCounts, fmTeamKey, arNameSkeleton, latinNameSkeleton, scorerNamesMatch, foreignScriptLetters, checkScriptPurity, correctNearMissTeamNames, editDistIsOne, checkNationalTeamCountry, detectSourceCountries, checkWomensQualifier, checkYouthLabel, checkGoallessContradiction, checkPointsDeduction, checkBreakingText, checkLiveMatchFacts, extractScoreClaims, wordedScoreIn, liveGoalsCount, goalCountClaimIn, fmFindMatchEntry, fmHalfTimeScore, checkBareMonths, wordNumsIn, allNumsIn, scorePairsIn, dateMentionsIn, bareMonthsIn, checkResultDirection, checkEventDate, checkTransferWindow, checkCurrentScoresFreshness, checkCurrentSituationCoverage, checkTechnicalTermGrounding, checkResultHasScore, checkAppointmentRecency, scoreFraming, writerUserMessage, arToLatinTeamMap, isRoundupDraft, extractStoryIdentity, storyClasses, storyEntity, extractStoryTeams, storySubject, latinTeamTokens, storyEventMatches, isLiveStoryEvent, storyEventAgeMs, readStoryEvents, readStoryEventsStrict, readStoryEventsWindow, readStoryEventsWindowStrict, readStoryEventsForPick, readStoryEventsForWrite, recordStoryEvent, claimStoryEvent, storyEventsKey, STORY_EVENT_MAX_AGE_MS, STORY_EVENTS_MAX };
 
 // N1 fact-date gate (PR #91)
 export {
