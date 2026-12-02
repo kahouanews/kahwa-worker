@@ -11023,9 +11023,46 @@ function breakingBlockOf(hourUtc) { return Math.floor(hourUtc / BREAKING_BLOCK_H
 const SPORTS_BANNED_NAMES = ["uae", "الإمارات", "الامارات", "israel", "إسرائيل", "اسرائيل"];
 const SPORTS_BANNED_CURRENCIES = ["ILS", "AED"];
 const SPORTS_BANNED = [...SPORTS_BANNED_NAMES, ...SPORTS_BANNED_CURRENCIES, ...GORE_WORDS];
+// w60-F01 (round-3 w11, 2 Dec 2026): the old check was a raw substring
+// test, so "ILS" fired inside "fails"/"details"/"trails" and "AED" inside
+// "Maeda", silently dropping legitimate English breaking stories. Match
+// on whole TOKENS instead: a term must start a token (a longer token
+// starting with a term still bans — "Israeli", "الإماراتي", "الإسرائيلي"
+// are genuine mentions). Arabic clitic prefixes are stripped first so
+// no existing true positive is lost: و/ف/ب/ل/ك + term ("وإسرائيل",
+// "للإمارات", "بالإمارات") and the definite article ("الذبح" for the
+// gore word "ذبح"; the article's alif is elided after ل, so "للإمارات"
+// is recovered by re-attaching "ال" to stripped forms, see below).
+// so \bالإمارات\b does NOT match " الإمارات " and DOES match inside
+// "xالإمارات" (Q-004 APPLY2). Tokenising on [^\p{L}\p{N}] with the u
+// flag is the Unicode-aware boundary.
+const SPORTS_BANNED_SINGLE = SPORTS_BANNED.filter((w) => !w.includes(" ")).map((w) => w.toLowerCase());
+const SPORTS_BANNED_MULTI = SPORTS_BANNED.filter((w) => w.includes(" ")).map((w) => w.toLowerCase().split(" "));
+const SPORTS_BANNED_CLITICS = new Set(["و", "ف", "ب", "ل", "ك"]);
+function bannedTokenForms(token) {
+  const forms = [token];
+  let cur = token;
+  for (;;) {
+    if (cur.length > 2 && cur.startsWith("ال")) { cur = cur.slice(2); forms.push(cur); continue; }
+    if (cur.length > 1 && SPORTS_BANNED_CLITICS.has(cur[0])) { cur = cur.slice(1); forms.push(cur); continue; }
+    break;
+  }
+  // The article's alif is elided after ل ("للإمارات" = ل + الإمارات
+  // written with two lams): stripping leaves "إمارات", so also try
+  // each form with "ال" re-attached — that recovers the term.
+  for (const f of [...forms]) forms.push("ال" + f);
+  return forms;
+}
 function containsBannedSports(text) {
-  const t = String(text || "").toLowerCase();
-  return SPORTS_BANNED.some((w) => t.includes(w.toLowerCase()));
+  const tokens = String(text || "").toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+  const forms = tokens.map(bannedTokenForms);
+  if (SPORTS_BANNED_SINGLE.some((w) => forms.some((fs) => fs.some((f) => f.startsWith(w))))) return true;
+  return SPORTS_BANNED_MULTI.some((words) => {
+    for (let i = 0; i + words.length <= tokens.length; i++) {
+      if (words.every((w, j) => forms[i + j].some((f) => f.startsWith(w)))) return true;
+    }
+    return false;
+  });
 }
 // Kahwa sports voice (v2): the robot does NOT summarize the source —
 // it REWRITES the story in Kahwa's own words with its own angle and
