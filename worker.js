@@ -2013,10 +2013,6 @@ async function callWorkersAI(env, model, item, fallbacks, systemPrompt, bannedCh
   return last;
 }
 
-// One OpenAI-compatible chat-completions call with caller-supplied
-// messages. Timeout 30 s. Returns { ok: true, text } or
-// { ok: false, status, retryAfter, dailyExhausted, resetAt }.
-// Never throws past the caller.
 // Response-shape classifier for OpenAI-compatible chat completions.
 // Fanar's official schema (api.fanar.qa/openapi.json, read 2026-11-13):
 // ChatCompletionResponse { id, choices[], created, model },
@@ -2059,12 +2055,16 @@ function extractChatText(data) {
   if (!data || typeof data !== "object" || Array.isArray(data)) {
     return { shape: "bad_json", text: null, finishReason: null, choices: 0, contentLen: null };
   }
-  if (data.error && typeof data.error === "object") {
+  const choices = data.choices;
+  // A gateway can append an error object next to a usable choice; only
+  // treat the body as an error payload when no choice can supply text,
+  // otherwise a good reply is thrown away.
+  if (data.error && typeof data.error === "object" &&
+      (!Array.isArray(choices) || choices.length === 0)) {
     return { shape: "error_payload", text: null, finishReason: null,
       choices: Array.isArray(data.choices) ? data.choices.length : 0, contentLen: null,
       errorCode: String(data.error.code || "").slice(0, 80) };
   }
-  const choices = data.choices;
   if (!Array.isArray(choices) || choices.length === 0) {
     return { shape: "empty_choices", text: null, finishReason: null, choices: 0, contentLen: null };
   }
@@ -2110,15 +2110,21 @@ function extractChatText(data) {
 // will answer the same way again.
 const CHAT_RAW_RETRY_SHAPES = new Set(["empty_choices", "error_payload"]);
 
+// One OpenAI-compatible chat-completions call with caller-supplied
+// messages. Timeout 30 s. Returns { ok: true, text } or
+// { ok: false, status, retryAfter, dailyExhausted, resetAt }.
+// Never throws past the caller.
 async function callOpenAIChatRaw(env, endpoint, apiKey, model, messages, maxTokens, temperature) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), LLM_CHAT_TIMEOUT_MS);
+  // Declared outside the try so an abort on the retry attempt can still
+  // report the shape attempt 0 observed.
+  let last = null;
   try {
     // One bounded retry, only for transient gateway shapes: a shed
     // 200 (empty choices / error payload) usually succeeds on the
     // next call. HTTP errors (!res.ok) are NOT retried here — the
     // walker's breaker owns those — and neither are content shapes.
-    let last = { ok: false, status: 200, badShape: "empty_choices" };
     for (let attempt = 0; attempt < 2; attempt++) {
       const res = await fetch(endpoint, {
         method: "POST",
@@ -2151,9 +2157,14 @@ async function callOpenAIChatRaw(env, endpoint, apiKey, model, messages, maxToke
       if (attempt === 0 && CHAT_RAW_RETRY_SHAPES.has(parsed.shape)) continue;
       return last;
     }
-    return last;
-  } catch {
-    return { ok: false, status: 0 };
+    return last || { ok: false, status: 0 };
+  } catch (e) {
+    // An abort on the retry must not erase what attempt 0 saw: keep
+    // status 0 (transient, as before) and carry the shape forward.
+    log("llm_chat_error", { status: 0, model, aborted: e?.name === "AbortError" });
+    return last
+      ? { ok: false, status: 0, timedOut: true, firstBadShape: last.badShape, finishReason: last.finishReason, contentLen: last.contentLen }
+      : { ok: false, status: 0 };
   } finally {
     clearTimeout(timer);
   }
@@ -2173,6 +2184,10 @@ async function callOpenAIChatChain(env, leg, messages, maxTokens, temperature) {
     }
     last = res;
     if (chained) log("nim_model_fail", { leg: leg.id, model: m, status: res.status || 0 });
+    // Key-level failures (daily quota, bad or forbidden key) belong to
+    // leg.key, not to the model: later models cannot succeed, and `last`
+    // would overwrite the dailyExhausted/resetAt signal the breaker needs.
+    if (res.dailyExhausted || res.status === 401 || res.status === 403) return res;
   }
   return last;
 }
@@ -2212,17 +2227,38 @@ async function callGeminiRaw(env, apiKey, model, messages, maxTokens, temperatur
       }
     );
     if (!res.ok) {
-      // Failure handling mirrors callGemini exactly (429 = daily
-      // exhaustion, reset at midnight Pacific).
-      const dailyExhausted = res.status === 429;
-      log("llm_chat_error", { leg: "gemini", status: res.status, dailyExhausted });
-      return { ok: false, status: res.status, retryAfter: 0, dailyExhausted, resetAt: dailyExhausted ? nextMidnightPacificMs(Date.now()) : 0 };
+      // A Gemini 429 is a per-minute (RPM/TPM) limit far more often than
+      // a daily one; parking the leg until midnight Pacific for a limit
+      // that clears in ~60 s costs the rest of the day. Google returns
+      // QuotaFailure/RetryInfo in error.details, so use them, and keep
+      // the old "daily" verdict only when the body says nothing.
+      const errBody = res.status === 429 ? await res.json().catch(() => null) : null;
+      const details = Array.isArray(errBody?.error?.details) ? errBody.error.details : [];
+      const quotaIds = details
+        .flatMap((d) => (Array.isArray(d?.violations) ? d.violations : []))
+        .map((v) => String(v?.quotaId || v?.quotaMetric || ""))
+        .join(",");
+      const delay = details.find((d) => typeof d?.retryDelay === "string");
+      const retryAfter = delay ? Math.ceil(parseFloat(delay.retryDelay) || 0) : 0;
+      const dailyExhausted = res.status === 429 && (quotaIds === "" || /per.?day/i.test(quotaIds));
+      log("llm_chat_error", { leg: "gemini", status: res.status, dailyExhausted, retryAfter, quotaIds: quotaIds.slice(0, 120) });
+      return { ok: false, status: res.status, retryAfter, dailyExhausted, resetAt: dailyExhausted ? nextMidnightPacificMs(Date.now()) : 0 };
     }
     const data = await res.json();
-    const text = data?.candidates?.[0]?.content?.parts?.map((p) => p.text || "").join("");
-    return validChatText(text)
-      ? { ok: true, text }
-      : { ok: false, status: 200 };
+    // Same evidence rule as extractChatText: a 200 that cannot be used is
+    // named, not collapsed to a bare { ok:false, status:200 }, and a
+    // missing parts array must never reach validChatText as undefined.
+    const cand = Array.isArray(data?.candidates) ? data.candidates[0] : null;
+    const parts = Array.isArray(cand?.content?.parts) ? cand.content.parts : [];
+    const text = parts.map((p) => (p && typeof p.text === "string" ? p.text : "")).join("").trim();
+    const finishReason = typeof cand?.finishReason === "string" ? cand.finishReason : null;
+    if (validChatText(text)) return { ok: true, text };
+    const blockReason = String(data?.promptFeedback?.blockReason || "").slice(0, 40);
+    const badShape = !cand ? (blockReason ? "blocked" : "empty_choices")
+      : text === "" ? "empty_content" : "short_reply";
+    return { ok: false, status: 200, badShape, finishReason, contentLen: text.length,
+      choices: Array.isArray(data?.candidates) ? data.candidates.length : 0,
+      ...(blockReason ? { blockReason } : {}) };
   } catch {
     return { ok: false, status: 0 };
   } finally {
