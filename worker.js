@@ -2274,6 +2274,7 @@ async function callGeminiRaw(env, apiKey, model, messages, maxTokens, temperatur
 async function callWorkersAIRaw(env, model, messages, maxTokens, temperature, fallbacks) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), LLM_CHAT_TIMEOUT_MS);
+  let lastStatus = 0;
   try {
     for (const m of [model, ...(fallbacks || [])]) {
       let out = null;
@@ -2288,9 +2289,11 @@ async function callWorkersAIRaw(env, model, messages, maxTokens, temperature, fa
             env.AI.run(m, { messages, max_tokens: maxTokens, temperature, ...opts }),
             new Promise((_, rej) => ctrl.signal.addEventListener("abort", () => rej(new Error("timeout")), { once: true })),
           ]);
+          lastStatus = 200;
           break;
         } catch (e) {
           if (String(e?.message || e) === "timeout") throw e;
+          lastStatus = 0;
           out = null; // retry without reasoning_effort, then next model
         }
       }
@@ -2299,7 +2302,7 @@ async function callWorkersAIRaw(env, model, messages, maxTokens, temperature, fa
       if (validChatText(text)) return { ok: true, text };
       // Invalid text on this model: try the next fallback model.
     }
-    return { ok: false, status: 200 };
+    return { ok: false, status: lastStatus };
   } catch {
     return { ok: false, status: 0 };
   } finally {
