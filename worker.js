@@ -11257,14 +11257,29 @@ function normWords(s) {
   return String(s || "").toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, " ").split(/\s+/).filter((w) => w.length >= 3);
 }
 function longestWordRun(a, b) {
-  for (let k = Math.min(a.length, b.length); k >= 1; k--) {
-    const bWindows = new Set();
-    for (let i = 0; i + k <= b.length; i++) bWindows.add(b.slice(i, i + k).join(" "));
-    for (let i = 0; i + k <= a.length; i++) {
-      if (bWindows.has(a.slice(i, i + k).join(" "))) return k;
+  // Longest common contiguous word run, via the classic longest-common-
+  // substring DP over word arrays (w62-F4). The old loop rebuilt every
+  // b-window with a join(" ") for every k from min(n,m) down (cubic-ish:
+  // 100v100 no-overlap ~75-190 ms of Worker CPU on the breaking path,
+  // exactly when draft and source share nothing, i.e. the common passing
+  // case). Same result for every input — a run of k words is common iff
+  // the DP reaches k — at O(n*m) cheap word comparisons (150v150: tens
+  // of thousands, sub-ms) and O(m) space. Words come from normWords, so
+  // no word contains whitespace and element equality is exactly the old
+  // joined-window equality.
+  let best = 0;
+  let prev = new Array(b.length + 1).fill(0);
+  for (let i = 1; i <= a.length; i++) {
+    const cur = new Array(b.length + 1).fill(0);
+    for (let j = 1; j <= b.length; j++) {
+      if (a[i - 1] === b[j - 1]) {
+        cur[j] = prev[j - 1] + 1;
+        if (cur[j] > best) best = cur[j];
+      }
     }
+    prev = cur;
   }
-  return 0;
+  return best;
 }
 function isTransformed(draft, sourceText) {
   const d = normWords(draft), s = normWords(sourceText);
