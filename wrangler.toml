@@ -144,7 +144,13 @@ VOHO_TEST_ENABLED = "true"
 # (testFlag checks + L8201), so the Hermoso leg stays
 # test-first-off exactly as before. Re-adding the flag needs a
 # binding freed first.
-SHAPELESS_TEST_ENABLED = "false"
+# SHAPELESS_TEST_ENABLED REMOVED 2 Dec 2026 to free a var slot for
+# the BrightBean leg (round-4 deploy): same HERMOSO precedent.
+# Behaviour-neutral: live value was "false" and worker.js defaults
+# the flag to "false" when unset (scheduler testFlag gate L6983,
+# dry-run probe L9604, leg check L10206 — all `|| "false"`), so the
+# Shapeless leg stays test-first-off exactly as before. Re-adding
+# the flag needs a binding freed first.
 # VOHO_API_BASE is the real base URL recorded by the live test
 # 2026-11-11. Channel IDs
 # are vars (public IDs, not secrets) — only Haya has one so far. Buffer channel
@@ -165,12 +171,14 @@ VOHO_CHANNEL_ID_SPORTS = "cmwgp6afx0743lmau7nud1ns7"  # Voholabs channel for Kah
 # (connected 2 Dec 2026, workspace "Kahwa", Facebook page
 # 1319960804543916; public ID, not a secret). BRIGHTBEAN_ENABLED is
 # "false" until the Worker-leg live proof passes (a scheduled post via
-# the API, verified in BrightBean, then deleted). CAP WARNING: the
-# worker is at the 64-binding Free cap (39 plain + 25 secrets, 1 Dec
-# 2026) — these 2 vars + the BRIGHTBEAN_API_KEY secret make 67, so
-# the deploy FAILS with error 10055 until a binding is freed first
-# (same as PR #143, which removed HERMOSO_TEST_ENABLED for
-# SPORTS_POST_ENABLED). Do NOT deploy this file until a slot is freed.
+# the API, verified in BrightBean, then deleted). CAP: the worker was
+# at the 64-binding Free cap (39 plain + 25 secrets, 1 Dec 2026) and
+# these 2 vars + the BRIGHTBEAN_API_KEY secret made 67. Round-4 freed
+# 3 vars first (SHAPELESS_TEST_ENABLED, LLM_OVH_MODEL,
+# LLM_OPENROUTER_ENDPOINT — all behaviour-neutral, code defaults
+# identical), so this file is now 38 plain vars; with the
+# BRIGHTBEAN_API_KEY secret set live the worker is back at 64
+# (38 plain + 26 secrets). Do NOT add a binding without freeing one.
 BRIGHTBEAN_CHANNEL_ID = "3f3a9813-419c-4a4b-bec1-58de07284af4"
 BRIGHTBEAN_ENABLED = "false"
 WOOP_TEST_ENABLED = "true"
@@ -236,7 +244,12 @@ LLM_GEMINI_FLASHLITE_MODEL = "gemini-3.5-flash-lite"
 # returns no content within the 30 s per-leg timeout (verified live);
 # Qwen3.8-27B answers in ~1.7 s with real content (verified live).
 OVH_TEST_ENABLED = "true"
-LLM_OVH_MODEL = "Qwen3.8-27B"
+# LLM_OVH_MODEL REMOVED 2 Dec 2026 to free a var slot for the
+# BrightBean leg (round-4 deploy). Behaviour-neutral: worker.js
+# m("ovh", "LLM_OVH_MODEL", "Qwen3.8-27B") (L1425) falls back to
+# the code default "Qwen3.8-27B" when the var is absent — the
+# deployed var agreed with the default, so the OVH leg is
+# unchanged. Re-adding the var needs a binding freed first.
 # Dahl (rank 12): 100M tokens ONCE per account, one-time trial.
 # InferX (rank 13): $0 models, cap unpublished. Zro (rank 14):
 # NEW 1 Nov 2026, free daily GLM-5.3 Flash, amount unpublished.
@@ -255,7 +268,13 @@ LLM_DAHL_MODEL = "zai-org/GLM-5.3-Flash"
 # no limit/expiry) + model live (deployed v35). gemma-4-31b-it:free
 # 429'd on the shared pool in the 00:00 test (transient); the leg
 # falls through on failure. Model is a var; empty = skipped.
-LLM_OPENROUTER_ENDPOINT = "https://openrouter.ai/api/v1/chat/completions"
+# LLM_OPENROUTER_ENDPOINT REMOVED 2 Dec 2026 to free a var slot
+# for the BrightBean leg (round-4 deploy). Behaviour-neutral:
+# worker.js v("LLM_OPENROUTER_ENDPOINT",
+# "https://openrouter.ai/api/v1/chat/completions") (L1442, L1461)
+# falls back to the code default when the var is absent — the
+# deployed var agreed with the default, so both OpenRouter legs
+# are unchanged. Re-adding the var needs a binding freed first.
 LLM_OPENROUTER_MODEL = "baidu/ernie-5.5-flash-preview:free"
 # SambaNova (rank 16, DeepSeek-V3.1): REMOVED 2026-11-11
 # (cleanup PR) — known-dead for new accounts (console demands a
