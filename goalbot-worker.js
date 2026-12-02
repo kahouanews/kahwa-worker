@@ -3236,7 +3236,7 @@ async function scorersRun(env, dry = false) {
   return out;
 }
 
-const wclean = (s) => s.replace(/<ref[\s\S]*?(<\/ref>|\/>)/g, "").replace(/\{\{[^{}]*\}\}/g, "").replace(/\[\[(?:[^|\]]*\|)?([^\]]+)\]\]/g, "$1").replace(/'''?/g, "").replace(/\s+/g, " ").trim();
+const wclean = (s) => s.replace(/<ref[\s\S]*?(<\/ref>|\/>)/g, "").replace(/<nowiki\s*\/>/gi, "").replace(/\{\{[^{}]*\}\}/g, "").replace(/\[\[(?:[^|\]]*\|)?([^\]]+)\]\]/g, "$1").replace(/'''?/g, "").replace(/\s+/g, " ").trim(); // wg34-F02: strip literal <nowiki/> tags (the <ref>-only strip let them through into captions)
 async function onThisDayRun(env, dry = false) {
   const out = [], d = new Date(), dk = "otd:" + ymd(d);
   if (!dry && env.OTD_CARD !== "true") return out; // user 2026-10-27 19:04: on-this-day only as a video with the event's photo (built elsewhere)
@@ -3250,8 +3250,8 @@ async function onThisDayRun(env, dry = false) {
     if (!/^(أحداث|مواليد)$/.test(sec) || !line.startsWith("*")) continue;
     const y = line.match(/^\*\s*\[\[(\d{3,4})\]\]/); if (y) year = y[1]; else if (!line.startsWith("**")) continue;
     if (!/كرة القدم|كرة قدم|كأس العالم|فيفا|كأس الأمم|دوري أبطال|كأس العرب/.test(line)) continue; // wg34-F01: the Arab Cup is a FIFA tournament of the same class as كأس العالم / كأس الأمم — its 2021 kick-off was the only football event on 30 Nov and was filtered out
-    const link = (line.replace(/^\*+\s*(\[\[\d{3,4}\]\])?\s*[-–]?\s*/, "").match(/\[\[([^|\]]+)/) || [])[1];
-    const text = wclean(line.replace(/^\*+\s*(\[\[\d{3,4}\]\])?\s*[-–]?\s*/, ""));
+    const link = (line.replace(/^\*+\s*(\[\[\d{3,4}\]\])?\s*[-–ـ]?\s*/, "").match(/\[\[([^|\]]+)/) || [])[1]; // wg34-F02: tatweel ـ (U+0640) is also used as the year separator on day pages
+    const text = wclean(line.replace(/^\*+\s*(\[\[\d{3,4}\]\])?\s*[-–ـ]?\s*/, "")); // wg34-F02: tatweel ـ (U+0640) is also used as the year separator on day pages
     if (link && year) cands.push({ sec, year, link, text });
   }
   if (!cands.length) return out;
