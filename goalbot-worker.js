@@ -4200,7 +4200,7 @@ async function cxRoundTick(env, C, now, dry, out, doPost) {
     const unv = keys.filter((k) => !RN.got[k] || /translit/.test(RN.how[k] || ""));
     if (unv.length && now - lastKO < 3 * 3600000) { out.push({ id: C.id, wait: "names not verified yet", n: unv.length }); continue; } // the next ticks keep resolving (5 per tick)
     const names = keys.map((k) => guardText(RN.got[k] || "", true).text);
-    if (names.some((x) => !x || /[A-Za-z]|\{\{/.test(x))) { out.push({ id: C.id, skip: "names not ready" }); return ""; }
+    if (names.some((x) => !x || /[A-Za-z]|\{\{/.test(x))) { out.push({ id: C.id, skip: "names not ready" }); continue; } // per-slug problem stays per-slug, like every neighbouring skip (wg43-F04)
     const L = CX_ROUNDL[String(need)]; const IL = [];
     IL.push(cxLogoL(C.logo, 112, 968, 104));
     cxTxt(IL, C.ar, 30, "FFD21F", "east", 1080 - 876, 70 - 675);
