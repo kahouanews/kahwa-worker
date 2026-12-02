@@ -6633,6 +6633,17 @@ function schedWebhooks(env) {
 // shape, human only — last-resort). Legs with no key (or no
 // endpoint/webhook) configured are skipped with a log — an
 // unconfigured leg costs nothing and breaks nothing.
+// BrightBean Studio API base + User-Agent (verified live 2 Dec 2026).
+// The base is api-platform.brightbean.xyz — NOT studio.brightbean.xyz
+// (a separate product with no account on it). A custom User-Agent is
+// sent on every BrightBean call: Cloudflare fronts the API and 403s
+// default library UAs (error 1010, proven 2 Dec 2026 against the
+// Python-stdlib UA; the worker string below is new and the first live
+// call confirms it — if it ever 403s, switch to the proven
+// "kahwa-test/1.0").
+const BRIGHTBEAN_API_BASE = "https://api-platform.brightbean.xyz/api/v1";
+const BB_USER_AGENT = "kahwa-worker/1.0";
+
 function schedulerLegs(env) {
   const wh = schedWebhooks(env);
   return [
@@ -6842,6 +6853,27 @@ function schedulerLegs(env) {
     // API buffer (≥24 h deep) covers the outage while a human
     // queues. LAST-RESORT ONLY: used only if all automated legs fail.
     { id: "manual", rank: 16, status: "manual", kind: "none" },
+    // Rank 17 — BrightBean Studio — TEST-FIRST ONLY, never the default
+    // until a live test passes. Free, no card (verified live 2 Dec
+    // 2026: no post cap in the UI, no posting-channel cap stated,
+    // Facebook OAuth managed, API media upload proven, Haya channel
+    // connected 2 Dec 2026). The Voholabs replacement: Voholabs
+    // Studio goes paid 1 Jan 2027 (£9/mo or £59/yr), so this leg is
+    // the failover that keeps Haya publishing free. Secret
+    // BRIGHTBEAN_API_KEY (Infisical, key "kahwa-worker-3", never
+    // expires), flag BRIGHTBEAN_ENABLED="true" REQUIRED — same
+    // pattern as VOHO_TEST_ENABLED. Channel: single var
+    // BRIGHTBEAN_CHANNEL_ID — the Haya channel uuid (public ID, not
+    // a secret). Only Haya is served. API base is a const
+    // (BRIGHTBEAN_API_BASE, verified live). Do NOT flip the flag
+    // until the Worker-leg live proof passes (a scheduled post via
+    // the API, verified in BrightBean, then deleted — see
+    // callBrightBean). Placed LAST on purpose: it fires only when
+    // every leg ranked ahead of it fails or skips, so while
+    // Voholabs works nothing changes. Append-only: the existing
+    // order above is untouched (ranks are not renumbered).
+    { id: "brightbean", rank: 17, status: "test-first", kind: "brightbean", testFlag: "BRIGHTBEAN_ENABLED",
+      endpoint: "https://api-platform.brightbean.xyz/api/v1", key: env.BRIGHTBEAN_API_KEY },
   ];
 }
 
@@ -6908,7 +6940,9 @@ async function publishViaScheduler(env, page, category, message, storyHash, medi
   // drops the photo there; slots refuse text-only before reaching
   // here unless TEXT_ONLY bypasses that gate).
   const legs = schedulerLegs(env);
-  const PHOTO_LEGS = new Set(["voholabs", "shapeless", "hermoso"]);
+  const PHOTO_LEGS = new Set(["voholabs", "shapeless", "hermoso", "brightbean"]);
+  // BrightBean is a photo leg (media upload proven) but rank 17 is never
+  // hoisted: only photo legs ranked ahead of Activepieces (rank 4) move up.
   // w40-F02 (round-3 w06): rank order inside the photo group. The old
   // code hoisted ALL photo legs ahead of every non-photo leg, so
   // Hermoso (rank 9, 5 posts/month TOTAL, "a near-emergency spare,
@@ -6960,6 +6994,10 @@ async function publishViaScheduler(env, page, category, message, storyHash, medi
       continue;
     }
     if (leg.kind === "voholabs" && (!leg.key || !leg.endpoint)) {
+      log("sched_skip", { leg: leg.id, reason: "no key/endpoint configured" });
+      continue;
+    }
+    if (leg.kind === "brightbean" && (!leg.key || !leg.endpoint)) {
       log("sched_skip", { leg: leg.id, reason: "no key/endpoint configured" });
       continue;
     }
@@ -7021,6 +7059,8 @@ async function publishViaScheduler(env, page, category, message, storyHash, medi
       if (leg.kind === "graph") res = await postToFacebook(env, category, message);
       else if (leg.kind === "buffer") res = await callBuffer(env, page, message, dueAtMs);
       else if (leg.kind === "voholabs") res = await callVoholabs(env, page, message, dueAtMs, mediaUrl);
+      else if (leg.kind === "brightbean") res = await callBrightBean(env, page, message, dueAtMs, mediaUrl);
+
       else if (leg.kind === "woopsocial") res = await callWoopSocial(env, page, message, dueAtMs);
       else if (leg.kind === "shapeless") res = await callShapeless(env, page, message, dueAtMs, mediaUrl);
       else if (leg.kind === "hermoso") res = await callHermoso(env, page, message, dueAtMs, mediaUrl);
@@ -7407,6 +7447,258 @@ async function callVoholabs(env, page, message, dueAtMs, mediaUrl) {
     // probe's failure taxonomy (vohoDryRunPhotoProbe logs res.code, and
     // the file already uses "no_post_id" for this condition).
     if (!id) return { ok: false, status: 200, code: "no_post_id", detail: "voholabs: no post id returned" };
+    return { ok: true, postId: String(id) };
+  } catch (e) {
+    return { ok: false, code: "network", detail: String(e?.name || e).slice(0, 80) };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// BrightBean Studio (rank 17, TEST-FIRST — gated by
+// BRIGHTBEAN_ENABLED="false" by default; see schedulerLegs).
+// Call shape VERIFIED 2026-12-02 from the live platform API spec
+// (GET /api/v1/openapi.json on api-platform.brightbean.xyz, 32 paths)
+// + the live API test the same day (GET /me 200, GET /accounts 200,
+// media upload 201 → PUT → complete 200, UI draft create/delete):
+// auth is `Authorization: Bearer <key>`; POST {base}/posts/ with
+// {"accounts": [CHANNEL_ID], "caption": "<plain text>",
+// "delivery": {"mode": "at", "at": "<ISO-8601 UTC>"},
+// "mediaAssetIds": ["<uuid>", ...]}. 201 returns
+// {"post": {"id": "<uuid>", "status": "scheduled", ...}}.
+// The API base is a const (NOT studio.brightbean.xyz — a separate
+// product with no account on it; the account + key live on
+// platform.brightbean.xyz). The key is the Infisical
+// BRIGHTBEAN_API_KEY ("kahwa-worker-3", never expires). The channel
+// ID is the plain var BRIGHTBEAN_CHANNEL_ID (the Haya channel uuid —
+// public ID, not a secret). Only Haya is served: any other page
+// returns missing_page_binding, so News/Sports content can never
+// land on the Haya page. Do NOT flip the flag until the Haya channel
+// is connected and the Worker-leg live proof passes.
+// A custom User-Agent is sent on every call: Cloudflare fronts the
+// API and 403s default library UAs (error 1010 — proven 2 Dec 2026
+// against the Python-stdlib UA; the worker string below is new and
+// the first live call confirms it — if it ever 403s, switch to the
+// proven "kahwa-test/1.0").
+// Upload one image URL to the BrightBean media library
+// (POST {base}/media/uploads → PUT bytes to the presigned URL →
+// POST {base}/media/uploads/{id}/complete). Returns
+// { ok: true, id } on a completed asset, else
+// { ok: false, status, code, authFailed?, retryAfter? }. The media
+// is only attached when the complete call returns a string id —
+// an unready/failed upload fails closed. The media URL is never
+// logged (it may carry signed query params). Worst-case wall time
+// for a photo call is ~5 × FETCH_TIMEOUT_MS (image fetch + initiate
+// + PUT + complete + post); the chain budget (SCHED_CHAIN_BUDGET_MS)
+// is checked between legs, so a slow photo leg can only consume the
+// remainder of the chain, never overrun it — and this leg is rank
+// LAST, so nothing behind it is delayed.
+async function bbUploadImage(base, key, url) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
+  let bytes;
+  let contentType = "application/octet-stream";
+  try {
+    const img = await fetch(url, { signal: ctrl.signal });
+    if (!img.ok) return { ok: false, status: img.status };
+    const ct = img.headers.get("content-type");
+    if (ct) contentType = ct.split(";")[0].trim() || contentType;
+    bytes = new Uint8Array(await img.arrayBuffer());
+  } catch (e) {
+    return { ok: false, code: "network", detail: String(e?.name || e).slice(0, 80) };
+  } finally {
+    clearTimeout(timer);
+  }
+  if (!bytes || bytes.byteLength === 0) return { ok: false, status: 200, code: "empty_media" };
+  const ctrl2 = new AbortController();
+  const timer2 = setTimeout(() => ctrl2.abort(), FETCH_TIMEOUT_MS);
+  let up;
+  try {
+    const res = await fetch(base + "/media/uploads", {
+      method: "POST",
+      signal: ctrl2.signal,
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}`, "User-Agent": BB_USER_AGENT },
+      body: JSON.stringify({ mediaType: "image", sizeBytes: bytes.byteLength }),
+    });
+    const j = await res.json().catch(() => null);
+    if (!res.ok) {
+      if (res.status === 401 || res.status === 403) return { ok: false, status: res.status, authFailed: true };
+      if (res.status === 429) {
+        const retryAfter = parseRetryAfter(res.headers.get("retry-after"));
+        return { ok: false, status: 429, retryAfter };
+      }
+      return { ok: false, status: res.status };
+    }
+    up = j;
+  } catch (e) {
+    return { ok: false, code: "network", detail: String(e?.name || e).slice(0, 80) };
+  } finally {
+    clearTimeout(timer2);
+  }
+  const uploadId = up?.mediaAssetId;
+  const partSize = up?.partSize;
+  const partCount = up?.partCount;
+  const urls = Array.isArray(up?.urls) ? up.urls : [];
+  if (typeof uploadId !== "string" || !uploadId || !Number.isInteger(partSize) || partSize <= 0 || !Number.isInteger(partCount) || partCount <= 0 || urls.length === 0) {
+    return { ok: false, status: 200, code: "bad_upload_shape" };
+  }
+  // PUT every part; sign more URLs via /parts when the initiate call
+  // only returned the first few (it returns up to 8).
+  const parts = [];
+  const urlByPart = new Map(urls.map((u) => [u.partNumber, u.url]));
+  for (let partNumber = 1; partNumber <= partCount; partNumber++) {
+    let putUrl = urlByPart.get(partNumber);
+    if (!putUrl) {
+      const ctrl3 = new AbortController();
+      const timer3 = setTimeout(() => ctrl3.abort(), FETCH_TIMEOUT_MS);
+      try {
+        const res = await fetch(base + "/media/uploads/" + encodeURIComponent(uploadId) + "/parts", {
+          method: "POST",
+          signal: ctrl3.signal,
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}`, "User-Agent": BB_USER_AGENT },
+          body: JSON.stringify({ fromPart: partNumber, count: Math.min(16, partCount - partNumber + 1) }),
+        });
+        const j = await res.json().catch(() => null);
+        if (!res.ok) {
+          if (res.status === 401 || res.status === 403) return { ok: false, status: res.status, authFailed: true };
+          if (res.status === 429) {
+            const retryAfter = parseRetryAfter(res.headers.get("retry-after"));
+            return { ok: false, status: 429, retryAfter };
+          }
+          return { ok: false, status: res.status };
+        }
+        for (const u of Array.isArray(j?.urls) ? j.urls : []) urlByPart.set(u.partNumber, u.url);
+        putUrl = urlByPart.get(partNumber);
+      } catch (e) {
+        return { ok: false, code: "network", detail: String(e?.name || e).slice(0, 80) };
+      } finally {
+        clearTimeout(timer3);
+      }
+      if (!putUrl) return { ok: false, status: 200, code: "bad_upload_shape" };
+    }
+    const start = (partNumber - 1) * partSize;
+    const chunk = bytes.slice(start, Math.min(start + partSize, bytes.byteLength));
+    const ctrl4 = new AbortController();
+    const timer4 = setTimeout(() => ctrl4.abort(), FETCH_TIMEOUT_MS);
+    try {
+      const res = await fetch(putUrl, {
+        method: "PUT",
+        signal: ctrl4.signal,
+        headers: { "Content-Type": contentType },
+        body: chunk,
+      });
+      if (!res.ok) return { ok: false, status: res.status };
+      const etag = res.headers.get("etag");
+      if (!etag) return { ok: false, status: 200, code: "bad_upload_shape" };
+      parts.push({ partNumber, etag });
+    } catch (e) {
+      return { ok: false, code: "network", detail: String(e?.name || e).slice(0, 80) };
+    } finally {
+      clearTimeout(timer4);
+    }
+  }
+  const ctrl5 = new AbortController();
+  const timer5 = setTimeout(() => ctrl5.abort(), FETCH_TIMEOUT_MS);
+  try {
+    const res = await fetch(base + "/media/uploads/" + encodeURIComponent(uploadId) + "/complete", {
+      method: "POST",
+      signal: ctrl5.signal,
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}`, "User-Agent": BB_USER_AGENT },
+      body: JSON.stringify({ parts }),
+    });
+    const j = await res.json().catch(() => null);
+    if (!res.ok) {
+      if (res.status === 401 || res.status === 403) return { ok: false, status: res.status, authFailed: true };
+      if (res.status === 429) {
+        const retryAfter = parseRetryAfter(res.headers.get("retry-after"));
+        return { ok: false, status: 429, retryAfter };
+      }
+      return { ok: false, status: res.status };
+    }
+    const id = j?.id;
+    if (typeof id !== "string" || !id) return { ok: false, status: 200, code: "bad_upload_shape" };
+    return { ok: true, id };
+  } catch (e) {
+    return { ok: false, code: "network", detail: String(e?.name || e).slice(0, 80) };
+  } finally {
+    clearTimeout(timer5);
+  }
+}
+
+// BrightBean Studio (rank 17, TEST-FIRST — gated by BRIGHTBEAN_ENABLED).
+// PHOTO PATH: when the caller supplies a media URL, the image is
+// uploaded FIRST via bbUploadImage and the returned asset id is
+// attached as mediaAssetIds on POST /posts/. FAIL-CLOSED on upload
+// failure: a caller that supplies a media URL asked for a PHOTO
+// post. Silently downgrading to text would mark the slot "done"
+// with the photo missing. So an upload failure returns failure (NO
+// text post attempted) and the scheduler tries the next leg; the
+// slot retries on the next attempt. Auth/429 from the upload
+// propagate with the same semantics as a /posts failure so the
+// breaker treats them identically. The media URL is never logged.
+// TEXT posts send the caption as-is (plain text, no HTML wrapper —
+// BrightBean takes a plain caption, unlike Voholabs' <p> wrapper).
+// No idempotencyKey is sent: no stable post id reaches this leg, so
+// a retry after a 5xx could re-create the post — the sweep's
+// story_hash dedupe on the Page feed is the backstop, same as the
+// other legs (Buffer/Voholabs send none either).
+async function callBrightBean(env, page, message, dueAtMs, mediaUrl) {
+  const key = env.BRIGHTBEAN_API_KEY;
+  if (!key) return { ok: false, code: "not_configured" };
+  // Single channel var = the Haya channel uuid. Any other page has
+  // no channel here — skip, never post another page's content to Haya.
+  if (page !== "haya") return { ok: false, code: "missing_page_binding" };
+  const channelId = (env.BRIGHTBEAN_CHANNEL_ID || "").trim();
+  if (!channelId) return { ok: false, code: "missing_page_binding" };
+  const media = typeof mediaUrl === "string" ? mediaUrl.trim() : "";
+  let mediaAssetIds = [];
+  if (media) {
+    if (!/^https:\/\/[^/\s]+/i.test(media) || media.length > 2048) {
+      log("bb_photo_invalid_url", { leg: "brightbean" });
+      return { ok: false, code: "invalid_media_url" };
+    }
+    const up = await bbUploadImage(BRIGHTBEAN_API_BASE, key, media);
+    if (!up.ok) {
+      log("bb_photo_upload_failed", { leg: "brightbean", status: up.status || 0, code: up.code || "" });
+      if (up.authFailed) return { ok: false, status: up.status, authFailed: true };
+      if (up.status === 429) {
+        return { ok: false, status: 429, retryAfter: up.retryAfter, dailyExhausted: false, resetAt: up.retryAfter ? Date.now() + up.retryAfter * 1000 : 0 };
+      }
+      return { ok: false, status: up.status || 0, code: up.code || "photo_upload_failed" };
+    }
+    mediaAssetIds = [up.id];
+  }
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
+  try {
+    const res = await fetch(BRIGHTBEAN_API_BASE + "/posts/", {
+      method: "POST",
+      signal: ctrl.signal,
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}`, "User-Agent": BB_USER_AGENT },
+      body: JSON.stringify({
+        accounts: [channelId],
+        caption: message || "",
+        ...(mediaAssetIds.length ? { mediaAssetIds } : {}),
+        delivery: { mode: "at", at: new Date(dueAtMs).toISOString() },
+      }),
+    });
+    const j = await res.json().catch(() => null);
+    if (!res.ok) {
+      if (res.status === 401 || res.status === 403) return { ok: false, status: res.status, authFailed: true };
+      if (res.status === 402) {
+        log("bb_paid_gate", { leg: "brightbean", error: typeof j?.error === "string" ? j.error.slice(0, 80) : "" });
+        return { ok: false, status: 402, code: "paid_gate" };
+      }
+      if (res.status === 429) {
+        const retryAfter = parseRetryAfter(res.headers.get("retry-after"));
+        return { ok: false, status: 429, retryAfter, dailyExhausted: false, resetAt: retryAfter ? Date.now() + retryAfter * 1000 : 0 };
+      }
+      return { ok: false, status: res.status };
+    }
+    // POST /posts/ returns 201 {"post": {"id", "status", ...}} live
+    // (spec + 2 Dec 2026 test); {id} stays as a fallback shape.
+    const id = j?.post?.id || j?.id || null;
+    if (!id) return { ok: false, status: 200, code: "no_post_id", detail: "brightbean: no post id returned" };
     return { ok: true, postId: String(id) };
   } catch (e) {
     return { ok: false, code: "network", detail: String(e?.name || e).slice(0, 80) };

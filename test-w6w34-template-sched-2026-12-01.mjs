@@ -74,13 +74,14 @@ check("valid webhook JSON passes through",
   schedWebhooks({ SCHED_WEBHOOKS: '{"latenode":"https://example.invalid/hook","albato_news":"https://example.invalid/a"}' }).latenode === "https://example.invalid/hook");
 
 // --- schedulerLegs: the chain survives a bad SCHED_WEBHOOKS value ---
-check("schedulerLegs('null') builds all 17 legs (was TypeError)",
+// 18 legs since 2 Dec 2026: rank 17 BrightBean appended (was 17).
+check("schedulerLegs('null') builds all 18 legs (was TypeError)",
   (() => { const legs = schedulerLegs({ SCHED_WEBHOOKS: "null" });
-    return legs.length === 17 && legs.map((l) => l.rank).join(",") === "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16"
-      && new Set(legs.map((l) => l.id)).size === 17; })());
-check("schedulerLegs({}) builds 17 legs, graph-api rank 0, latenode empty URL",
+    return legs.length === 18 && legs.map((l) => l.rank).join(",") === "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17"
+      && new Set(legs.map((l) => l.id)).size === 18; })());
+check("schedulerLegs({}) builds 18 legs, graph-api rank 0, latenode empty URL",
   (() => { const legs = schedulerLegs({});
-    return legs.length === 17 && legs[0].id === "graph-api" && legs.find((l) => l.id === "latenode").webhookUrl === ""; })());
+    return legs.length === 18 && legs[0].id === "graph-api" && legs.find((l) => l.id === "latenode").webhookUrl === ""; })());
 check("schedulerLegs honours webhook JSON (latenode/albato/ifttt)",
   (() => { const legs = schedulerLegs({ SCHED_WEBHOOKS: JSON.stringify({ latenode: "https://example.invalid/l", albato_sports: "https://example.invalid/as", ifttt: "https://example.invalid/i" }) });
     return legs.find((l) => l.id === "latenode").webhookUrl === "https://example.invalid/l"
