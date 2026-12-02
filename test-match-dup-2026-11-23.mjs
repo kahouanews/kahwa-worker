@@ -105,10 +105,10 @@ const r2 = await loadPostedMatches(fakeEnv, "sports");
 check("Both pairs load back", r2.length === 2 && r2.some((e) => e.m === b1) && r2.some((e) => e.m === c1), JSON.stringify(r2));
 check("Entry older than 72 h is pruned on load (raw KV write, bypassing save)",
   await (async () => { store["kahwa:matches:sports"] = JSON.stringify([{ m: "old|pair", ts: now - 73 * 3600 * 1000 }, { m: b1, ts: now }]); return (await loadPostedMatches(fakeEnv, "sports")).length === 1; })());
-check("Entry inside 72 h survives (71 h old)",
-  await (async () => { await savePostedMatches(fakeEnv, "sports", [{ m: "fresh|pair", ts: now - 71 * 3600 * 1000 }]); return (await loadPostedMatches(fakeEnv, "sports")).some((e) => e.m === "fresh|pair"); })());
+check("Entry inside 72 h survives (71 h old) — and the save keeps the stored entry (merge, not replace)",
+  await (async () => { await savePostedMatches(fakeEnv, "sports", [{ m: "fresh|pair", ts: now - 71 * 3600 * 1000 }]); const s = await loadPostedMatches(fakeEnv, "sports"); return s.some((e) => e.m === "fresh|pair") && s.some((e) => e.m === b1); })());
 check("Registry key is per page (sports vs haya isolated)",
-  await (async () => { await savePostedMatches(fakeEnv, "haya", [{ m: b1, ts: now }]); return (await loadPostedMatches(fakeEnv, "sports")).length === 1 && (await loadPostedMatches(fakeEnv, "haya")).length === 1; })());
+  await (async () => { await savePostedMatches(fakeEnv, "haya", [{ m: b1, ts: now }]); const s = await loadPostedMatches(fakeEnv, "sports"); const h = await loadPostedMatches(fakeEnv, "haya"); return s.length === 2 && s.some((e) => e.m === b1) && s.some((e) => e.m === "fresh|pair") && h.length === 1 && h[0].m === b1; })());
 check("Corrupt registry JSON fails open (empty, no throw)",
   await (async () => { store["kahwa:matches:sports"] = "{not json"; return (await loadPostedMatches(fakeEnv, "sports")).length === 0; })());
 
@@ -120,6 +120,9 @@ check("extractMatchTeams returns a sorted 2-team array or null",
   && extractMatchTeams("Arsenal want Chelsea's star", "en") !== null
   && extractMatchKey("Arsenal want Chelsea's star", "en") === null
   && extractMatchTeams("Just one team: Liverpool win", "en") === null);
+check("extractMatchKey keys the result sentence, not an earlier transfer sentence",
+  extractMatchKey("Arsenal want Chelsea star. Liverpool beat Everton 2-0.", "en") === extractMatchKey("Liverpool beat Everton 2-0.", "en")
+  && extractMatchKey("Arsenal want Chelsea star. Liverpool beat Everton 2-0.", "en") !== null);
 
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

@@ -21,7 +21,11 @@ function loadWorker() {
   const src = readFileSync(new URL(SRC, import.meta.url), "utf8");
   const dir = mkdtempSync(join(tmpdir(), "feedimg-test-"));
   const file = join(dir, "worker-under-test.mjs");
-  writeFileSync(file, src + "\nexport { parseRssItems, parseJsonFeed, fetchFeed, extractItemImage, normalizeFeedImage };\n");
+  // NOTE (APPLY17): parseRssItems is already exported by worker.js itself
+  // (L12594), so re-exporting it here was a duplicate export and the whole
+  // file failed to load (pre-existing in the APPLY16 baseline). Only the
+  // non-exported helpers are appended.
+  writeFileSync(file, src + "\nexport { parseJsonFeed, fetchFeed, extractItemImage, normalizeFeedImage, rewriteFeedImageUrl };\n");
   return import(pathToFileURL(file).href);
 }
 
@@ -119,7 +123,10 @@ test("no-image item: image stays undefined and the key is absent (text-only beha
   assert.equal(items.length, 1);
   assert.equal(items[0].image, undefined);
   assert.equal("image" in items[0], false);
-  assert.deepEqual(Object.keys(items[0]).sort(), ["description", "guid", "link", "title"]);
+  // NOTE (APPLY17): pubDate is present by design since the part-7/8 fix
+  // (JSON feed publish time; without it every item was undated and skipped
+  // at pick). The RSS path carries the key too ("" when the item has none).
+  assert.deepEqual(Object.keys(items[0]).sort(), ["description", "guid", "link", "pubDate", "title"]);
 });
 
 test("relative URLs resolve against the feed URL", () => {
@@ -240,4 +247,21 @@ test("normalizeFeedImage: trims, decodes entities, rejects junk", () => {
   assert.equal(worker.normalizeFeedImage("https://exa mple.com/x.jpg", FEED_URL), "");
   assert.equal(worker.normalizeFeedImage("javascript:alert(1)", FEED_URL), "");
   assert.equal(worker.normalizeFeedImage("https://cdn.example.com/" + "a".repeat(2048), FEED_URL), "");
+});
+
+// APPLY17 (part-6 ichef fix): upgrade only — a /1920/ rendition was
+// rewritten DOWN to 1024 before; small renditions still upgrade to 1024.
+test("rewriteFeedImageUrl: upgrades small ichef renditions, never downgrades", () => {
+  const small = worker.rewriteFeedImageUrl("https://ichef.bbci.co.uk/ace/standard/240/cpsprodpb/test.jpg");
+  assert.equal(small.url, "https://ichef.bbci.co.uk/ace/standard/1024/cpsprodpb/test.jpg");
+  assert.equal(small.scale, 1024 / 240);
+  const big = worker.rewriteFeedImageUrl("https://ichef.bbci.co.uk/ace/standard/1920/cpsprodpb/test.jpg");
+  assert.equal(big.url, "https://ichef.bbci.co.uk/ace/standard/1920/cpsprodpb/test.jpg");
+  assert.equal(big.scale, 1);
+  const exact = worker.rewriteFeedImageUrl("https://ichef.bbci.co.uk/ace/ws/1024/cpsprodpb/test.jpg");
+  assert.equal(exact.url, "https://ichef.bbci.co.uk/ace/ws/1024/cpsprodpb/test.jpg");
+  assert.equal(exact.scale, 1);
+  const other = worker.rewriteFeedImageUrl("https://cdn.example.com/a.jpg");
+  assert.equal(other.url, "https://cdn.example.com/a.jpg");
+  assert.equal(other.scale, 1);
 });
