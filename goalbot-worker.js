@@ -4265,8 +4265,8 @@ async function cxFinalPost(env, C, b, fin, dry, out, qk, crests = {}) {
   const so = (v) => (v != null ? ` (${v})` : "");
   const head = fin ? `🏆 ${Wa} يتوج بلقب ${C.ar} على حساب ${La}` : `✅ ${Wa} يتأهل في ${C.ar}${C.round ? ` (${C.round})` : ""} على حساب ${La}`;
   const msg = await resolveCheap(`${head}${pens ? " " + pens : ""}\n\n${nm[0]} ${b.s1}${so(b.p1)}\n${nm[1]} ${b.s2}${so(b.p2)}${pens ? "\n(ركلات الترجيح بين القوسين)" : ""}\n\n${fin ? "" : "🔜 المنافس القادم يتحدد بالقرعة.\n\n"}#[[${C.ar}]] #[[${Wa}]]`, env);
-  if (!dry) await env.STATE.put(qk, "1", { expirationTtl: 200 * 86400 });
   const ok = await cxPublish(env, fin ? "champion" : "qualified", msg, R.card, R.story, dry, out, { id: C.id }, fin);
+  if (ok && !dry) await env.STATE.put(qk, "1", { expirationTtl: 200 * 86400 }); // mark only after a known-good publish: a refused publish stays retryable (wg44-F03)
   return ok;
 }
 // one-match finals outside ESPN (TheSportsDB event / Wikipedia footballbox)
