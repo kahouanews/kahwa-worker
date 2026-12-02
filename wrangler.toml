@@ -161,6 +161,18 @@ VOHO_API_BASE = "https://studio.voholabs.com/api/public/v1"
 VOHO_CHANNEL_ID_HAYA = "cmw73lbhw054eroivq6270uw0"
 VOHO_CHANNEL_ID_NEWS = "cmwgp0p65073zlmaujcd2qopp"  # Voholabs channel for Kahwa News — set live 2026-11-19 (sweep #2 publishing-legs repair); plain var, not a secret.
 VOHO_CHANNEL_ID_SPORTS = "cmwgp6afx0743lmau7nud1ns7"  # Voholabs channel for Kahwa Sports — set live 2026-11-19 (sweep #2 publishing-legs repair); plain var, not a secret.
+# BRIGHTBEAN_CHANNEL_ID — BrightBean channel uuid for Kahwa Haya Tech
+# (connected 2 Dec 2026, workspace "Kahwa", Facebook page
+# 1319960804543916; public ID, not a secret). BRIGHTBEAN_ENABLED is
+# "false" until the Worker-leg live proof passes (a scheduled post via
+# the API, verified in BrightBean, then deleted). CAP WARNING: the
+# worker is at the 64-binding Free cap (39 plain + 25 secrets, 1 Dec
+# 2026) — these 2 vars + the BRIGHTBEAN_API_KEY secret make 67, so
+# the deploy FAILS with error 10055 until a binding is freed first
+# (same as PR #143, which removed HERMOSO_TEST_ENABLED for
+# SPORTS_POST_ENABLED). Do NOT deploy this file until a slot is freed.
+BRIGHTBEAN_CHANNEL_ID = "3f3a9813-419c-4a4b-bec1-58de07284af4"
+BRIGHTBEAN_ENABLED = "false"
 WOOP_TEST_ENABLED = "true"
 WOOPSOCIAL_ACCOUNT_ID_SPORTS = "193159089465851904"
 WOOPSOCIAL_ACCOUNT_ID_NEWS = "193290403296837632"
@@ -288,6 +300,11 @@ FB_API_VERSION = "v26.0"
 #                        (used only when ZAI_TEST_ENABLED="true")
 #   VOHO_API_KEY         Voholabs API key — scheduler rank 3, TEST-FIRST ONLY
 #                        (used only when VOHO_TEST_ENABLED="true")
+#   BRIGHTBEAN_API_KEY   BrightBean API key — scheduler rank 17, TEST-FIRST ONLY
+#                        (used only when BRIGHTBEAN_ENABLED="true"; key
+#                        "kahwa-worker-3", never expires — set live via API PUT,
+#                        never in this file)
+
 #   WOOPSOCIAL_API_KEY   WoopSocial API key — scheduler rank 2, TEST-FIRST ONLY
 #                        (used only when WOOP_TEST_ENABLED="true"; the Buffer
 #                        replacement — free, unlimited Facebook posts)
