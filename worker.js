@@ -10990,7 +10990,7 @@ async function recordStoryEvent(env, page, date, rec) {
   const firstPostedMs = typeof rec?.firstPostedMs === "number" ? rec.firstPostedMs : nowMs;
   const events = await readStoryEvents(env, page, date, nowMs);
   const record = { title, hash: rec?.hash || null, identity: rec?.identity || null, at: new Date(firstPostedMs).toISOString(), firstPostedMs };
-  const claimIdx = events.findIndex((ev) => ev && ev.claimed && ev.hash === record.hash);
+  const claimIdx = events.findIndex((ev) => ev && ev.claimed && record.hash && ev.hash === record.hash);
   if (claimIdx >= 0) {
     const firstSeenMs = typeof events[claimIdx].firstSeenMs === "number" ? events[claimIdx].firstSeenMs : Date.parse(events[claimIdx].at || "") || firstPostedMs;
     events[claimIdx] = { ...record, firstSeenMs };
