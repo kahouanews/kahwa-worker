@@ -109,6 +109,13 @@ check("Entry inside 72 h survives (71 h old) — and the save keeps the stored e
   await (async () => { await savePostedMatches(fakeEnv, "sports", [{ m: "fresh|pair", ts: now - 71 * 3600 * 1000 }]); const s = await loadPostedMatches(fakeEnv, "sports"); return s.some((e) => e.m === "fresh|pair") && s.some((e) => e.m === b1); })());
 check("Registry key is per page (sports vs haya isolated)",
   await (async () => { await savePostedMatches(fakeEnv, "haya", [{ m: b1, ts: now }]); const s = await loadPostedMatches(fakeEnv, "sports"); const h = await loadPostedMatches(fakeEnv, "haya"); return s.length === 2 && s.some((e) => e.m === b1) && s.some((e) => e.m === "fresh|pair") && h.length === 1 && h[0].m === b1; })());
+// Trio Q5 (APPLY20, Opus): same pair, freshest ts wins.
+check("merge: same pair, freshest ts wins",
+  await (async () => { store["kahwa:matches:sports"] = JSON.stringify([{ m: b1, ts: now - 5 * 3600 * 1000 }]); await savePostedMatches(fakeEnv, "sports", [{ m: b1, ts: now }]); const s = await loadPostedMatches(fakeEnv, "sports"); return s.length === 1 && s[0].m === b1 && s[0].ts === now; })());
+// Trio Q5 (APPLY20, Opus): a KV read failure skips the write — the
+// registry is left untouched instead of being wiped by a merge over [].
+check("merge: KV read failure skips the write (registry untouched)",
+  await (async () => { store["kahwa:matches:sports"] = JSON.stringify([{ m: b1, ts: now }]); const throwingEnv = { KAHWA_STATE: { get: async () => { throw new Error("kv down"); }, put: async (k, v) => { store[k] = v; } } }; await savePostedMatches(throwingEnv, "sports", [{ m: "fresh|pair", ts: now }]); const s = await loadPostedMatches(fakeEnv, "sports"); return s.length === 1 && s[0].m === b1; })());
 check("Corrupt registry JSON fails open (empty, no throw)",
   await (async () => { store["kahwa:matches:sports"] = "{not json"; return (await loadPostedMatches(fakeEnv, "sports")).length === 0; })());
 
@@ -123,6 +130,24 @@ check("extractMatchTeams returns a sorted 2-team array or null",
 check("extractMatchKey keys the result sentence, not an earlier transfer sentence",
   extractMatchKey("Arsenal want Chelsea star. Liverpool beat Everton 2-0.", "en") === extractMatchKey("Liverpool beat Everton 2-0.", "en")
   && extractMatchKey("Arsenal want Chelsea star. Liverpool beat Everton 2-0.", "en") !== null);
+
+// ---------- (8) trio Q3 (APPLY20): bare words need corroboration ----------
+// Opus test table + GPT-6.2 cases + the canonical Arabic phrasings.
+check("Q3 EN: \"Draw 2-2 at the Bernabeu\" (scoreline) is a match story", isMatchStory("Draw 2-2 at the Bernabeu", "en") === true);
+check("Q3 EN: \"Bayern win the race to sign X\" (transfer) is not", isMatchStory("Bayern win the race to sign X", "en") === false);
+check("Q3 EN: \"Winger set for 3-year deal, win-win says agent\" is not", isMatchStory("Winger set for 3-year deal, win-win says agent", "en") === false);
+check("Q3 EN: \"Beats Chelsea\" (strong verb, no score) is", isMatchStory("Beats Chelsea", "en") === true);
+check("Q3 EN: \"City beats Chelsea\" (strong verb) is", isMatchStory("City beats Chelsea", "en") === true);
+check("Q3 EN: \"Arsenal lost the race to sign X\" (lost-family rumour) is not", isMatchStory("Arsenal lost the race to sign X", "en") === false);
+check("Q3 EN: \"Liverpool win the derby\" (weak + match noun) is", isMatchStory("Liverpool win the derby", "en") === true);
+check("Q3 EN: \"Chelsea lose to Leeds\" (loss-to phrasing) is", isMatchStory("Chelsea lose to Leeds", "en") === true);
+check("Q3 EN: transfer story without a result word is not", isMatchStory("Arsenal want Chelsea's star", "en") === false);
+check("Q3 AR: \"فوز الأهلي 3-1 على الزمالك\" (scoreline) is a match story", isMatchStory("فوز الأهلي 3-1 على الزمالك", "ar") === true);
+check("Q3 AR: \"فاز الأهلي على الزمالك\" (canonical win phrasing) is", isMatchStory("فاز الأهلي على الزمالك", "ar") === true);
+check("Q3 AR: \"تعادل مانشستر سيتي مع ليفربول بهدف لمثله\" (canonical draw phrasing) is", isMatchStory("تعادل مانشستر سيتي مع ليفربول بهدف لمثله", "ar") === true);
+check("Q3 AR: \"تغلب ليفربول على تشيلسي\" (strong verb) is", isMatchStory("تغلب ليفربول على تشيلسي", "ar") === true);
+check("Q3 AR: \"أهداف ليفربول في سوق الانتقالات\" (targets, not goals) is not", isMatchStory("أهداف ليفربول في سوق الانتقالات", "ar") === false);
+check("Q3 AR: \"سقطت صفقة انتقال النجم\" (deal collapsed) is not", isMatchStory("سقطت صفقة انتقال النجم", "ar") === false);
 
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

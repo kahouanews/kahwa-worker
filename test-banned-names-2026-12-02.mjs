@@ -24,6 +24,12 @@ check("country names still banned (morocco, algeria)", containsBanned("morocco")
 check("unrelated story passes", containsBanned("a normal football story about the league") === false);
 check("whole-word: 'ils' must not match 'details'", containsBanned("the details of the match") === false);
 check("whole-word: 'mad' must not match 'madrid'", containsBanned("real madrid win the derby") === false);
+// Trio Q4 (APPLY20, Opus): "emirates" must NOT be banned — the stadium
+// and the airline are not demonyms; "emirati" as a whole word does
+// not match "emirates".
+check("\"Moroccans\" is blocked", containsBanned("the Moroccans won the match") === true);
+check("\"Emirates Stadium\" passes", containsBanned("match at Emirates Stadium tonight") === false);
+check("\"Moroccanoil\" passes", containsBanned("Moroccanoil sponsors the event") === false);
 
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

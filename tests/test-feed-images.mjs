@@ -69,7 +69,7 @@ test("media:content image is extracted (self-closing, explicit type)", () => {
   assert.equal(items[0].image, "https://cdn.example.com/a.jpg");
 });
 
-test("media:content video is skipped; image media:content wins; thumbnail is the fallback", () => {
+test("media:content video is skipped; image media:content wins; lone sub-300 thumbnail is dropped (trio Q6)", () => {
   const videoThenImage = worker.parseRssItems(
     rss(item(
       `<media:content url="https://cdn.example.com/clip.mp4" type="video/mp4" medium="video" />` +
@@ -79,11 +79,15 @@ test("media:content video is skipped; image media:content wins; thumbnail is the
   );
   assert.equal(videoThenImage[0].image, "https://cdn.example.com/b.png");
 
+  // Trio Q6 (APPLY20): a lone sub-300 thumbnail is dropped (no photo)
+  // instead of shipping a blurry thumb — the slot photo gate (>=800)
+  // would reject it anyway, so the item posts text-only either way.
   const thumbOnly = worker.parseRssItems(
     rss(item(`<media:thumbnail url="https://cdn.example.com/t.jpg" width="150" height="150" />`)),
     FEED_URL,
   );
-  assert.equal(thumbOnly[0].image, "https://cdn.example.com/t.jpg");
+  assert.equal(thumbOnly[0].image, undefined);
+  assert.equal("image" in thumbOnly[0], false);
 });
 
 test("enclosure image is extracted; non-image enclosure yields no image", () => {

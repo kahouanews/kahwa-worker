@@ -415,7 +415,11 @@ const N1_B = "انضم المهاجم النرويجي يورغن ستراند �
   check("v2 form facts values", r.facts && r.facts.team === "مانشستر سيتي" && r.facts.window === 7 && r.facts.wins === 2 && r.facts.draws === 2 && r.facts.losses === 3 && r.facts.sequence === "DDLWLLW" && r.facts.as_of === "2026-11-24" && r.facts.source === "espn", JSON.stringify(r.facts));
   check("v2 form mismatch is retry-eligible", resultRetryEligible(r) === true, JSON.stringify(r));
   const block = resultFactsBlock(r.facts);
-  check("v2 form facts block text", typeof block === "string" && block.includes("في آخر 7 مباريات") && block.includes("انتصاران") && block.includes("استخدم هذه الحقائق لتصحيح الخبر"), block);
+  check("v2 form facts block text", typeof block === "string" && block.includes("في آخر 7 مباريات") && block.includes("انتصاران") && block.includes("تعادلان") && block.includes("استخدم هذه الحقائق لتصحيح الخبر"), block);
+  // Trio Q1 (APPLY20, Opus + GPT-6.2): the 2/2/2 case is a single golden
+  // line so the three duals can't drift apart again.
+  const block222 = resultFactsBlock({ kind: "form", window: 7, wins: 2, draws: 2, losses: 2, source: "espn" });
+  check("v2 form facts 2/2/2 golden line", typeof block222 === "string" && block222.includes("انتصاران") && block222.includes("تعادلان") && block222.includes("هزيمتان"), block222);
 }
 {
   resetCfg();

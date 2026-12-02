@@ -502,11 +502,48 @@ function stripArTeamPrefix(tok, teamTokens) {
 // block a later real match post. Bare "هدف" is deliberately NOT a
 // marker (any goal mention would qualify); match reports always
 // carry فوز/خسارة/تعادل/أهداف or a score word.
-const MATCH_RESULT_EN = /\b\d+\s*[-–—]\s*\d+\b|\b(beat|beats|beaten|defeat|defeats|defeated|draw|drew|win|wins|won|lost|lose|loses|victory|thrash|thrashes|thrashed|edge|edges|edged|stun|stuns|stunned|rout|routs|routed|comeback)\b/i;
-const MATCH_RESULT_AR = /[٠-٩0-9]+\s*[-–—]\s*[٠-٩0-9]+|أهداف|فوز|فاز|خسر|خسارة|تعادل|انتصار|رباعية|ثلاثية|ثنائية|خماسية|سداسية|برباعية|بثلاثية|بثنائية|سقط|تغلب|هزيمة|فازت|خسرت|تعادلا|فازا|اكتسح|اكتساح|سحق|تعادلت/;
+// MATCH_RESULT (trio Q3, APPLY20 — Fable + GPT-6.2 + Opus third option,
+// reconciled against the REAL regexes): strong verbs are sufficient
+// alone; bare win/draw/فوز words count only with corroboration. A
+// scoreline alone is sufficient (pre-existing behaviour — both old
+// regexes already had a scoreline alternative). "lost/lose/loses",
+// "خسر/خسارة/هزيمة", "أهداف" and "سقط" sit in the weak set as the
+// loss-side / ambiguous analogues of the bare words the trio named
+// (the real regex contains them; no model sketch listed them).
+// The transfer cue vetoes only the fixture-context path, never a
+// scoreline: a real scoreline is never a transfer rumour (applier
+// refinement of Opus's sketch, which vetoed before the scoreline
+// check). The AR opponent cue adds على/مع — the canonical result
+// phrasings ("فاز على", "تعادل مع"); without them the trio design
+// would regress the most common Arabic result sentences. VS only
+// fires when a weak word is already present, so the risk is bounded.
+const MATCH_RESULT_STRONG_EN = /\b(beat|beats|beaten|defeat|defeats|defeated|thrash|thrashes|thrashed|edge|edges|edged|stun|stuns|stunned|rout|routs|routed|comeback)\b/i;
+const MATCH_RESULT_WEAK_EN = /\b(draw|drew|win|wins|won|lost|lose|loses|victory)\b/i;
+const MATCH_RESULT_STRONG_AR = /تغلب|اكتسح|اكتساح|سحق|تعادلا|تعادلت|فازا|رباعية|ثلاثية|ثنائية|خماسية|سداسية|برباعية|بثلاثية|بثنائية/;
+const MATCH_RESULT_WEAK_AR = /أهداف|فوز|فاز|فازت|خسر|خسارة|خسرت|تعادل|انتصار|هزيمة|سقط/;
+const MATCH_SCORE = /[٠-٩0-9]+\s*[-–—]\s*[٠-٩0-9]+/;
+const MATCH_VS = /\b(vs?\.?|against)\b|(?<![\u0600-\u06FF])(ضد|أمام|على|مع)(?![\u0600-\u06FF])/i;
+// "lose to X" is the canonical loss phrasing ("Chelsea lose to
+// Leeds"); bare "to" is far too common to use as a cue, so it is
+// scoped to loss verbs — "lost the race to sign" does not match
+// ("the race" intervenes). Applier addition (existing test pins it).
+const MATCH_LOSS_TO = /\b(lost|lose|loses)\s+to\b/i;
+const MATCH_CTX_EN = /\b(match|game|fixture|full[- ]time|kick[- ]?off|derby)\b/i;
+const MATCH_CTX_AR = /مباراة|لقاء|الجولة|الدوري|نصف النهائي|ربع النهائي/;
+const TRANSFER_CUE = /\b(sign(?:s|ed|ing)?|transfer|bid|loan|deal|contract|race for|target)\b|انتقال|صفقة|عقد|تعاقد|ينضم|انضم/i;
 function isMatchStory(text, lang) {
   if (!text) return false;
-  return lang === "ar" ? MATCH_RESULT_AR.test(text) : MATCH_RESULT_EN.test(text);
+  if (MATCH_SCORE.test(text)) return true;
+  if (lang === "ar") {
+    if (MATCH_RESULT_STRONG_AR.test(text)) return true;
+    if (!MATCH_RESULT_WEAK_AR.test(text)) return false;
+    if (TRANSFER_CUE.test(text)) return false;
+    return MATCH_VS.test(text) || MATCH_CTX_AR.test(text);
+  }
+  if (MATCH_RESULT_STRONG_EN.test(text)) return true;
+  if (!MATCH_RESULT_WEAK_EN.test(text)) return false;
+  if (TRANSFER_CUE.test(text)) return false;
+  return MATCH_VS.test(text) || MATCH_LOSS_TO.test(text) || MATCH_CTX_EN.test(text);
 }
 
 // First-token index over the team lists (built once per isolate):
@@ -762,6 +799,31 @@ function imageSizeFrom(url, wAttr, hAttr) {
   return { width: w || null, height: h || null };
 }
 
+// Image ranking (trio Q6, APPLY20 — reconciled from Fable + GPT-6.2 +
+// Opus): declared widths rank largest-first; an undeclared enclosure /
+// media:content is assumed 800 (typically the full-res photo); an
+// undeclared thumbnail / inline <img> is assumed 0 (usually small).
+// Declared widths under IMG_MIN_W are dropped. Ties go to source
+// priority. A lone sub-300 thumbnail returns null (no photo) rather
+// than a blurry thumb — the slot photo gate (>=800) would reject it
+// anyway, so nothing is lost. The 300/800 constants are Opus's
+// picks, NOT measured against real feeds — re-check them against
+// feed samples before TEXT_ONLY turns off.
+const IMG_MIN_W = 300;
+const IMG_ASSUMED_W = { "media:content": 800, enclosure: 800, "media:thumbnail": 0, img: 0 };
+const IMG_SRC_RANK = { "media:content": 3, enclosure: 2, "media:thumbnail": 1, img: 0 };
+function imgEffWidth(c) { return c.width > 0 ? c.width : (IMG_ASSUMED_W[c.src] || 0); }
+function pickBestImage(cands) {
+  const ok = (cands || []).filter((c) => !(c.width > 0 && c.width < IMG_MIN_W));
+  let best = null;
+  for (const c of ok) {
+    if (!best) { best = c; continue; }
+    const a = imgEffWidth(c), b = imgEffWidth(best);
+    if (a > b || (a === b && (IMG_SRC_RANK[c.src] || 0) > (IMG_SRC_RANK[best.src] || 0))) best = c;
+  }
+  return best;
+}
+
 function extractItemImage(block, feedUrl) {
   // Collect every usable image candidate, then return the WIDEST —
   // the old first-wins pick took Guardian's 140 px rendition and
@@ -788,7 +850,10 @@ function extractItemImage(block, feedUrl) {
       width = Math.round(width * rw.scale);
       if (height) height = Math.round(height * rw.scale);
     }
-    cands.push({ url: rw.url, width: width || null, height: height || null });
+    // Source tag for the Q6 ranking (trio APPLY20): the Atom <link
+    // rel="enclosure"> carries the same meaning as <enclosure>.
+    const src = tagName === "link" ? "enclosure" : tagName;
+    cands.push({ url: rw.url, width: width || null, height: height || null, src });
   };
   for (const tag of ["media:content", "media:thumbnail"]) {
     for (const m of block.matchAll(new RegExp(`<${tag}\\b[^>]*>`, "gi"))) {
@@ -814,11 +879,11 @@ function extractItemImage(block, feedUrl) {
     push(m[0], "img", attrFromTag(m[0], "src") || attrFromTag(m[0], "data-src"));
   }
   if (cands.length === 0) return "";
-  let best = cands[0];
-  for (const c of cands) {
-    if ((c.width || 0) > (best.width || 0)) best = c;
-  }
-  return best;
+  const best = pickBestImage(cands);
+  if (!best) return "";
+  // Return contract preserved exactly: {url, width, height} — the
+  // internal `src` ranking tag never leaves this function.
+  return { url: best.url, width: best.width, height: best.height };
 }
 
 // Guardian option (e) — article-page photo upgrade (Momo's approval
@@ -1311,6 +1376,23 @@ const LLM_SLOT_PROMPT_HAYA =
 // (kept, fail fast). `dead: true` = one failure opens the breaker.
 // Legs with no key (or no endpoint/model) configured are skipped
 // with a log — an unconfigured leg costs nothing and breaks nothing.
+// NIM eval-only gate (trio Q7, APPLY20 — Opus + GPT-6.2): evalOnly legs
+// are NEVER live. The eval harness opts in by argument
+// (includeEvalOnly: true), never by env. NIM_EVAL_ONLY is ignored;
+// the /chat {"evalLeg":"nim"} probe (which bypasses the ladder and
+// runs one eval-only leg directly for one admin-authenticated request)
+// is the only eval path and is untouched by this change.
+function legAllowed(leg, opts) {
+  return !leg.evalOnly || opts?.includeEvalOnly === true;
+}
+let _warnedLegacyEvalFlag = false;
+function warnLegacyEvalFlag(env) {
+  if (env.NIM_EVAL_ONLY !== undefined && !_warnedLegacyEvalFlag) {
+    _warnedLegacyEvalFlag = true;
+    console.warn("NIM_EVAL_ONLY is ignored; eval-only legs are never live. Delete it.");
+  }
+}
+
 function llmLegs(env, overrides) {
   const v = (name, dflt) => env[name] || dflt;
   const ov = overrides || {};
@@ -1581,8 +1663,10 @@ function llmLegs(env, overrides) {
     // sentence; empty at 300, works at 1200).
     // EVAL-ONLY (NIM demotion 2026-11-15): NVIDIA API Trial Terms
     // §1.2/§1.4 bar production use, so the leg never fires on live
-    // traffic — only when NIM_EVAL_ONLY=true (explicit testing), or via
-    // the admin POST /chat {"evalLeg":"nim"} probe (2026-11-22), which
+    // traffic — eval-only is enforced in code, not by config (trio Q7,
+    // APPLY20: legAllowed() hard-excludes evalOnly legs; NIM_EVAL_ONLY
+    // is ignored). The only eval path is the admin POST /chat
+    // {"evalLeg":"nim"} probe (2026-11-22), which
     // runs this leg directly for one authenticated request (no var,
     // no ladder effect — the live-firing proof, since the 64-var
     // ceiling leaves no slot for an NIM_EVAL_ONLY var).
@@ -1695,6 +1779,7 @@ function parseGoDurationMs(v) {
 // leave unset in production) starts the walk at that leg; the
 // order below it is unchanged.
 async function callLLM(env, item, opts = {}) {
+  warnLegacyEvalFlag(env); // trio Q7: NIM_EVAL_ONLY is ignored; warn once if set
   // opts.systemPrompt / opts.bannedCheck: the sports robot passes its
   // own prompt + goalbot banned rule; slots pass nothing (defaults).
   const overrides = await loadModelOverrides(env);
@@ -1725,7 +1810,7 @@ async function callLLM(env, item, opts = {}) {
       log("llm_skip", { leg: leg.id, reason: "test-first flag off" });
       continue;
     }
-    if (leg.evalOnly && env.NIM_EVAL_ONLY !== "true") {
+    if (!legAllowed(leg, opts)) {
       log("llm_skip", { leg: leg.id, reason: "eval-only leg (NIM trial terms bar production use)" });
       continue;
     }
@@ -2333,6 +2418,7 @@ async function callWorkersAIRaw(env, model, messages, maxTokens, temperature, fa
 // ever appears in a reason (only leg ids, HTTP statuses, short fixed
 // strings and a breaker timestamp, truncated to 120 chars).
 async function callLLMChat(env, messages, opts) {
+  warnLegacyEvalFlag(env); // trio Q7: NIM_EVAL_ONLY is ignored; warn once if set
   const maxTokens = opts?.maxTokens ?? LLM_CHAT_MAX_TOKENS_DEFAULT;
   const temperature = opts?.temperature ?? 0.4;
   const overrides = await loadModelOverrides(env);
@@ -2362,7 +2448,7 @@ async function callLLMChat(env, messages, opts) {
       attempts.push({ id: leg.id, outcome: "skip", reason: "test-first flag off" });
       continue;
     }
-    if (leg.evalOnly && env.NIM_EVAL_ONLY !== "true") {
+    if (!legAllowed(leg, opts)) {
       log("llm_chat_skip", { leg: leg.id, reason: "eval-only leg (NIM trial terms bar production use)" });
       attempts.push({ id: leg.id, outcome: "skip", reason: "eval-only leg" });
       continue;
@@ -5542,8 +5628,8 @@ function resultFactsBlock(facts) {
   if (facts.kind === "form") {
     return "الحقائق المؤكدة من " + src + ": " + facts.team + " في آخر " + facts.window + " مباريات: " +
       arCount(facts.wins, "انتصار واحد", "انتصاران", "انتصارات") + "، " +
-      arCount(facts.draws, "تعادل واحد", "تعادلين", "تعادلات") + "، " +
-      arCount(facts.losses, "هزيمة واحدة", "هزيمتين", "هزائم") + ". " + tail;
+      arCount(facts.draws, "تعادل واحد", "تعادلان", "تعادلات") + "، " +
+      arCount(facts.losses, "هزيمة واحدة", "هزيمتان", "هزائم") + ". " + tail;
   }
   if (facts.kind === "manager") {
     return "الحقائق المؤكدة من " + src + ": " + facts.manager + " هو مدرب " + facts.team + "، وليس مدرب " + facts.claimed_team + ". " + tail;
@@ -8835,7 +8921,7 @@ async function healthCheck(env) {
   const configured = legs.filter((l) => {
     if (l.kind === "none") return false;
     if (l.testFlag && (env[l.testFlag] || "false") !== "true") return false;
-    if (l.evalOnly && env.NIM_EVAL_ONLY !== "true") return false;
+    if (l.evalOnly) return false;
     if (l.kind === "workers-ai") return !!env.AI;
     if (!l.key && !l.noKey) return false;
     if (l.kind === "openai" && (!l.endpoint || !l.model)) return false;
