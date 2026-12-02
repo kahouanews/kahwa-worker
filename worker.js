@@ -11173,7 +11173,23 @@ function scoreBreakingItem(it) {
   // an official confirmation — a Laporta interview scored 30 on it
   // (21 Nov) — removed from this list.
   const officialWord = /\bofficial(ly)?\b/i.test(t);
-  if (officialWord || has("رسمي", "رسمياً", "رسميا", "confirms", "announces", "أعلن", "يعلن", "تعلن", "أعلنت")) add(30, "official");
+  // w61-F02 (round-3 w11, 2 Dec 2026): negated "official" earned +30.
+  // "لم يعلن" contains "أعلن" and "غير رسمي" contains "رسمي" as plain
+  // substrings, so a story whose whole point is that nothing was
+  // announced scored as officially confirmed ("النادي لم يعلن بعد عن
+  // قراره" scored 30; "مصدر غير رسمي" scored 30 before the leak
+  // penalty). Blank the negation phrases out of the scored text
+  // before testing the official terms, so a genuine confirmation
+  // elsewhere in the same item still counts. Only the +30 rule uses
+  // the blanked text; the rumour guard below still reads the raw
+  // text (pre-existing behaviour, untouched). "ما أعلن" is deliberately
+  // NOT in the list: "ما أعلنه النادي" ("what the club announced") is
+  // a genuine confirmation, not a negation.
+  const NEGATED_OFFICIAL = ["غير الرسمية", "غير الرسمي", "غير رسمياً", "غير رسميا", "غير رسمية", "غير رسمي", "لم يعلن", "لم تعلن", "لن يعلن", "لن تعلن", "لا يعلن", "لا تعلن"];
+  let tOfficial = t;
+  for (const neg of NEGATED_OFFICIAL) tOfficial = tOfficial.split(neg).join(" ");
+  const officialConfirmed = /\bofficial(ly)?\b/i.test(tOfficial) || ["رسمي", "رسمياً", "رسميا", "confirms", "announces", "أعلن", "يعلن", "تعلن", "أعلنت"].some((w) => tOfficial.includes(w.toLowerCase()));
+  if (officialConfirmed) add(30, "official");
   if (hasTitle("كأس أمم إفريقيا", "afcon", "أمم إفريقيا")) add(25, "afcon");
   if (hasTitle("كأس العالم", "world cup")) add(25, "world-cup");
   if (hasTitle("دوري أبطال أوروبا", "champions league", "ucl")) add(20, "ucl");
@@ -11591,9 +11607,8 @@ function arWordRe(word) {
   return [...word].map((ch) => arLetterRe(ch) + `[${AR_DIAC}]*`).join("");
 }
 function countWordRe(word) {
-  const parts = word.split(/\s+/).map(arWordRe);
-  const core = parts.join("\\s+");
-  return parts.length === 1 ? `(?:ال)?${core}` : core;
+  const parts = word.split(/\s+/).map((p) => `(?:ال)?${arWordRe(p)}`);
+  return parts.join("\\s+");
 }
 const SCORER_VERBS = ["سجل", "سجلت", "أحرز", "أحرزت"];
 const VERB_ALT = SCORER_VERBS.map(arWordRe).join("|");
@@ -11629,7 +11644,17 @@ const LEAD_NOT = `(?!${LEAD_VERBS.map(arWordRe).join("|")}(?!${AR_LETTER}))`;
 // slides one character into "قادت" and captures "ادت ماتيلدا…".
 const WORD_START = `(?<!${AR_LETTER})`;
 const CLAIM_GENERIC_TITLES = ["النجم", "النجمة", "النجمه", "اللاعب", "اللاعبة", "اللاعبه", "القائد", "القائدة", "القائده", "الهداف", "الهدافة", "الهدافه", "المهاجم", "المهاجمة", "المهاجمه", "نجم", "نجمة", "نجمه"];
-const NAME_STOP = new Set(["في", "على", "إلى", "الى", "من", "مع", "و", "بعد", "قبل", "خلال", "أمام", "امام", "ضد", "بين", "حين", "عند", "لدى", "فى", "الفوز", "المباراة", "اللقاء", "المواجهة", "الدوري", "الجولة", "البطولة", "الكأس", "الهدف", "هدف", "هدفا", "هدفين", "أهداف", "اهداف", "الشباك", "المرمى", "الدقيقة", "الموسم", "اليوم", "أمس", "غدا", "الليلة", "الليله", "نظيفة", "نظيفه", "نظيف", "رائعة", "رائعه", "رائع", "مذهلة", "مذهله", "مذهل", "جميلة", "جميله", "جميل", "كبيرة", "كبيره", "كبير", "تاريخية", "تاريخيه", "تاريخي", "مثالية", "مثاليه", "مثالي", "خارقة", "ساحقة", "مبهرة", "مبهره", "مبهر", "قاتلة", "قاتله", "قاتل", "يقود", "تقود", "قاد", "قادت", "يمنح", "تمنح", "يحسم", "تحسم", "يهدي", "تهدي", "يحقق", "تحقق", "يصنع", "تصنع", "يهز", "تهز", "يخطف", "تخطف", "يؤهل", "تؤهل", "يضع", "تضع", "يساهم", "تساهم"]);
+// cleanClaimName cuts a name at the first NAME_STOP token. "فاز"/"فازت"
+// (w64-F1, round-3 w11, 2 Dec 2026, Pattern D guard only): pattern D
+// used to take the verb "won" as a player name — "فاز ريال مدريد
+// بثنائية نظيفة" became a scorer claim for a player literally named
+// "فاز", and the dedup "prefer a claim WITH a player" upgraded the
+// nameless team-brace claim to it, so crosscheckBreakingScorers dropped
+// the true breaking draft (skip). With "فاز"/"فازت" stopped, the name
+// cuts to empty (null) and the claim stays a nameless team brace. The
+// dedup rule itself is NOT touched here (Opus step-4 split: bank only
+// the dedup part if the true draft still gets discarded afterwards).
+const NAME_STOP = new Set(["في", "على", "إلى", "الى", "من", "مع", "و", "بعد", "قبل", "خلال", "أمام", "امام", "ضد", "بين", "حين", "عند", "لدى", "فى", "الفوز", "فاز", "فازت", "المباراة", "اللقاء", "المواجهة", "الدوري", "الجولة", "البطولة", "الكأس", "الهدف", "هدف", "هدفا", "هدفين", "أهداف", "اهداف", "الشباك", "المرمى", "الدقيقة", "الموسم", "اليوم", "أمس", "غدا", "الليلة", "الليله", "نظيفة", "نظيفه", "نظيف", "رائعة", "رائعه", "رائع", "مذهلة", "مذهله", "مذهل", "جميلة", "جميله", "جميل", "كبيرة", "كبيره", "كبير", "تاريخية", "تاريخيه", "تاريخي", "مثالية", "مثاليه", "مثالي", "خارقة", "ساحقة", "مبهرة", "مبهره", "مبهر", "قاتلة", "قاتله", "قاتل", "يقود", "تقود", "قاد", "قادت", "يمنح", "تمنح", "يحسم", "تحسم", "يهدي", "تهدي", "يحقق", "تحقق", "يصنع", "تصنع", "يهز", "تهز", "يخطف", "تخطف", "يؤهل", "تؤهل", "يضع", "تضع", "يساهم", "تساهم"]);
 function normArLoose(s) {
   return String(s || "").replace(/[\u064B-\u0652\u0670\u0640]/g, "").replace(/[أإآٱ]/g, "ا").replace(/ى/g, "ي").replace(/ة/g, "ه").replace(/\s+/g, " ").trim();
 }
