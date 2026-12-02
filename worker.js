@@ -10930,15 +10930,17 @@ async function readStoryEvents(env, page, date, nowMs = Date.now()) {
     return (Array.isArray(arr) ? arr : []).filter((ev) => isLiveStoryEvent(ev, nowMs));
   } catch { return []; }
 }
-// Strict read: a KV get rejection THROWS so the caller can fail
-// closed (hold, do not post blindly). A missing key still returns [].
+// Strict read: a KV get rejection or corrupt payload THROWS so the
+// caller can fail closed (hold, do not post blindly). A missing key
+// still returns []. (w60-F03: the old catch { return []; } made a
+// corrupt payload indistinguishable from "nothing posted yet", so the
+// pick proceeded blindly and a posted story could post again.)
 async function readStoryEventsStrict(env, page, date, nowMs = Date.now()) {
   const raw = await env.KAHWA_STATE.get(storyEventsKey(page, date));
   if (!raw) return [];
-  try {
-    const arr = JSON.parse(raw);
-    return (Array.isArray(arr) ? arr : []).filter((ev) => isLiveStoryEvent(ev, nowMs));
-  } catch { return []; }
+  const arr = JSON.parse(raw);
+  if (!Array.isArray(arr)) throw new TypeError("invalid story events payload");
+  return arr.filter((ev) => isLiveStoryEvent(ev, nowMs));
 }
 // Pick/post-time read: the strict shared window, plus — for sports
 // only — the legacy breaking window (lenient: a failed legacy get
