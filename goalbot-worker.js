@@ -2653,14 +2653,16 @@ async function koPublish(env, ar, image, top, ev) { // run__0's publish tail for
   const useAP = env.AP_WEBHOOK && ((await env.STATE.get("aptest")) || (env.AP_OVERFLOW === "true" && n >= cap && ap < 900));
   if (useAP) {
     await env.STATE.delete("aptest");
+    const r = await fetch(env.AP_WEBHOOK, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ message: ar, image }) });
+    if (!r.ok) throw new Error("ap_http_" + r.status); // a dead webhook is a publish failure, not a post: the caller records publish_fail and refunds the day cap (returning {via} here would be recorded as posted)
     await env.STATE.put(apk, String(parseInt((await env.STATE.get(apk)) || "0") + 1), { expirationTtl: 3456000 });
     await env.STATE.put("aplast", JSON.stringify({ t: new Date().toISOString(), message: ar.slice(0, 120) }), { expirationTtl: 604800 });
-    await fetch(env.AP_WEBHOOK, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ message: ar, image }) });
     return { via: "activepieces" };
   }
   if (n >= cap) return { via: "make_cap" }; // Make free = 1000 ops/month, 2 ops per post
+  const r = await fetch(env.MAKE_WEBHOOK, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ message: ar, image, source: "espn:" + ev.id }) });
+  if (!r.ok) throw new Error("make_http_" + r.status); // non-2xx: nothing went out — throw so the caller takes the publish_fail path, and the monthly count below is not consumed
   await env.STATE.put(mon, String(n + 1), { expirationTtl: 3456000 });
-  await fetch(env.MAKE_WEBHOOK, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ message: ar, image, source: "espn:" + ev.id }) });
   if (top) { try { await postStory(env, { kind: "ko", big: true }, ar.split("\n")[0], image); } catch {} }
   return { via: "make" };
 }
