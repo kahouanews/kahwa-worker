@@ -11147,7 +11147,19 @@ function scoreBreakingItem(it) {
   if ((hasTitle("نهائي") && !hasTitle("ربع النهائي", "ربع نهائي", "نصف النهائي", "نصف نهائي")) || (hasTitle("final") && !hasTitle("quarter-final", "semi-final"))) add(15, "final");
   if (hasTitle("نصف النهائي", "نصف نهائي", "ربع النهائي", "ربع نهائي", "semi-final", "quarter-final")) add(10, "knockout");
   if (hasTitle("حسم اللقب", "الصدارة", "title race", "لقب الدوري")) add(10, "title-race");
-  if (hasTitle("قرعة", "draw")) add(10, "draw");
+  // w61-F01 (round-3 w11, 2 Dec 2026): "draw" as a plain substring also
+  // matches "withdraw(s)/withdrawal/withdrawn", so a withdrawal headline
+  // earned phantom +10 "draw" and +40 "major-draw" (+50 alone crosses
+  // BREAKING_MIN_SCORE). "draw" is Latin, so an ASCII word boundary is
+  // sound here (unlike the Arabic terms, where \b is ASCII-only and
+  // wrong — see w60-F01): \bdraw(s|n)?\b matches draw/draws/drawn but
+  // not withdraw*. "drawn" KEEPS its points — "Teams drawn for Champions
+  // League quarter-final" IS a genuine draw story (Opus step-4 ruling).
+  // The Arabic "قرعة" stays a substring match ("القرعة" is the same
+  // word with the article). Values (+10/+40) and the threshold are
+  // untouched. Known edge: "redraw" no longer counts as a draw word.
+  const hasDrawWord = () => hasTitle("قرعة") || /\bdraw(s|n)?\b/.test(title);
+  if (hasDrawWord()) add(10, "draw");
   // Major-draw rule (fix 2026-11-20, Nations League QF draw missed):
   // a draw-results item scores ~10-20 without it (beIN's real results
   // item scored 10 — "knockout" only; a team-named draw title scores 20),
@@ -11158,7 +11170,7 @@ function scoreBreakingItem(it) {
   // a results item (the Guardian live blog scored 50 on the first draft
   // of this rule — verified by direct re-run, 20 Nov — so
   // live markers are excluded here too).
-  if (hasTitle("قرعة", "draw", "ربع النهائي", "ربع نهائي", "نصف النهائي", "نصف نهائي", "quarter-final", "semi-final")
+  if ((hasDrawWord() || hasTitle("ربع النهائي", "ربع نهائي", "نصف النهائي", "نصف نهائي", "quarter-final", "semi-final"))
     && hasTitle("دوري الأمم", "nations league", "كأس الأمم", "afcon", "كأس العالم", "world cup", "دوري أبطال أوروبا", "champions league", "ucl")
     && !hasTitle("موعد", "القنوات الناقلة", "قبل القرعة", "محتمل", "متوقع", "تعرف على", "كل ما تريد", "when is", "how to watch", "preview", "live", "live blog", "blog", "update", "updates", "مباشر", "تغطية مباشرة", "لحظة بلحظة", "مدونة", "لايف")) add(40, "major-draw");
   if (hasTitle("الكلاسيكو", "ديربي", "el clasico", "derby")) add(10, "clasico-derby");
