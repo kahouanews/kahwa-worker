@@ -11225,7 +11225,20 @@ function scoreBreakingItem(it) {
   if (has("إصابة خطيرة", "إصابة قوية", "يغيب حتى نهاية الموسم", "season-ending", "strong injury", "جراحة", "surgery", "يغيب لأسابيع")) add(15, "serious-injury");
   if (has("إصابة", "أصيب", "injured", "يغيب عن")) add(5, "injury");
   if (has("عودة", "عاد", "returns", "يعود")) add(5, "return");
-  if (has("رقم قياسي", "record")) add(15, "record");
+  // w62-F3 (round-4 w12, 2 Dec 2026): "record" as a plain substring also
+  // matches "recorded", so a routine match report ("Real Madrid officially
+  // recorded a win over Barcelona") earned phantom +15 "record" and cleared
+  // 50 with official + big-club (live probe on main 88f3a654: 55). Latin
+  // "record" must match as a whole word — \brecord(s)?\b keeps
+  // record/records (and "record-breaking": the hyphen is a word boundary)
+  // but not recorded/recording. Arabic "رقم قياسي" stays a substring match
+  // (affixation requires it; \b is meaningless on Arabic script — same
+  // split as the w61-F01 draw rule and the w46-F01 slotTermMatches rule).
+  // Value (+15) and threshold untouched. The "inter" half of this brief is
+  // NOT touched here: merged PR #315 (w61-F03, 34f1712e) already owns the
+  // big-club line.
+  const hasRecordWord = () => has("رقم قياسي") || /\brecord(s)?\b/.test(t);
+  if (hasRecordWord()) add(15, "record");
   if (has("اعتزال", "retires")) add(15, "retirement");
   if (has("الكرة الذهبية", "ballon d'or", "جائزة")) add(15, "award");
   if (has("تصفيات", "qualifier")) add(10, "qualifiers");
