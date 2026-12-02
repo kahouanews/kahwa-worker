@@ -11173,7 +11173,23 @@ function scoreBreakingItem(it) {
   // an official confirmation — a Laporta interview scored 30 on it
   // (21 Nov) — removed from this list.
   const officialWord = /\bofficial(ly)?\b/i.test(t);
-  if (officialWord || has("رسمي", "رسمياً", "رسميا", "confirms", "announces", "أعلن", "يعلن", "تعلن", "أعلنت")) add(30, "official");
+  // w61-F02 (round-3 w11, 2 Dec 2026): negated "official" earned +30.
+  // "لم يعلن" contains "أعلن" and "غير رسمي" contains "رسمي" as plain
+  // substrings, so a story whose whole point is that nothing was
+  // announced scored as officially confirmed ("النادي لم يعلن بعد عن
+  // قراره" scored 30; "مصدر غير رسمي" scored 30 before the leak
+  // penalty). Blank the negation phrases out of the scored text
+  // before testing the official terms, so a genuine confirmation
+  // elsewhere in the same item still counts. Only the +30 rule uses
+  // the blanked text; the rumour guard below still reads the raw
+  // text (pre-existing behaviour, untouched). "ما أعلن" is deliberately
+  // NOT in the list: "ما أعلنه النادي" ("what the club announced") is
+  // a genuine confirmation, not a negation.
+  const NEGATED_OFFICIAL = ["غير الرسمية", "غير الرسمي", "غير رسمياً", "غير رسميا", "غير رسمية", "غير رسمي", "لم يعلن", "لم تعلن", "لن يعلن", "لن تعلن", "لا يعلن", "لا تعلن"];
+  let tOfficial = t;
+  for (const neg of NEGATED_OFFICIAL) tOfficial = tOfficial.split(neg).join(" ");
+  const officialConfirmed = /\bofficial(ly)?\b/i.test(tOfficial) || ["رسمي", "رسمياً", "رسميا", "confirms", "announces", "أعلن", "يعلن", "تعلن", "أعلنت"].some((w) => tOfficial.includes(w.toLowerCase()));
+  if (officialConfirmed) add(30, "official");
   if (hasTitle("كأس أمم إفريقيا", "afcon", "أمم إفريقيا")) add(25, "afcon");
   if (hasTitle("كأس العالم", "world cup")) add(25, "world-cup");
   if (hasTitle("دوري أبطال أوروبا", "champions league", "ucl")) add(20, "ucl");
