@@ -180,7 +180,7 @@ VOHO_CHANNEL_ID_SPORTS = "cmwgp6afx0743lmau7nud1ns7"  # Voholabs channel for Kah
 # BRIGHTBEAN_API_KEY secret set live the worker is back at 64
 # (38 plain + 26 secrets). Do NOT add a binding without freeing one.
 BRIGHTBEAN_CHANNEL_ID = "3f3a9813-419c-4a4b-bec1-58de07284af4"
-BRIGHTBEAN_ENABLED = "false"
+BRIGHTBEAN_ENABLED = "true"
 WOOP_TEST_ENABLED = "true"
 WOOPSOCIAL_ACCOUNT_ID_SPORTS = "193159089465851904"
 WOOPSOCIAL_ACCOUNT_ID_NEWS = "193290403296837632"
