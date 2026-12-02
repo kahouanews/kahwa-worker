@@ -4345,7 +4345,7 @@ async function cxActive(env, now) { // -> list of comps with matches yesterday/t
     } else list.push(x.C.id);
   }
   await env.STATE.put(k, JSON.stringify(list), { expirationTtl: 22000 });
-  return { list, fresh: comps.length > 0 }; // fresh = this call used subrequests
+  return { list, fresh: comps.some((x) => x.t !== "f") }; // fresh = this call used subrequests: "f" comps spend none (wg44-F04)
 }
 // one tick: returns {ran:false} when nothing is active (the caller then runs the normal yt/lineup/cups slot)
 async function cupsTick(env, o = {}) {
