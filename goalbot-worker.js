@@ -1229,7 +1229,7 @@ async function ytRun(env, dry = false) {
       if (!hl && !press) continue;
       const t = ytParseTeams(e.title); if (!t) continue;
       const n = ytNorm(t.a + " " + t.b);
-      if (!YT_POP.some((k) => n.includes(k))) continue;
+      if (!YT_POP.some((k) => n.includes(ytNorm(k)))) continue; // wg15-F05: normalise the list entries too — "barça" could never match the ytNorm-normalised n (ç stripped), so Barça-vs-minnow videos were skipped
       const clean = (x) => titleCase(x).replace(/\b(FC|CF|SC|UD|SSC|AFC|CD|RC|AC)\b/g, "").replace(/\s+/g, " ").trim();
       const A = tr(clean(t.a)), B = tr(clean(t.b));
       const mk = "ytm:" + (hl ? "h:" : "p:") + ytNorm(clean(t.a) + "|" + clean(t.b)).replace(/[^a-z|]/g, "");
