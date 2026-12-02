@@ -11480,7 +11480,12 @@ function arNameSkeleton(name) {
   }).filter(Boolean);
 }
 function latinNameSkeleton(name) {
-  const toks = normLatin(name).split(/[^a-z0-9]+/).filter(Boolean)
+  // Fold the three ligatures/dotless-i normLatin leaves unfolded (NFKD has
+  // no decomposition for them; fmNmBase already folds them the same way):
+  // æ -> ae, œ -> oe, ı -> i. Without this the split below cuts the name
+  // at those letters ("Lægreid" -> ["l","grd"]) and scorerNamesMatch fails.
+  // normLatin already lowercases, so only the lowercase forms can occur.
+  const toks = normLatin(name).replace(/æ/g, "ae").replace(/œ/g, "oe").replace(/ı/g, "i").split(/[^a-z0-9]+/).filter(Boolean)
     .filter((t) => t !== "al" && t !== "el");
   return toks.map((t) => {
     let out = "", i = 0;
