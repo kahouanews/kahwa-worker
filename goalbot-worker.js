@@ -4159,7 +4159,8 @@ async function cxRoundTies(env, C, now) { // -> {slug: [{id, W, L, wl, ll, sc, k
       (R[b.sec] = R[b.sec] || []).push({ id: b.id, W: h ? b.t1 : b.t2, L: h ? b.t2 : b.t1, wid: "", lid: "", wl: "", ll: "", sc: `${h ? b.s1 : b.s2}-${h ? b.s2 : b.s1}${b.p1 != null ? `، ترجيح ${Math.max(b.p1, b.p2)}-${Math.min(b.p1, b.p2)}` : ""}`, ko: b.ko }); }
     return R;
   }
-  const key = "cxr:" + C.id, acc = JSON.parse((await env.STATE.get(key)) || "{}"); let dirty = false;
+  const key = "cxr:" + C.id; let acc; try { acc = JSON.parse((await env.STATE.get(key)) || "{}"); } catch { acc = {}; } if (!acc || typeof acc !== "object") acc = {}; // corrupt/non-object value behaves like a cache miss (wg43-F02)
+  let dirty = false;
   const days = [ymd(new Date(now - 86400000)), ymd(new Date(now))];
   if (!acc._bf) { for (let d = 2; d <= 4; d++) days.unshift(ymd(new Date(now - d * 86400000))); acc._bf = 1; dirty = true; } // one-time backfill
   for (const day of days) for (const e of await cupDay(env, C.lg, day)) {
