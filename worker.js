@@ -4333,13 +4333,22 @@ function checkRestorationVerbs(headline, body) {
 function checkRestorationContext(headline, body) {
   const { stems } = normArTokens((headline || "") + " " + (body || ""));
   const set = allStems(stems);
+  // Wave 6 W2-P2-2 (continued): tokens keep a trailing ، — U+060C is
+  // inside the \u0600-\u06FF token range, so "الماضية،" stems as
+  // "الماضيه،", which matches nothing. Strip trailing punctuation from
+  // the stems before matching: a marker word followed by a comma is
+  // still the marker. (Same miss hit the strip/restore lists too.)
+  const clean = new Set([...set].map((s) => s.replace(/[،؛؟.!]+$/u, "")));
   const strip = ["سحب", "سحبت", "سحبها", "سحبه", "سحبوا", "جرد", "جردت", "جردها", "جرده", "نزع", "نزعت", "نزعها", "حرم", "حرمت", "سلب", "سلبت", "سلبها", "حجب", "حجبت", "فقد", "فقدت", "فقدها", "خسر", "خسرت"];
   const restore = ["محكمه", "تحكيم", "قرر", "قررت", "اعاد", "اعادت", "اعيد", "اعيدت", "استعاد", "استعادت", "نقض", "نقضت", "الغي", "الغت"];
-  const time = ["يناير", "فبراير", "مارس", "ابريل", "مايو", "يونيو", "يوليو", "اغسطس", "سبتمبر", "اكتوبر", "نوفمبر", "ديسمبر", "اليوم", "امس", "اشهر", "شهر", "اسبوع", "عام", "سنه", "الماضي", "الموسم"];
+  // Wave 6 W2-P2-2 (3 Dec 2026): "الماضيه" is the ة→ه-folded feminine
+  // "الماضية" ("في الجولة الماضية") — normArTokens folds ة→ه, so the
+  // feminine form never matched the masculine-only "الماضي" entry.
+  const time = ["يناير", "فبراير", "مارس", "ابريل", "مايو", "يونيو", "يوليو", "اغسطس", "سبتمبر", "اكتوبر", "نوفمبر", "ديسمبر", "اليوم", "امس", "اشهر", "شهر", "اسبوع", "عام", "سنه", "الماضي", "الماضيه", "الموسم"];
   const missing = [];
-  if (!strip.some((w) => set.has(w))) missing.push("no-strip");
-  if (!restore.some((w) => set.has(w))) missing.push("no-restore");
-  if (!time.some((w) => set.has(w))) missing.push("no-time");
+  if (!strip.some((w) => clean.has(w))) missing.push("no-strip");
+  if (!restore.some((w) => clean.has(w))) missing.push("no-restore");
+  if (!time.some((w) => clean.has(w))) missing.push("no-time");
   return missing.length === 0 ? { ok: true } : { ok: false, bad: missing };
 }
 
@@ -4553,7 +4562,11 @@ function checkNationalTeamCountry(headline, body, item) {
 function checkWomensQualifier(headline, body, item) {
   if (!isWomensStory(item, headline, body)) return { ok: true };
   const text = (headline || "") + " " + (body || "");
-  if (/للسيدات|السيدات|النسائية|النسائي|النساء/.test(text)) return { ok: true };
+  // Wave 6 W2-P2-1 (3 Dec 2026): bare "سيدات"/"نساء" (no ال) are the most
+  // natural phrasing — "دوري سيدات الأهلي", "منتخب نساء" — and isWomensStory
+  // already accepts bare "سيدات" (w6w21/w24-F05), so the story was detected
+  // as women's via the very word this qualifier then refused to accept.
+  if (/للسيدات|السيدات|سيدات|النسائية|النسائي|النساء|نساء/.test(text)) return { ok: true };
   return { ok: false, bad: ["womens-qualifier"] };
 }
 
@@ -4708,7 +4721,12 @@ function checkCurrentScoresFreshness(headline, body, item, nowMs) {
 // does not match "آخر". Known false-positive risk: a body that states
 // the present in words outside the marker list fails and costs one
 // re-pick — never a bad post. Grade C (re-pick, never repair).
-const CURRENT_STATUS_WORDS = ["حاليا", "الان", "منذ", "اخر", "يلعب", "يجلس", "مستبعد", "مجمد", "يعاني", "يتدرب"];
+// Wave 6 W2-P2-3 (3 Dec 2026): "اخير"/"اخيره" are the definite superlative
+// "الأخير"/"الأخيرة" after ال-strip — the standard "latest developments"
+// marker ("في التطورات الأخيرة", "في التطور الأخير"). Only "آخر" matched
+// before; the superlative form was refused although the body did carry a
+// current-status marker.
+const CURRENT_STATUS_WORDS = ["حاليا", "الان", "منذ", "اخر", "اخير", "اخيره", "يلعب", "يجلس", "مستبعد", "مجمد", "يعاني", "يتدرب"];
 const CURRENT_STATUS_PHRASES = ["هذا الموسم"];
 function checkCurrentSituationCoverage(headline, body) {
   const h = normTemporalAr(headline || "");
