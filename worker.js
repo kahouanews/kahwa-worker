@@ -276,6 +276,32 @@ const KV_TTL_SLOT_S = 2 * 24 * 3600;   // 48 h
 const KV_TTL_SEEN_S = 7 * 24 * 3600;   // 7 days
 const KV_TTL_FB_BLOCK_S = 48 * 3600;   // 48 h (HANDOVER: pause 36–48 h on 368)
 
+// Wave 6 W3-F07 (3 Dec 2026): the sweep's story-hash backstop only
+// looked at the newest 25 feed posts, so a story pushed past 25 by a
+// burst was reported "missing" and re-created (duplicate). The fix is
+// a time-bounded paginated scan with a coverage proof: `false` only
+// when the scan provably reached the story's floor, otherwise `null`
+// (hold). Budgets: page size 100, max 3 pages (300 posts), per-request
+// timeout FETCH_TIMEOUT_MS (8,000 ms, unchanged), overall scan
+// deadline 20 s wall time. Floor = slot_start - 15 min (clock skew);
+// the floor is a time, never a post count, and it self-adjusts if
+// KV_TTL_SLOT_S ever changes.
+const SWEEP_FEED_PAGE_SIZE = 100;      // Graph /posts edge max limit
+const SWEEP_FEED_MAX_PAGES = 3;        // 300 posts max per snapshot
+const SWEEP_FEED_DEADLINE_MS = 20_000; // overall scan deadline, wall time
+const SWEEP_FEED_SKEW_MS = 15 * 60 * 1000;   // floor = slot_start - skew
+const SWEEP_MAX_SLOT_AGE_MS = 46 * 60 * 60 * 1000; // /sweep refuses older slots
+const SWEEP_STALE_SLOT_MS = 72 * 60 * 60 * 1000;   // check: older -> null stale_slot
+const SWEEP_NULL_ESCALATE_AGE_MS = 40 * 60 * 60 * 1000; // null + slot >40 h -> escalate
+const SWEEP_NULL_ESCALATE_COUNT = 3;    // 3 nulls in a row -> escalate
+// Null-streak counter (per page/date/slot — the counter must not merge
+// across pages). The escalation FLAG keeps the comparison's specified
+// shape `sweep_hold_escalated:{date}:{slot}` (page inside the value);
+// two pages escalating the same date+slot overwrite each other, which
+// the flag reader tolerates (it reports the stored page).
+const sweepFeedNullKey = (page, date, slot) => `sweep_feed_nulls:${page}:${date}:${slot}`;
+const sweepHoldEscalatedKey = (date, slot) => `sweep_hold_escalated:${date}:${slot}`;
+
 const slotKey = (page, date, slot) => `slot:${page}:${date}:${slot}`;
 const seenKey = (date) => `kahwa:seen:${date}`;
 
@@ -9859,37 +9885,220 @@ async function hermosoDryRunProbe(env, page) {
 // holds the story_hash + story_title; the Page feed holds the post
 // messages (the title is embedded in every Worker-built message).
 // A match means the post DID publish (via a scheduler leg that never
-// marked KV) — the sweep must NOT re-create it. A feed-fetch
-// failure FAILS OPEN (recovery proceeds; the Worker's claim/seen
-// dedup still protects against a Worker double-post). The needle is
+// marked KV) — the sweep must NOT re-create it. The needle is
 // the first 80 characters of the title (distinctive, robust to
 // message truncation).
-// Tri-state (w56-F01): true = confirmed on the Page, false =
-// confirmed missing, null = could not verify (no token, short
-// needle, Graph error, network/timeout, unparsable JSON). Callers
-// must NEVER treat null as a miss — a failed check authorises
-// nothing (a Graph blip used to downgrade a live post and re-fire it).
-async function pageFeedHasStory(env, category, storyTitle) {
+// Tri-state (w56-F01, extended by W3-F07): true = confirmed on the
+// Page, false = confirmed missing, null = could not verify (no token,
+// short needle, Graph error, network/timeout, unparsable JSON, OR an
+// uncovered scan). Callers must NEVER treat null as a miss — a failed
+// check authorises nothing (a Graph blip used to downgrade a live
+// post and re-fire it).
+// W3-F07 coverage rule: `false` ONLY when the scan provably covered
+// the story's horizon — the oldest `created_time` seen is at or older
+// than the floor (`slot_start - 15 min`), or the feed cursors ran out
+// (`exhausted`: Graph returned everything it has). Anything else that
+// finds no match is `null`: page budget (3 pages) or the 20 s deadline
+// used up before the floor, a Graph error on any page, a repeating
+// cursor, a non-monotonic `created_time` sequence (a pinned old post
+// sitting first, then newer posts, must not fake coverage), or no
+// usable timestamp at all once the budget is gone. `since` is sent so
+// Graph sends fewer pages, but coverage is judged ONLY from the
+// `created_time` values actually returned — never from `since` alone.
+// A match on any page is `true` even if a later page fails.
+function feedFloorMs(slotStartMs) { return slotStartMs - SWEEP_FEED_SKEW_MS; }
+
+function parseCreatedMs(value) {
+  if (typeof value !== "string" || !value) return null;
+  const t = Date.parse(value);
+  return Number.isFinite(t) ? t : null;
+}
+
+// One feed snapshot per sweep run per page (GPT's shape, unanimous):
+// in memory only, never KV. `ensureCoverage(snapshot, floorMs)`
+// deepens it progressively from `paging.next` only when a later
+// slot's floor is older; twelve slots on one page cost 1–3 Graph
+// GETs total, never one fetch per slot. Each slot's coverage is
+// judged on its own floor.
+function newFeedSnapshot(env, category, sinceMs, opts = {}) {
+  const meta = CATEGORY_META[category];
+  return {
+    category,
+    pageId: env[meta.pageIdVar] || null,
+    token: env[meta.tokenVar] || null,
+    fbVersion: env.FB_API_VERSION || "v26.0",
+    sinceMs: (typeof sinceMs === "number" && Number.isFinite(sinceMs)) ? sinceMs : null,
+    pageSize: opts.pageSize || SWEEP_FEED_PAGE_SIZE,
+    maxPages: opts.maxPages || SWEEP_FEED_MAX_PAGES,
+    deadlineMs: opts.deadlineMs || SWEEP_FEED_DEADLINE_MS,
+    items: [],            // every post seen, in feed order (hash index)
+    seenIds: new Set(),   // dedup by post id across pages
+    oldestCreatedMs: null, // MINIMUM created_time across everything seen
+    hasTimestamp: false,
+    exhausted: false,     // no paging.next left: Graph gave us everything
+    nextUrl: null,
+    pagesFetched: 0,
+    fetches: 0,           // fetch attempts incl. failed ones
+    error: null,          // 'graph_error' | 'cursor_loop' | 'budget'
+    seenUrls: new Set(),  // request URLs already fetched (repeat = loop)
+    prevCreatedMs: null,  // previous timestamped item, in feed order
+    nonMonotonic: false,  // a later item is NEWER than an earlier one
+    startedAtMs: Date.now(),
+  };
+}
+
+// Deepen `snapshot` until its oldest seen post is at or older than
+// `floorMs`, the cursors run out, the page cap / deadline is hit, or
+// a page fails. `opts.stopOnMatch(item)` may stop the scan early once
+// a match is on hand (a match needs no deeper coverage). Returns the
+// snapshot; callers judge match first, then error, then coverage.
+async function ensureCoverage(snapshot, floorMs, opts = {}) {
+  const stopOnMatch = typeof opts.stopOnMatch === "function" ? opts.stopOnMatch : null;
+  if (!snapshot.pageId || !snapshot.token) { if (!snapshot.error) snapshot.error = "graph_error"; return snapshot; }
+  if (snapshot.error) return snapshot; // a broken cursor stays broken
+  while (snapshot.pagesFetched < snapshot.maxPages) {
+    if (snapshot.exhausted) break;
+    if (snapshot.oldestCreatedMs !== null && snapshot.oldestCreatedMs <= floorMs) break;
+    if (Date.now() - snapshot.startedAtMs > snapshot.deadlineMs) { if (!snapshot.error) snapshot.error = "budget"; break; }
+    let url;
+    if (snapshot.pagesFetched === 0) {
+      const since = snapshot.sinceMs !== null ? `&since=${Math.floor(snapshot.sinceMs / 1000)}` : "";
+      url = `https://graph.facebook.com/${snapshot.fbVersion}/${snapshot.pageId}/posts?fields=id,created_time,message&limit=${snapshot.pageSize}${since}&access_token=${encodeURIComponent(snapshot.token)}`;
+    } else {
+      url = snapshot.nextUrl;
+      if (!url) { snapshot.exhausted = true; break; }
+    }
+    if (snapshot.seenUrls.has(url)) { snapshot.error = "cursor_loop"; break; }
+    snapshot.seenUrls.add(url);
+    let res;
+    try {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
+      try {
+        res = await fetch(url, { signal: ctrl.signal });
+      } finally {
+        clearTimeout(timer);
+      }
+    } catch { snapshot.error = "graph_error"; break; }
+    snapshot.fetches++;
+    if (!res.ok) { snapshot.error = "graph_error"; break; }
+    const j = await res.json().catch(() => null);
+    if (!j || !Array.isArray(j.data)) { snapshot.error = "graph_error"; break; }
+    snapshot.pagesFetched++;
+    let newItems = 0;
+    let matched = false;
+    for (const p of j.data) {
+      if (p && typeof p.id === "string" && p.id) {
+        if (snapshot.seenIds.has(p.id)) continue; // repeated page: skip
+        snapshot.seenIds.add(p.id);
+      }
+      newItems++;
+      snapshot.items.push(p);
+      const ts = p ? parseCreatedMs(p.created_time) : null;
+      if (ts !== null) {
+        snapshot.hasTimestamp = true;
+        // Feed order is newest-first: a later item NEWER than an
+        // earlier one means the sequence is out of order (pinned old
+        // post first, cursor glitch) — the minimum must not be trusted.
+        if (snapshot.prevCreatedMs !== null && ts > snapshot.prevCreatedMs) snapshot.nonMonotonic = true;
+        snapshot.prevCreatedMs = ts;
+        if (snapshot.oldestCreatedMs === null || ts < snapshot.oldestCreatedMs) snapshot.oldestCreatedMs = ts;
+      }
+      if (stopOnMatch && !matched && stopOnMatch(p)) matched = true;
+    }
+    // A page that contributes zero NEW items yet offers another page
+    // is a cursor going in circles, not progress.
+    const next = j?.paging?.next;
+    if (newItems === 0 && typeof next === "string" && next) { snapshot.error = "cursor_loop"; break; }
+    if (typeof next === "string" && next) {
+      if (snapshot.seenUrls.has(next)) { snapshot.error = "cursor_loop"; break; }
+      snapshot.nextUrl = next;
+    } else {
+      snapshot.exhausted = true;
+    }
+    if (matched) break;
+  }
+  return snapshot;
+}
+
+// Rich feed check (W3-F07). Returns
+// { result, reason, method, pagesFetched, fetches, postsScanned,
+//   oldestScannedMs, oldestScannedIso, floorMs, floorIso,
+//   coverageProven, elapsedMs, snapshot }.
+// Reasons (§4.4): feed_hit | feed_miss_id_hit | feed_miss_covered |
+// feed_miss_exhausted | unknown_budget | unknown_graph_error |
+// unknown_no_timestamp | unknown_cursor_loop | stale_slot |
+// unknown_no_target. `feed_miss_id_hit` is defined for the
+// snapshot-first order (id check rescuing a hash miss); under the
+// adopted id-first order a true id check returns `feed_hit` before
+// any scan, so the code keeps the reason for a future order change.
+// `opts`: { floorMs, slotStartMs, snapshot, nowMs, pageSize,
+// maxPages, deadlineMs }. The floor defaults to slot_start - 15 min,
+// else now - 48 h. A snapshot created with a NEWER `since` than this
+// slot's floor cannot see older posts, so it is replaced by a fresh
+// one seeded at this floor (correctness over sharing).
+async function checkFeedForStory(env, category, storyTitle, opts = {}) {
+  const startedAt = Date.now();
+  const nowMs = opts.nowMs || Date.now();
+  const slotStartMs = (typeof opts.slotStartMs === "number" && Number.isFinite(opts.slotStartMs)) ? opts.slotStartMs : null;
+  const base = (extra) => ({
+    result: null, reason: "unknown_no_target", method: "feed-scan",
+    pagesFetched: 0, fetches: 0, postsScanned: 0,
+    oldestScannedMs: null, oldestScannedIso: null,
+    floorMs: null, floorIso: null, coverageProven: false,
+    elapsedMs: Date.now() - startedAt, snapshot: null, ...extra,
+  });
+  // Stale guard (GPT, §4.3): unreachable in normal operation given the
+  // 48 h TTL; catches a caller-supplied odd ?date= or clock corruption.
+  if (slotStartMs !== null && nowMs - slotStartMs > SWEEP_STALE_SLOT_MS) {
+    return base({ reason: "stale_slot" });
+  }
+  const needle = typeof storyTitle === "string" ? storyTitle.slice(0, 80) : "";
+  if (needle.length < 10) return base({ reason: "unknown_no_target" });
   const meta = CATEGORY_META[category];
   const pageId = env[meta.pageIdVar];
   const token = env[meta.tokenVar];
-  if (!pageId || !token || !storyTitle) return null;
-  const needle = String(storyTitle).slice(0, 80);
-  if (needle.length < 10) return null;
-  try {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
-    try {
-      const res = await fetch(`https://graph.facebook.com/${env.FB_API_VERSION || "v26.0"}/${pageId}/posts?fields=message&limit=25&access_token=${encodeURIComponent(token)}`, { signal: ctrl.signal });
-      if (!res.ok) return null;
-      const j = await res.json().catch(() => null);
-      if (!j) return null;
-      const posts = j?.data || [];
-      return posts.some((p) => typeof p.message === "string" && p.message.includes(needle));
-    } finally {
-      clearTimeout(timer);
-    }
-  } catch { return null; }
+  if (!pageId || !token) return base({ reason: "unknown_graph_error" });
+  const floorMs = (typeof opts.floorMs === "number" && Number.isFinite(opts.floorMs))
+    ? opts.floorMs
+    : (slotStartMs !== null ? feedFloorMs(slotStartMs) : nowMs - KV_TTL_SLOT_S * 1000);
+  let snapshot = opts.snapshot || null;
+  if (snapshot && snapshot.sinceMs !== null && snapshot.sinceMs > floorMs) snapshot = null; // since too new: re-seed
+  if (!snapshot) snapshot = newFeedSnapshot(env, category, floorMs, { pageSize: opts.pageSize, maxPages: opts.maxPages, deadlineMs: opts.deadlineMs });
+  const isMatch = (p) => typeof p?.message === "string" && p.message.includes(needle);
+  await ensureCoverage(snapshot, floorMs, { stopOnMatch: isMatch });
+  const oldestIso = snapshot.oldestCreatedMs !== null ? new Date(snapshot.oldestCreatedMs).toISOString() : null;
+  const summary = {
+    pagesFetched: snapshot.pagesFetched, fetches: snapshot.fetches,
+    postsScanned: snapshot.items.length,
+    oldestScannedMs: snapshot.oldestCreatedMs, oldestScannedIso: oldestIso,
+    floorMs, floorIso: new Date(floorMs).toISOString(),
+    elapsedMs: Date.now() - startedAt, snapshot,
+  };
+  // A match on any page is true even if a later page failed.
+  if (snapshot.items.some(isMatch)) return base({ ...summary, result: true, reason: "feed_hit", coverageProven: true });
+  if (snapshot.error === "graph_error") return base({ ...summary, reason: "unknown_graph_error" });
+  if (snapshot.error === "cursor_loop") return base({ ...summary, reason: "unknown_cursor_loop" });
+  // Coverage: cursors ran out (whole feed seen) or the minimum
+  // created_time reached the floor — the minimum only counts when
+  // the sequence stayed monotonic (a pinned old post first must not
+  // fake coverage; exhaustion still proves it — everything was seen).
+  if (snapshot.exhausted) return base({ ...summary, result: false, reason: "feed_miss_exhausted", coverageProven: true });
+  if (snapshot.oldestCreatedMs !== null && snapshot.oldestCreatedMs <= floorMs) {
+    if (snapshot.nonMonotonic) return base({ ...summary, reason: "unknown_cursor_loop" });
+    return base({ ...summary, result: false, reason: "feed_miss_covered", coverageProven: true });
+  }
+  if (snapshot.error === "budget") return base({ ...summary, reason: "unknown_budget" });
+  if (!snapshot.hasTimestamp) return base({ ...summary, reason: "unknown_no_timestamp" });
+  return base({ ...summary, reason: "unknown_budget" });
+}
+
+async function pageFeedHasStory(env, category, storyTitle, opts = {}) {
+  // Tri-state wrapper kept for the existing callers/tests: same
+  // coverage rule, boolean|null only. The rich result (reason, pages,
+  // coverage proof) lives in checkFeedForStory.
+  const r = await checkFeedForStory(env, category, storyTitle, opts);
+  return r.result;
 }
 
 // F3 (2026-11-21): confirm a Graph-API post id really exists on
@@ -9921,7 +10130,7 @@ async function verifyFbPostId(env, category, postId) {
 // already exports them and a duplicate export would be a SyntaxError.)
 // checkKillSwitches is exported for test-w6w40-kill-switches-fail-closed.mjs
 // (same test-surface precedent, no runtime behaviour).
-export { verifyFbPostId, pageFeedHasStory, sweepRecover, checkKillSwitches };
+export { verifyFbPostId, pageFeedHasStory, checkFeedForStory, newFeedSnapshot, ensureCoverage, sweepFeedNullKey, sweepHoldEscalatedKey, sweepRecover, checkKillSwitches };
 
 // ------------------------------------------------------------------
 // Shared publish core — used by BOTH the slot path (runSlot) and the
@@ -12077,6 +12286,71 @@ async function reFireCircleCI(env, date, slot, page) {
   }
 }
 
+function slotStartMsSafe(date, slot) {
+  try {
+    const ms = slotStartUtcMs(date, slot);
+    return Number.isFinite(ms) ? ms : null;
+  } catch { return null; }
+}
+
+// W3-F07 null escalation: count consecutive unverifiable feed checks
+// for one slot in KV (TTL = the slot record's remaining TTL, so the
+// streak dies with the record). After 3 nulls in a row, or once the
+// slot is >40 h old, log `sweep_feed_check_unresolved` and write the
+// `sweep_hold_escalated:{date}:{slot}` KV flag (same TTL) so the hold
+// is visible in the sweep response. Never turns null into false;
+// never re-creates automatically from a held state. Returns true
+// when this null escalated.
+async function noteFeedCheckNull(env, date, slot, page, slotStartMs, check, nowMs, recordUpdatedUtc) {
+  const remainingTtlS = Math.max(60, Math.min(KV_TTL_SLOT_S,
+    KV_TTL_SLOT_S - Math.floor((nowMs - (recordUpdatedUtc || nowMs)) / 1000)));
+  let n = 1;
+  try {
+    const prev = await env.KAHWA_STATE.get(sweepFeedNullKey(page, date, slot), "json").catch(() => null);
+    n = (prev && typeof prev.n === "number" ? prev.n : 0) + 1;
+  } catch { n = 1; }
+  const ageMs = slotStartMs !== null ? nowMs - slotStartMs : 0;
+  if (n >= SWEEP_NULL_ESCALATE_COUNT || ageMs > SWEEP_NULL_ESCALATE_AGE_MS) {
+    log("sweep_feed_check_unresolved", {
+      date, slot, page, reason: check.reason, nullsInRow: n,
+      slotAgeH: +(ageMs / 3600000).toFixed(1),
+      floor: check.floorIso || null, pagesScanned: check.pagesFetched || 0,
+      oldestScanned: check.oldestScannedIso || null,
+    });
+    try {
+      await env.KAHWA_STATE.put(sweepHoldEscalatedKey(date, slot),
+        JSON.stringify({ date, slot, page, reason: check.reason, at: nowMs, nullsInRow: n }),
+        { expirationTtl: remainingTtlS });
+    } catch { /* flag write is observability, never blocks the hold */ }
+    try { await env.KAHWA_STATE.delete(sweepFeedNullKey(page, date, slot)).catch(() => {}); } catch { /* best effort */ }
+    return true;
+  }
+  try {
+    await env.KAHWA_STATE.put(sweepFeedNullKey(page, date, slot),
+      JSON.stringify({ n, at: nowMs }), { expirationTtl: remainingTtlS });
+  } catch { /* counter write is best effort; the hold itself stands */ }
+  return false;
+}
+
+// W3-F07 shared verification step (sweepRecover + plan mode): the
+// post-id check first (only its `true` is decisive), then the
+// coverage-proof feed scan. Pure: no KV writes. `snapshot` is the
+// caller's per-page shared snapshot (or null for a fresh one).
+async function verifySlotStory(env, date, page, slot, state, snapshot, nowMs) {
+  const slotStartMs = slotStartMsSafe(date, slot);
+  const noTarget = (reason) => ({ result: null, reason, method: "feed-scan", pagesFetched: 0, fetches: 0, postsScanned: 0, oldestScannedMs: null, oldestScannedIso: null, floorMs: slotStartMs !== null ? feedFloorMs(slotStartMs) : null, floorIso: slotStartMs !== null ? new Date(feedFloorMs(slotStartMs)).toISOString() : null, coverageProven: false, elapsedMs: 0, slotStartMs });
+  if (slotStartMs === null) return noTarget("unknown_no_target");
+  if (nowMs - slotStartMs > SWEEP_STALE_SLOT_MS) return noTarget("stale_slot");
+  const category = pageToCategory(page);
+  if (state.post_id && await verifyFbPostId(env, category, state.post_id)) {
+    return { ...noTarget("feed_hit"), result: true, reason: "feed_hit", method: "post-id", coverageProven: true };
+  }
+  const r = await checkFeedForStory(env, category, state.headline || state.story_title, {
+    slotStartMs, floorMs: feedFloorMs(slotStartMs), nowMs, snapshot,
+  });
+  return { ...r, slotStartMs };
+}
+
 async function sweepRecover(env, date, jobs) {
   // Runs AFTER the /sweep response (ctx.waitUntil): CircleCI re-fire
   // first, Worker text backup only if the re-fire fails. Never both
@@ -12087,6 +12361,28 @@ async function sweepRecover(env, date, jobs) {
   // Haya skip here, so a missed Haya slot was unrecoverable even
   // after the flag flipped to "true" — Haya 1-2, 2026-11-14.)
   // jobs are {page, slot} pairs (page = GLUE name).
+  // W3-F07: one shared feed snapshot per page for this sweep run,
+  // seeded at the EARLIEST floor among the run's jobs for that page
+  // (slot_start - 15 min skew), so twelve slots cost 1–3 Graph GETs
+  // total. The snapshot is in memory only, never KV.
+  const nowMs = Date.now();
+  const snapshots = new Map();
+  function snapshotFor(page, fallbackFloorMs) {
+    let s = snapshots.get(page);
+    if (!s) {
+      let earliest = null;
+      for (const j of jobs) {
+        if (j.page !== page) continue;
+        const ss = slotStartMsSafe(date, j.slot);
+        if (ss === null) continue;
+        const f = feedFloorMs(ss);
+        if (earliest === null || f < earliest) earliest = f;
+      }
+      s = newFeedSnapshot(env, pageToCategory(page), earliest ?? fallbackFloorMs);
+      snapshots.set(page, s);
+    }
+    return s;
+  }
   for (const { page, slot } of jobs) {
     // Story-hash check FIRST: if the post is already on the Page
     // (published by a scheduler leg that never marked KV), mark the
@@ -12111,22 +12407,36 @@ async function sweepRecover(env, date, jobs) {
     // sweep re-posted. Legacy records without a headline fall back to
     // the title (same behaviour as before for those).
     if (state?.story_hash && (state?.headline || state?.story_title)) {
-      const category = pageToCategory(page);
-      const feedCheck = await pageFeedHasStory(env, category, state.headline || state.story_title);
-      if (feedCheck === null) {
+      const slotStartMs = slotStartMsSafe(date, slot);
+      // W3-F07 check order: (1) a real Facebook object id is checked
+      // FIRST via verifyFbPostId — only its `true` is decisive, a
+      // `false` falls through to the feed scan (never read as
+      // "missing"); (2) the time-bounded paginated feed scan with a
+      // coverage proof. No usable slot start -> null unknown_no_target.
+      const floorMs = slotStartMs !== null ? feedFloorMs(slotStartMs) : null;
+      const check = await verifySlotStory(env, date, page, slot, state,
+        floorMs !== null ? snapshotFor(page, floorMs) : null, nowMs);
+      if (check.result === null) {
         // w56-F01: the feed check could not verify — hold the slot
         // (no downgrade, no re-fire). Treating an unverifiable check
         // as "confirmed missing" re-posts a story that is already live.
-        log("sweep_feed_check_unknown", { date, slot, page });
+        // W3-F07: count the null streak / age-escalate the hold.
+        log("sweep_feed_check_unknown", { date, slot, page, reason: check.reason, pagesFetched: check.pagesFetched || 0 });
+        await noteFeedCheckNull(env, date, slot, page, slotStartMs, check, nowMs, state.updated_utc);
         continue;
       }
-      if (feedCheck) {
+      if (check.result) {
         // F3: the post IS on the Page — the record is now verified, so
         // a later sweep trusts it and never re-checks this slot.
         await env.KAHWA_STATE.put(slotKey(page, date, slot), JSON.stringify({ ...state, status: "done", leg: "sweep-verified", verified: "fb-id", updated_utc: Date.now() }), { expirationTtl: KV_TTL_SLOT_S }).catch(() => {});
-        log("sweep_found_on_page", { date, slot, page });
+        log("sweep_found_on_page", { date, slot, page, reason: check.reason, method: check.method || "feed-scan" });
+        try { await env.KAHWA_STATE.delete(sweepFeedNullKey(page, date, slot)).catch(() => {}); } catch { /* best effort */ }
         continue;
       }
+      // W3-F07: confirmed missing (coverage proven) — the null streak
+      // is over; fall through to the downgrade / re-fire below.
+      log("sweep_feed_check_miss", { date, slot, page, reason: check.reason, pagesFetched: check.pagesFetched || 0 });
+      try { await env.KAHWA_STATE.delete(sweepFeedNullKey(page, date, slot)).catch(() => {}); } catch { /* best effort */ }
     }
     // F3 (2026-11-21): a "done"-but-unverified record must not block the
     // backup — runSlot refuses to re-run a "done" slot ("already done").
@@ -16204,6 +16514,51 @@ export default {
       return Response.json({ slot: p.slot, date: p.date, page: p.page, status: state.status, leg: state.leg || null, post_id: state.post_id || null, story_hash: state.story_hash || null, updated_utc: state.updated_utc || null });
     }
 
+    // --- GET /debug/feed-has-story: read-only W3-F07 probe ---
+    // Calls the same feed check the sweep uses, with a caller-supplied
+    // needle (title text, `title=` or its `hash=` alias) and floor —
+    // no KV writes, no re-runs, no publishing. Same glue auth as
+    // /sweep. `page` is a glue name (news|sports|haya) or a Facebook
+    // page id. `floor` is ISO or unix seconds/ms (default now - 48 h).
+    // `pageSize`/`maxPages` override the budgets, clamped to the caps.
+    if (request.method === "GET" && url.pathname === "/debug/feed-has-story") {
+      const auth = glueAuth(request, env);
+      if (!auth.ok) return Response.json({ ok: false, error: auth.error }, { status: auth.status });
+      const pageParam = (url.searchParams.get("page") || "").toLowerCase();
+      let page = PAGES.includes(pageParam) ? pageParam : null;
+      if (!page && pageParam) {
+        for (const p of PAGES) {
+          const meta = CATEGORY_META[pageToCategory(p)];
+          if (env[meta.pageIdVar] && String(env[meta.pageIdVar]) === pageParam) { page = p; break; }
+        }
+      }
+      if (!page) return Response.json({ ok: false, error: "page must be news|sports|haya or a Facebook page id" }, { status: 400 });
+      const needle = url.searchParams.get("title") || url.searchParams.get("hash") || "";
+      if (needle.length < 10) return Response.json({ ok: false, error: "title (or hash) must be at least 10 characters" }, { status: 400 });
+      const floorParam = url.searchParams.get("floor") || "";
+      let floorMs = null;
+      if (floorParam) {
+        const parsed = Date.parse(floorParam);
+        if (Number.isFinite(parsed)) floorMs = parsed;
+        else if (/^\d+$/.test(floorParam)) floorMs = Number(floorParam) < 1e12 ? Number(floorParam) * 1000 : Number(floorParam);
+        if (floorMs === null || !Number.isFinite(floorMs)) return Response.json({ ok: false, error: "floor must be ISO or a unix timestamp" }, { status: 400 });
+      }
+      const pageSize = Math.max(1, Math.min(SWEEP_FEED_PAGE_SIZE, strictIntegerParam(url.searchParams.get("pageSize")) || SWEEP_FEED_PAGE_SIZE));
+      const maxPages = Math.max(1, Math.min(SWEEP_FEED_MAX_PAGES, strictIntegerParam(url.searchParams.get("maxPages")) || SWEEP_FEED_MAX_PAGES));
+      const slotStartParam = url.searchParams.get("slotStart") || "";
+      let slotStartMs = null;
+      if (slotStartParam) {
+        const parsed = Date.parse(slotStartParam);
+        slotStartMs = Number.isFinite(parsed) ? parsed : null;
+      }
+      const check = await checkFeedForStory(env, pageToCategory(page), needle, {
+        floorMs: floorMs ?? (slotStartMs !== null ? feedFloorMs(slotStartMs) : undefined),
+        slotStartMs, pageSize, maxPages,
+      });
+      const { snapshot, ...rest } = check;
+      return Response.json({ ok: true, page, ...rest });
+    }
+
     // --- GET /sweep: retry + reconciliation pass (GLUE.md §3.1) ---
     if (request.method === "GET" && url.pathname === "/sweep") {
       const auth = glueAuth(request, env);
@@ -16223,9 +16578,17 @@ export default {
         ),
       );
       const readErrors = states.filter((e) => e.readError).map(({ page, slot }) => ({ page, slot }));
+      // W3-F07 (required): refuse slots whose start is more than 46 h
+      // ago (TTL minus a margin). Verified real: an expired record
+      // reads as null and otherwise passes every exclusion below, so a
+      // caller-supplied ?date= three days back would re-run the whole
+      // day with no feed check at all — a worse duplicate risk than
+      // W3-F07 itself. Refused slots are reported, never recovered.
+      const ageRefused = [];
       const toRecover = states
-        .filter(({ s, slot, readError }) => {
+        .filter(({ s, slot, page, readError }) => {
           if (readError) return false;
+          if (now - slotStartUtcMs(date, slot) > SWEEP_MAX_SLOT_AGE_MS) { ageRefused.push({ page, slot }); return false; }
           // F3 (2026-11-21): a "done" slot is trusted only when the post
           // was VERIFIED on Facebook (verified:"fb-id"). A queued /
           // legacy "done" (scheduler-leg acceptance, never confirmed)
@@ -16253,8 +16616,66 @@ export default {
       // Recovery runs after the response (5-second rule); outcomes
       // land in KV and are visible via /health. "still_missed" here
       // = slots still missed at response time.
+      // W3-F07: escalated holds from earlier runs are surfaced so an
+      // operator can see them without reading KV (a flag from THIS run
+      // cannot appear here — recovery runs after the response).
+      const escalated = (await Promise.all(toRecover.map(async ({ page, slot }) => {
+        try {
+          const v = await env.KAHWA_STATE.get(sweepHoldEscalatedKey(date, slot), "json");
+          return v ? { page, slot, reason: v.reason || null } : null;
+        } catch { return null; }
+      }))).filter(Boolean);
+      // W3-F07 read-only plan mode: same selection (incl. the 46 h
+      // guard) and the full verification path, but NO KV writes, NO
+      // slot re-runs, NO publishing. Per-slot JSON incl. coverage
+      // proof, so a live probe can be checked without risking a
+      // duplicate post. Same glue auth as /sweep.
+      if (url.searchParams.get("plan") === "1") {
+        const planSnapshots = new Map();
+        const planSnapshotFor = (page) => {
+          let s = planSnapshots.get(page);
+          if (!s) {
+            let earliest = null;
+            for (const { page: p, slot } of toRecover) {
+              if (p !== page) continue;
+              const ss = slotStartMsSafe(date, slot);
+              if (ss === null) continue;
+              const f = feedFloorMs(ss);
+              if (earliest === null || f < earliest) earliest = f;
+            }
+            s = newFeedSnapshot(env, pageToCategory(page), earliest ?? (now - KV_TTL_SLOT_S * 1000));
+            planSnapshots.set(page, s);
+          }
+          return s;
+        };
+        const stateByKey = new Map(states.map((e) => [`${e.page}:${e.slot}`, e.s]));
+        const planSlots = [];
+        for (const { page, slot } of toRecover) {
+          const st = stateByKey.get(`${page}:${slot}`);
+          const startedAt = Date.now();
+          if (!st || !st.story_hash || !(st.headline || st.story_title)) {
+            planSlots.push({ page, slot, leg: st?.leg || null, recordIdShape: st?.post_id ? "present" : "none", decision: "unverifiable", method: "none", pagesFetched: 0, postsScanned: 0, oldestScannedIso: null, floorIso: null, coverageProven: false, reason: "unknown_no_target", elapsedMs: Date.now() - startedAt, escalated: escalated.some((e) => e.page === page && e.slot === slot) });
+            continue;
+          }
+          const check = await verifySlotStory(env, date, page, slot, st, planSnapshotFor(page), now);
+          planSlots.push({
+            page, slot, leg: st.leg || null, recordIdShape: st.post_id ? "present" : "none",
+            decision: check.result === true ? "verified-done" : (check.result === false ? "confirmed-missing" : "held-unknown"),
+            method: check.method || "feed-scan",
+            pagesFetched: check.pagesFetched || 0, postsScanned: check.postsScanned || 0,
+            oldestScannedIso: check.oldestScannedIso || null, floorIso: check.floorIso || null,
+            coverageProven: !!check.coverageProven, reason: check.reason,
+            elapsedMs: Date.now() - startedAt,
+            escalated: escalated.some((e) => e.page === page && e.slot === slot),
+          });
+        }
+        for (const { page, slot } of ageRefused) {
+          planSlots.push({ page, slot, leg: null, recordIdShape: "none", decision: "age-refused", method: "none", pagesFetched: 0, postsScanned: 0, oldestScannedIso: null, floorIso: null, coverageProven: false, reason: "slot_too_old", elapsedMs: 0, escalated: false });
+        }
+        return Response.json({ date, plan: true, checked: PAGES.length * SLOT_COUNT, recovery_started: 0, still_missed: toRecover, read_errors: readErrors, age_refused: ageRefused, escalated, slots: planSlots });
+      }
       if (toRecover.length > 0) ctx.waitUntil(sweepRecover(env, date, toRecover));
-      return Response.json({ date, checked: PAGES.length * SLOT_COUNT, recovery_started: toRecover.length, still_missed: toRecover, read_errors: readErrors });
+      return Response.json({ date, checked: PAGES.length * SLOT_COUNT, recovery_started: toRecover.length, still_missed: toRecover, read_errors: readErrors, age_refused: ageRefused, escalated });
     }
 
     // --- POST /burst: capacity leg (GLUE.md §3.1) ---
