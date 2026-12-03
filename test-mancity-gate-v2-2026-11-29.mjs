@@ -139,6 +139,11 @@ const MONTH_OK =
 const FORM_BAD =
   "أزمات مانشستر سيتي مع إنزو ماريسكا\n\n" +
   "حقق فريق مانشستر سيتي فوزاً واحداً فقط في سبع مباريات.";
+// Same false form claim in a multi-clause body (test 10b): the strip
+// succeeds, so the post ships without the form clause.
+const FORM_BAD_MULTI =
+  "أزمات مانشستر سيتي مع إنزو ماريسكا\n\n" +
+  "حقق فريق مانشستر سيتي فوزاً واحداً فقط في سبع مباريات. قدم الفريق أداء قويا في المباراة.";
 // Corrected form, window-free: the true counts (2W/2D/3L) with no
 // restated window number — the source never states "7", and
 // checkSlotFacts grounds every number > 2 in the source.
@@ -296,11 +301,28 @@ async function runLadder(drafts, item, opts = {}) {
 }
 
 // ---------- (10) form mismatch retry -> accept ----------
+// W5-F6 Phase 1: a GENERIC form claim never produces facts, so there
+// is no retry draft to correct with. FORM_BAD is a single-clause
+// body, so the strip is impossible too (the body would empty) — the
+// slot grades C, re-picks, and with a single-item feed there is no
+// further candidate. The false form claim never ships, and no LLM
+// call is spent on a retry that could not be grounded.
 {
   const { r, calls } = await runLadder([FORM_BAD, FORM_OK], CITY_LIV);
-  check("10 form retry repairs the claim: post ships", r.ok === true, JSON.stringify(r));
-  check("10 corrected draft drops the false count", r.ok === true && (r.message || "").includes("انتصارين وتعادلين وثلاث هزائم") && !(r.message || "").includes("فوزاً واحداً"), JSON.stringify(r && r.message));
-  check("10 exactly two calls", calls === 2, `calls=${calls}`);
+  check("10 generic single-clause form claim ships nothing", r.ok === false && r.reason === "no-further-candidate", JSON.stringify(r));
+  check("10 no post text on a dropped slot", !r.message, JSON.stringify(r && r.message));
+  check("10 no retry without facts (calls stay 1)", calls === 1, `calls=${calls}`);
+}
+
+// ---------- (10b) generic form clause strips, post ships stripped ----------
+// The same false form claim in a multi-clause body: the strip
+// succeeds, the ladder re-runs the gates on the stripped text, and
+// the post ships WITHOUT the form clause — no retry, no re-pick.
+{
+  const { r, calls } = await runLadder([FORM_BAD_MULTI], CITY_LIV);
+  check("10b strippable generic form claim ships stripped", r.ok === true, JSON.stringify(r));
+  check("10b stripped post drops the false count, keeps the clean sentence", r.ok === true && (r.message || "").includes("قدم الفريق أداء قويا") && !(r.message || "").includes("فوزاً واحداً"), JSON.stringify(r && r.message));
+  check("10b no retry when the strip succeeds (calls stay 1)", calls === 1, `calls=${calls}`);
 }
 
 // ---------- (11) unparsed retry -> accept ----------
