@@ -91,6 +91,12 @@ const okText = (t) => ({ choices: [{ message: { content: t } }] });
 // ---------- W1-F4: callWorkersAI daily-exhaustion classification ----------
 globalThis.LLM_TIMEOUT_MS = 8000;
 globalThis.nextMidnightUtcMs = loadFn(src, "nextMidnightUtcMs");
+globalThis.nextMidnightPacificMs = loadFn(src, "nextMidnightPacificMs");
+// W1-F7: the daily resetAt in callWorkersAI is now clamp-routed.
+globalThis.LLM_BREAKER_OPEN_MS = 15 * 60 * 1000;
+globalThis.LLM_BREAKER_HONOUR_MAX_MS = 60 * 60 * 1000;
+globalThis.LLM_BREAKER_MAX_OPEN_MS = 24 * 60 * 60 * 1000;
+globalThis.clampBreakerOpen = loadFn(src, "clampBreakerOpen");
 globalThis.cleanText = loadFn(src, "cleanText");
 globalThis.stripTags = loadFn(src, "stripTags");
 globalThis.decodeEntities = loadFn(src, "decodeEntities");

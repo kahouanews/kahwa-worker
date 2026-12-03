@@ -50,8 +50,17 @@ for (const path of process.argv.slice(2).length ? process.argv.slice(2) : ["work
   globalThis.LLM_SYSTEM_PROMPT = "system prompt";
   globalThis.log = () => {};
   globalThis.writerUserMessage = () => "TITLE";
-  globalThis.nextMidnightUtcMs = () => 777;
+  globalThis.nextMidnightUtcMs = () => Date.now() + 3600000; // future midnight stub (W1-F7: the clamp floors a past boundary to now+15m, so a fixed 777 no longer survives)
   globalThis.nextMidnightPacificMs = () => 0;
+  // W1-F1/W1-F7 (3 Dec 2026): callOpenAIChat/callWorkersAI now route
+  // resetAt through the shared clamp, and callOpenAIChat parses
+  // Retry-After to ms. The clamp's consts + helpers are globals here.
+  globalThis.LLM_BREAKER_OPEN_MS = 15 * 60 * 1000;
+  globalThis.LLM_BREAKER_HONOUR_MAX_MS = 60 * 60 * 1000;
+  globalThis.LLM_BREAKER_MAX_OPEN_MS = 24 * 60 * 60 * 1000;
+  globalThis.LLM_BREAKER_READ_SKEW_MS = 5 * 60 * 1000;
+  globalThis.clampBreakerOpen = loadFn(src, "clampBreakerOpen");
+  globalThis.parseRetryAfterInfo = loadFn(src, "parseRetryAfterInfo");
   globalThis.foreignScriptLetters = loadFn(src, "foreignScriptLetters");
   globalThis.validLlmText = loadFn(src, "validLlmText");
   globalThis.workersAIText = loadFn(src, "workersAIText");
@@ -102,7 +111,7 @@ for (const path of process.argv.slice(2).length ? process.argv.slice(2) : ["work
     const env = { AI: { run: async () => { calls++; throw new Error("error 3036 account limited"); } } };
     const res = await callWorkersAI(env, "m1", item, ["m2"], null, noBanned);
     check("W4 daily exhaustion still breaks the loop (unchanged)",
-      res.dailyExhausted === true && res.status === 429 && res.resetAt === 777 && calls === 1,
+      res.dailyExhausted === true && res.status === 429 && res.resetAt > Date.now() && calls === 1,
       `calls=${calls} res=${JSON.stringify(res)}`);
   }
   {
@@ -142,7 +151,7 @@ for (const path of process.argv.slice(2).length ? process.argv.slice(2) : ["work
   {
     const res = await callOpenAIChain({}, leg("m1", ["m2"]), item, null, noBanned);
     check("C1 daily 429 on model 1 + 404 on model 2 returns the daily result (was: status 404, signal lost)",
-      res.ok === false && res.status === 429 && res.dailyExhausted === true && res.resetAt === 777,
+      res.ok === false && res.status === 429 && res.dailyExhausted === true && res.resetAt > Date.now(),
       JSON.stringify(res));
   }
   globalThis.fetch = mkFetch((m) => (m === "m1" ? resp404() : respOk()));

@@ -51,6 +51,18 @@ const FILLER_DRAFT =
   "مانشستر سيتي يفوز على ليفربول\n\n" +
   "في هذا الخبر نقدم لكم تفاصيل المباراة التي فاز فيها مانشستر سيتي على ليفربول بثلاثة أهداف دون رد في أنفيلد، وسيطر فيها الضيوف على مجريات اللعب منذ البداية وحتى النهاية.";
 
+// Grade C via body-short (body < 40 chars): fails diagnoseSlotLlm
+// with reason "body-short" and is NEVER repaired (Grade C -> re-pick),
+// so one pick costs exactly one Gemini call. Used by check 2: under
+// the W1-F1 §4.4 cap (3 Gemini calls per slot invocation) the old
+// 3-pick x (main + repair) scenario needs 6 calls, so the 3rd pick
+// produced no draft and the tail read "unparseable". With one call
+// per pick the slot fits the cap (3 calls) and the last pick's real
+// reason still has to survive to the tail.
+const SHORT_DRAFT =
+  "مانشستر سيتي يفوز على ليفربول\n\n" +
+  "فاز مانشستر سيتي 3-0.";
+
 function makeKv(entries = {}) {
   const store = new Map(Object.entries(entries));
   return {
@@ -124,11 +136,13 @@ async function runLadder(drafts, items) {
 }
 
 // ---------- 2. All picks exhausted carries the last pick's reason ----------
+// (Grade C body-short: one Gemini call per pick, 3 picks = the W1-F1
+// 3-call cap exactly, so every pick still gets its draft.)
 {
   const items = [cityLiv("city-liv-1"), cityLiv("city-liv-2"), cityLiv("city-liv-3")];
-  const r = await runLadder([FILLER_DRAFT, FILLER_DRAFT, FILLER_DRAFT], items);
-  check("w37-F03: last pick reason 'body-filler' survives the tail (was 'arabic gate')",
-    r.ok === false && r.reason === "body-filler", JSON.stringify(r && r.reason));
+  const r = await runLadder([SHORT_DRAFT, SHORT_DRAFT, SHORT_DRAFT], items);
+  check("w37-F03: last pick reason 'body-short' survives the tail (was 'arabic gate')",
+    r.ok === false && r.reason === "body-short", JSON.stringify(r && r.reason));
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);
