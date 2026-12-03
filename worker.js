@@ -10855,7 +10855,19 @@ async function sweepRecover(env, date, jobs) {
     // (published by a scheduler leg that never marked KV), mark the
     // slot done and re-create NOTHING — already-queued or
     // already-published posts are NEVER moved (double-post risk).
-    const state = await readSlotState(env, page, date, slot);
+    // Wave 6 W4-F6 (3 Dec 2026): the lenient reader turned a KV blip
+    // into "no record", so the sweep re-fired CircleCI for a slot that
+    // may already be done/claimed. readSlotStateStrict is the fail-closed
+    // variant this function is named for in its comment (w76-F01) — a
+    // rejected read holds this job (no feed check, no downgrade, no
+    // re-fire), and the loop moves on to the next job.
+    let state;
+    try {
+      state = await readSlotStateStrict(env, page, date, slot);
+    } catch {
+      log("sweep_slot_state_unknown", { date, slot, page });
+      continue;
+    }
     // F3 (2026-11-21): match the stored Arabic HEADLINE (the message's
     // first line), not the English source title — an Arabic post never
     // contains the English title, so the old check always missed and the
@@ -11658,7 +11670,17 @@ function storyEventMatches(identity, title, events, nowMs = Date.now(), ownHash 
   if (!t && !identity) return false;
   return (events || []).some((ev) => {
     if (!isLiveStoryEvent(ev, nowMs)) return false;
-    if (ownHash && ev.hash && ev.hash === ownHash) return false;
+    // Wave 6 W4-F4 (3 Dec 2026): the ownHash exemption exists for the
+    // breaking path's own 5-min claim (claimBreakingEvent ->
+    // claimStoryEvent, then postPickedItem with the same hash — claims
+    // carry claimed:true). A COMPLETED record is never the caller's own
+    // hold (the slot path never writes a claim), so exempt claims only:
+    // otherwise a breaking post that landed inside the slot's LLM window
+    // exempts itself from the slot's post-time backstop and the duplicate
+    // ships. (recordStoryEvent converts a claim into a completed record
+    // by replacing it, dropping claimed/until — so the post-landing
+    // moment is exactly when the old exemption misfired.)
+    if (ownHash && ev.claimed && ev.hash && ev.hash === ownHash) return false;
     if (identity && ev.identity && identity === ev.identity) return true;
     if (t && ev.title && tokenOverlap(t, ev.title) >= BREAKING_EVENT_SIM_THRESHOLD) return true;
     return false;
