@@ -118,7 +118,9 @@ const N1_B = "انضم المهاجم النرويجي يورغن ستراند �
   }
   check("stripResultClaims headline claim -> null", stripResultClaims("فاز سيتي على ليفربول 3-0", "نص عادي.", ["فاز سيتي على ليفربول 3-0"]) === null);
   const s = stripResultClaims("عنوان عادي", "فاز مانشستر سيتي على ليفربول 3-0، ونص آخر يبقى.", ["فاز مانشستر سيتي على ليفربول 3-0"]);
-  check("stripResultClaims removes the bad body clause", !!s && s.body === "ونص آخر يبقى", JSON.stringify(s));
+  // Wave 6 W5-F5: the surviving clause keeps its own terminator — the old
+  // expectation ("ونص آخر يبقى", period flattened away) pinned the bug.
+  check("stripResultClaims removes the bad body clause", !!s && s.body === "ونص آخر يبقى.", JSON.stringify(s));
 }
 
 // ---------- 1. the exact Man City caption (Opus 1 / T1) ----------
