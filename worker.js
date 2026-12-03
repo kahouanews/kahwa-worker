@@ -622,6 +622,31 @@ async function savePostedMatches(env, page, arr) {
 // bytes is the only CPU-charged part.
 // ------------------------------------------------------------------
 
+// Reads at most maxBytes from an already-fetched response body via the
+// stream reader, then cancels. Shared by fetchCappedText and the FotMob
+// news fetch (which goes through fotmobFetch for its x-mas header).
+async function readCappedText(res, maxBytes) {
+  const reader = res.body.getReader();
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (total + value.byteLength > maxBytes) {
+      chunks.push(value.subarray(0, maxBytes - total));
+      total = maxBytes;
+      await reader.cancel().catch(() => {});
+      break;
+    }
+    chunks.push(value);
+    total += value.byteLength;
+  }
+  const buf = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) { buf.set(c, off); off += c.byteLength; }
+  return new TextDecoder().decode(buf);
+}
+
 async function fetchCappedText(url, maxBytes, timeoutMs) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
@@ -634,25 +659,7 @@ async function fetchCappedText(url, maxBytes, timeoutMs) {
       },
     });
     if (!res.ok || !res.body) return null;
-    const reader = res.body.getReader();
-    const chunks = [];
-    let total = 0;
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (total + value.byteLength > maxBytes) {
-        chunks.push(value.subarray(0, maxBytes - total));
-        total = maxBytes;
-        await reader.cancel().catch(() => {});
-        break;
-      }
-      chunks.push(value);
-      total += value.byteLength;
-    }
-    const buf = new Uint8Array(total);
-    let off = 0;
-    for (const c of chunks) { buf.set(c, off); off += c.byteLength; }
-    return new TextDecoder().decode(buf);
+    return await readCappedText(res, maxBytes);
   } catch {
     return null; // timeout / network error / abort — caller treats as "no feed"
   } finally {
@@ -11678,7 +11685,13 @@ function buildBreakingMessage(category, body, sourceName) {
 // RSS item shape pickBreakingItem expects. link = the FotMob news page.
 async function fetchFotMobNews(league) {
   const url = `https://www.fotmob.com/api/data/tlnews?id=${league.id}&type=league&startIndex=0`;
-  const text = await fetchCappedText(url, MAX_FEED_BYTES, FETCH_TIMEOUT_MS);
+  // FotMob API: same x-mas-signed fetch as fmFetchJson (via fotmobFetch),
+  // keeping this caller's own User-Agent / Accept (not FMUA).
+  let text = null;
+  try {
+    const res = await fotmobFetch(url, { headers: { "User-Agent": "KahwaWorker/1.0 (text-only backup)", Accept: "application/rss+xml, application/atom+xml, application/xml, text/xml, application/json;q=0.9" } }, fetchWithTimeout);
+    if (res && res.ok && res.body) text = await readCappedText(res, MAX_FEED_BYTES);
+  } catch { text = null; }
   if (!text) return [];
   try {
     const j = JSON.parse(text);
@@ -11722,10 +11735,176 @@ async function fetchFotMobNews(league) {
 // ------------------------------------------------------------------
 const FMUA = { headers: { "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36", "accept": "application/json" } };
 
+// ------------------------------------------------------------------
+// FotMob x-mas header (2026-12-03, FotMob 401 fix).
+// FotMob /api/data/* returns 401 (x-mas-rejected: missing, 0 bytes) to
+// any request without an `x-mas` header. The header is computed per
+// request — a static header object CANNOT carry it (code = now):
+//   body = {"url": <RELATIVE path+query>, "code": <epoch ms>,
+//           "foo": <client version>, "buildTime": <build ms, string>}
+//   signature = UPPERCASE_HEX(MD5(JSON.stringify(body) + SALT))
+//   x-mas = base64(UTF-8(JSON.stringify({"body": body, "signature": signature})))
+// JSON with no spaces, keys in order url, code, foo, buildTime (body),
+// body, signature (outer). The server binds the signature to the URL
+// (a body naming another date gets 401 url-mismatch), so the wrapper
+// always signs the exact relative path+query being requested.
+// Recovered from FotMob's own shipped _app chunk (module 45535);
+// proven live 3 Dec 2026 (day feed + matchDetails return 200 with it).
+// WebCrypto has NO MD5, so a compact pure-JS MD5 is shipped inline;
+// `btoa` is available in Workers.
+// The three constants are PUBLIC values from FotMob's shipped JS —
+// they ROT on FotMob's next redeploy. On 401 build-too-old /
+// bad-signature the wrapper re-derives them from the live _app chunk
+// (homepage -> _app-*.js -> regex) and retries once, mirroring the
+// site's own page-reload behaviour. On 401 code-expired it retries
+// once with the clock skew from the response Date header, adopted
+// only when the drift vs the current skew exceeds 1 h (also mirroring
+// the site's own client). Any other 401 gets no retry.
+// ------------------------------------------------------------------
+const FOTMOB_XMAS_FOO_DEFAULT = "production:2e6209295465638759b4e7bdbf103653b78d919c";
+const FOTMOB_XMAS_BUILD_TIME_DEFAULT = "1796219728594";
+const FOTMOB_XMAS_SALT_DEFAULT = "7904890c1fc8d1be61e1f96b5de3c1c1516c8195448754e907086f5d4b5e10f4";
+let fotmobXmasConsts = { foo: FOTMOB_XMAS_FOO_DEFAULT, buildTime: FOTMOB_XMAS_BUILD_TIME_DEFAULT, salt: FOTMOB_XMAS_SALT_DEFAULT };
+let fotmobXmasSkewMs = 0; // server-client clock-skew offset (ms), normally 0
+function fotmobXmasConstsNow() { return { ...fotmobXmasConsts }; }
+// Test-only reset: restore the shipped constants and zero skew.
+function fotmobResetXmasState() {
+  fotmobXmasConsts = { foo: FOTMOB_XMAS_FOO_DEFAULT, buildTime: FOTMOB_XMAS_BUILD_TIME_DEFAULT, salt: FOTMOB_XMAS_SALT_DEFAULT };
+  fotmobXmasSkewMs = 0;
+}
+// Pure-JS MD5 (RFC 1321), lowercase hex. Input is UTF-8 encoded, so
+// non-ASCII URLs hash exactly like the site's TextEncoder-based code.
+function fotmobMd5Hex(input) {
+  const bytes = new TextEncoder().encode(input);
+  const bitLen = bytes.length * 8;
+  const padded = new Uint8Array(Math.ceil((bytes.length + 9) / 64) * 64);
+  padded.set(bytes);
+  padded[bytes.length] = 0x80;
+  const dv = new DataView(padded.buffer);
+  dv.setUint32(padded.length - 8, bitLen >>> 0, true);
+  dv.setUint32(padded.length - 4, Math.floor(bitLen / 0x100000000), true);
+  const K = [
+    0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+    0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+    0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+    0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+    0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+    0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+    0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+    0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
+  ];
+  const S = [
+    7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+    5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+    4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+    6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+  ];
+  const rotl = (x, c) => (x << c) | (x >>> (32 - c));
+  let a0 = 0x67452301, b0 = 0xefcdab89, c0 = 0x98badcfe, d0 = 0x10325476;
+  for (let off = 0; off < padded.length; off += 64) {
+    const M = new Array(16);
+    for (let i = 0; i < 16; i++) M[i] = dv.getUint32(off + i * 4, true);
+    let a = a0, b = b0, c = c0, d = d0;
+    for (let i = 0; i < 64; i++) {
+      let f, g;
+      if (i < 16) { f = (b & c) | (~b & d); g = i; }
+      else if (i < 32) { f = (d & b) | (~d & c); g = (5 * i + 1) % 16; }
+      else if (i < 48) { f = b ^ c ^ d; g = (3 * i + 5) % 16; }
+      else { f = c ^ (b | ~d); g = (7 * i) % 16; }
+      const tmp = d; d = c; c = b;
+      b = (b + rotl((a + f + K[i] + M[g]) | 0, S[i])) | 0;
+      a = tmp;
+    }
+    a0 = (a0 + a) | 0; b0 = (b0 + b) | 0; c0 = (c0 + c) | 0; d0 = (d0 + d) | 0;
+  }
+  const wordHex = (n) => [n & 0xff, (n >>> 8) & 0xff, (n >>> 16) & 0xff, (n >>> 24) & 0xff]
+    .map((x) => x.toString(16).padStart(2, "0")).join("");
+  return wordHex(a0) + wordHex(b0) + wordHex(c0) + wordHex(d0);
+}
+// Relative path+query of a FotMob URL — the exact string the signature
+// is bound to. Absolute fotmob.com URLs are reduced to path+query;
+// already-relative strings pass through unchanged.
+function fotmobRelUrl(url) {
+  try {
+    const u = new URL(url);
+    if (u.hostname === "www.fotmob.com") return u.pathname + u.search;
+    return url;
+  } catch {
+    return url;
+  }
+}
+// Build one x-mas header value for a relative URL. nowMs is injectable
+// for tests (defaults to Date.now()); the live clock-skew offset applies.
+function fotmobXmas(relUrl, nowMs = Date.now()) {
+  const body = { url: relUrl, code: nowMs + fotmobXmasSkewMs, foo: fotmobXmasConsts.foo, buildTime: fotmobXmasConsts.buildTime };
+  const sig = fotmobMd5Hex(JSON.stringify(body) + fotmobXmasConsts.salt).toUpperCase();
+  const payload = JSON.stringify({ body, signature: sig });
+  return btoa(Array.from(new TextEncoder().encode(payload), (c) => String.fromCharCode(c)).join(""));
+}
+// Re-derive foo / buildTime / SALT from the live _app chunk:
+// homepage -> _app-*.js URL -> fetch it -> regex the three constants
+// (each occurs exactly once in the bundle; verified against the
+// 3 Dec 2026 saved bundle). Returns the new constants, or null when
+// any step fails (callers then keep the old constants, no retry).
+async function fotmobRederiveConstants(fetchFn = fetch) {
+  try {
+    const home = await fetchFn("https://www.fotmob.com/", { headers: { "user-agent": FMUA.headers["user-agent"], "accept": "text/html" } });
+    if (!home || !home.ok) return null;
+    const html = await home.text();
+    const m = html.match(/src="(https:[^"]*_app-[0-9a-f]+\.js)"/) || html.match(/(https:\/\/static\.fotmob\.com\/[^"'\s]*_app-[0-9a-f]+\.js)/);
+    if (!m) return null;
+    const appRes = await fetchFn(m[1], { headers: { "user-agent": FMUA.headers["user-agent"] } });
+    if (!appRes || !appRes.ok) return null;
+    const js = await appRes.text();
+    const foo = js.match(/foo:"(production:[0-9a-f]+)"/)?.[1];
+    const buildTime = js.match(/buildTime:"([0-9]+)"/)?.[1];
+    const salt = js.match(/\$\{JSON\.stringify\(n\)\}([0-9a-f]{64})/)?.[1];
+    if (!foo || !buildTime || !salt) return null;
+    fotmobXmasConsts = { foo, buildTime, salt };
+    return { ...fotmobXmasConsts };
+  } catch {
+    return null;
+  }
+}
+// FotMob fetch wrapper — EVERY FotMob /api/data/* fetch goes through
+// here. Adds a freshly computed x-mas header per request (code = now)
+// on top of the caller's headers (UA / Accept untouched), then retries
+// ONCE on the two recoverable 401s, mirroring FotMob's own client:
+//  - code-expired: adopt the response Date-header skew only when the
+//    drift vs the current skew exceeds 1 h, then retry once. (When the
+//    drift is <= 1 h the client does NOT retry — the retry would carry
+//    the same header — so neither do we.)
+//  - build-too-old / bad-signature: re-derive the constants from the
+//    live _app chunk, then retry once (only when re-derivation worked).
+// Any other 401 (missing / malformed / url-mismatch) gets no retry.
+// fetchFn defaults to global fetch; callers pass fetchWithTimeout for
+// the standard 8 s timeout. Transport errors propagate to the caller.
+async function fotmobFetch(url, init = {}, fetchFn = fetch) {
+  const rel = fotmobRelUrl(url);
+  const headersFor = () => ({ ...(init.headers || {}), "x-mas": fotmobXmas(rel) });
+  let res = await fetchFn(url, { ...init, headers: headersFor() });
+  if (res && res.status === 401) {
+    const reason = res.headers?.get?.("x-mas-rejected");
+    if (reason === "code-expired") {
+      const serverMs = Date.parse(res.headers?.get?.("date") || "");
+      const skew = Number.isNaN(serverMs) ? null : serverMs - Date.now();
+      if (skew !== null && Math.abs(skew - fotmobXmasSkewMs) > 3600000) {
+        fotmobXmasSkewMs = skew;
+        res = await fetchFn(url, { ...init, headers: headersFor() });
+      }
+    } else if (reason === "build-too-old" || reason === "bad-signature") {
+      if (await fotmobRederiveConstants(fetchFn)) {
+        res = await fetchFn(url, { ...init, headers: headersFor() });
+      }
+    }
+  }
+  return res;
+}
+
 // --- FotMob fetch layer (per-invocation cache; never from this VM) ---
 async function fmFetchJson(url) {
   try {
-    const r = await fetchWithTimeout(url, FMUA);
+    const r = await fotmobFetch(url, FMUA, fetchWithTimeout);
     if (!r || !r.ok) return null;
     return await r.json();
   } catch { return null; }
@@ -12202,8 +12381,9 @@ async function crosscheckBreakingScorers(env, body, picked, base) {
 // verifying score/fixture claims against FotMob live data, reusing
 // the PR #71 breaking machinery (fmDayBundle / fmDetails /
 // fmFindMatchEntry / arToLatinTeamMap). No new endpoints, no new
-// secrets, no ESPN helper (none exists in this file — grep espn: zero
-// hits; FotMob only).
+// secrets. ESPN helpers DO exist in this file now (espnFetchJson /
+// espnSchedule / espnTeamSchedules, Man City gate) — ESPN first there,
+// FotMob fallback; this gate itself stays FotMob-only.
 // Doctrine (same as breaking): fetch failure -> FAIL OPEN (never block
 // publishing on a dead fetch); live data reachable but the pairing is
 // absent or the score is contradicted -> Grade C fail (re-pick / skip,
@@ -14507,3 +14687,7 @@ export { dedupCandidatePool, dedupKeyFor, normDedupUrl, normDedupTitle };
 // Round-3 w08 (1 Dec 2026): test-only export for the w53-F03 desk-post
 // regression test. No runtime behaviour.
 export { runDeskPost };
+
+// FotMob x-mas header (2026-12-03): test-only named exports for
+// test-fotmob-xmas-2026-12-03.mjs. No runtime behaviour.
+export { fotmobMd5Hex, fotmobXmas, fotmobRelUrl, fotmobFetch, fotmobRederiveConstants, fotmobXmasConstsNow, fotmobResetXmasState, fmFetchJson, fetchFotMobNews, readCappedText, fetchCappedText };
