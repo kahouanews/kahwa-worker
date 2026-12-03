@@ -10700,12 +10700,18 @@ async function sweepRecover(env, date, jobs) {
     // the re-fire / backup then re-runs the slot. Verified ("fb-id")
     // records never reach here: the sweep never selects them.
     if (state?.status === "done" && state?.verified !== "fb-id") {
-      // w56-F02: advance `attempts` so the "failed twice" guard in
-      // runSlot budgets the sweep's own decision, and log a failed
+      // Wave 6 W4-F1: the old code advanced `attempts` here so the
+      // "failed twice" guard in runSlot would "budget the sweep's own
+      // decision" (w56-F02) — but advancing 1 -> 2 consumed the ENTIRE
+      // budget, so the guard refused the very backup the downgrade
+      // exists to enable and the slot's story was lost for the day.
+      // The downgrade is not a posting attempt, so it must not consume
+      // the attempt budget: attempts stay as recorded (a failed backup
+      // then consumes the budget via runSlot's own +1). Log a failed
       // downgrade write instead of swallowing it (a lost write leaves
       // the record "done", runSlot refuses it, and the slot is
       // silently abandoned with no trace).
-      await env.KAHWA_STATE.put(slotKey(page, date, slot), JSON.stringify({ ...state, status: "failed", reason: "unverified", attempts: (state?.attempts || 0) + 1, updated_utc: Date.now() }), { expirationTtl: KV_TTL_SLOT_S }).catch((e) => log("sweep_downgrade_write_fail", { date, slot, page, error: String((e && e.message) || e || "unknown").slice(0, 120) }));
+      await env.KAHWA_STATE.put(slotKey(page, date, slot), JSON.stringify({ ...state, status: "failed", reason: "unverified", attempts: (state?.attempts || 0), updated_utc: Date.now() }), { expirationTtl: KV_TTL_SLOT_S }).catch((e) => log("sweep_downgrade_write_fail", { date, slot, page, error: String((e && e.message) || e || "unknown").slice(0, 120) }));
       log("sweep_unverified_downgrade", { date, slot, page, postId: state.post_id || null });
     }
     // Worker-only extra slots (9-12) have no CircleCI slot: re-firing
