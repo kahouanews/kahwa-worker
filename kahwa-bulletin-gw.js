@@ -266,6 +266,18 @@ async function chain(env, list, text, image, video, fbType) {
 const PLAN_KIND = { night: "ft", morning: "news", fixtures: "ko" }; // central story plan priorities (1 results, 2 big news, 3 pre-match)
 async function storyFor(env, key, b) {
   const media = b.story_video || b.cover; if (!media) return { skipped: "no story media" };
+  // K1-F05 (2026-12-03): validate story media the same Cloudinary way
+  // postItem validates main media (:319). Before this, story_video/cover
+  // reached zernioPost/bufferPost unvalidated and were handed to the
+  // provider APIs as fetch targets. (No worker-egress SSRF: the story
+  // chain is zernio+buffer only and neither fetches the URL — only
+  // woopPost fetches, and it never runs for stories — but an unvalidated
+  // URL must not be handed to any provider.) Both fields are checked:
+  // the video fallback in storyRun also uses b.cover, so validating only
+  // `media` would let a bad cover through. Checked before any claim or
+  // quota reserve, so invalid media consumes neither.
+  const CLOUDINARY_RE = /^https:\/\/res\.cloudinary\.com\//;
+  if ((b.story_video && !CLOUDINARY_RE.test(b.story_video)) || (b.cover && !CLOUDINARY_RE.test(b.cover))) return { skipped: "story media must be a Cloudinary https url" };
   if (await env.KV.get("story:" + key)) return { dup: true };
   const sc = await claim(env, "story:" + key, 72 * 3600); // atomic: one story per item, whatever runs in parallel
   if (!sc.ok) return { dup: true, via: sc.v };

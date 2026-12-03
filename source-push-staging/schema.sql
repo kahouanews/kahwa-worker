@@ -37,7 +37,9 @@ CREATE TABLE IF NOT EXISTS inbox (
 );
 
 -- /healthz reports database_ready only when BOTH rows below exist
--- (worker.mjs: SELECT COUNT(*) ... WHERE (trust='verified' AND cap=1000)
--- OR (trust='unverified' AND cap=100) must return 2).
+-- (worker.mjs runs two SELECT 1 probes: one for (trust='verified',
+-- cap=1000), one for (trust='unverified', cap=100); both must find
+-- a row. K1-F12, 2026-12-03: the old comment claimed a single
+-- SELECT COUNT(*) that must return 2 — that query does not exist.)
 INSERT OR IGNORE INTO capacity(trust, cap) VALUES('verified', 1000);
 INSERT OR IGNORE INTO capacity(trust, cap) VALUES('unverified', 100);
