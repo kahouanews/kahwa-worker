@@ -8,7 +8,7 @@
 // (Arabic LLM text). Run: node test-match-dup-2026-11-23.mjs
 import {
   extractMatchKey, extractMatchTeams, isMatchStory,
-  loadPostedMatches, savePostedMatches,
+  loadPostedMatches, savePostedMatches, resetPostedMatchesRegistryState,
   normArKey, stripArTeamPrefix, arTeamTokens,
 } from "./worker.js";
 
@@ -96,23 +96,40 @@ const store = {};
 const fakeEnv = { KAHWA_STATE: { get: async (k) => (k in store ? store[k] : null), put: async (k, v) => { store[k] = v; } } };
 const now = Date.now();
 const r0 = await loadPostedMatches(fakeEnv, "sports");
-check("Registry starts empty", Array.isArray(r0) && r0.length === 0);
+check("Registry starts empty", r0.state === "empty" && r0.entries.length === 0, JSON.stringify(r0));
 await savePostedMatches(fakeEnv, "sports", [{ m: b1, ts: now }]);
 const r1 = await loadPostedMatches(fakeEnv, "sports");
-check("Saved pair loads back", r1.length === 1 && r1[0].m === b1, JSON.stringify(r1));
+check("Saved pair loads back", r1.state === "ok" && r1.entries.length === 1 && r1.entries[0].m === b1, JSON.stringify(r1));
 await savePostedMatches(fakeEnv, "sports", [{ m: b1, ts: now }, { m: c1, ts: now }, { m: "old|pair", ts: now - 73 * 3600 * 1000 }]);
 const r2 = await loadPostedMatches(fakeEnv, "sports");
-check("Both pairs load back", r2.length === 2 && r2.some((e) => e.m === b1) && r2.some((e) => e.m === c1), JSON.stringify(r2));
+check("Both pairs load back", r2.state === "ok" && r2.entries.length === 2 && r2.entries.some((e) => e.m === b1) && r2.entries.some((e) => e.m === c1), JSON.stringify(r2));
 check("Entry older than 72 h is pruned on load (raw KV write, bypassing save)",
-  await (async () => { store["kahwa:matches:sports"] = JSON.stringify([{ m: "old|pair", ts: now - 73 * 3600 * 1000 }, { m: b1, ts: now }]); return (await loadPostedMatches(fakeEnv, "sports")).length === 1; })());
+  await (async () => { store["kahwa:matches:sports"] = JSON.stringify([{ m: "old|pair", ts: now - 73 * 3600 * 1000 }, { m: b1, ts: now }]); return (await loadPostedMatches(fakeEnv, "sports")).entries.length === 1; })());
 check("Entry inside 72 h survives (71 h old)",
-  await (async () => { await savePostedMatches(fakeEnv, "sports", [{ m: "fresh|pair", ts: now - 71 * 3600 * 1000 }]); return (await loadPostedMatches(fakeEnv, "sports")).some((e) => e.m === "fresh|pair"); })());
+  await (async () => { await savePostedMatches(fakeEnv, "sports", [{ m: "fresh|pair", ts: now - 71 * 3600 * 1000 }]); return (await loadPostedMatches(fakeEnv, "sports")).entries.some((e) => e.m === "fresh|pair"); })());
 check("Registry key is per page (sports vs haya isolated) — merge semantics: a save keeps the still-valid b1, fresh ts wins",
-  await (async () => { await savePostedMatches(fakeEnv, "haya", [{ m: b1, ts: now }]); const s = await loadPostedMatches(fakeEnv, "sports"); const h = await loadPostedMatches(fakeEnv, "haya"); return s.length === 2 && s.some((e) => e.m === b1) && s.some((e) => e.m === "fresh|pair") && h.length === 1 && h[0].m === b1; })());
+  await (async () => { await savePostedMatches(fakeEnv, "haya", [{ m: b1, ts: now }]); const s = await loadPostedMatches(fakeEnv, "sports"); const h = await loadPostedMatches(fakeEnv, "haya"); return s.entries.length === 2 && s.entries.some((e) => e.m === b1) && s.entries.some((e) => e.m === "fresh|pair") && h.entries.length === 1 && h.entries[0].m === b1; })());
 check("Merge keeps one entry per pair, fresh ts wins",
-  await (async () => { await savePostedMatches(fakeEnv, "sports", [{ m: b1, ts: now - 3600 * 1000 }]); const s = await loadPostedMatches(fakeEnv, "sports"); const b = s.filter((e) => e.m === b1); return b.length === 1 && b[0].ts === now && s.some((e) => e.m === "fresh|pair"); })());
-check("Corrupt registry JSON fails open (empty, no throw)",
-  await (async () => { store["kahwa:matches:sports"] = "{not json"; return (await loadPostedMatches(fakeEnv, "sports")).length === 0; })());
+  await (async () => { await savePostedMatches(fakeEnv, "sports", [{ m: b1, ts: now - 3600 * 1000 }]); const s = await loadPostedMatches(fakeEnv, "sports"); const b = s.entries.filter((e) => e.m === b1); return b.length === 1 && b[0].ts === now && s.entries.some((e) => e.m === "fresh|pair"); })());
+// W4-F5 (wave 6, 2026-12-03): the old "corrupt JSON fails open"
+// check asserted the bug itself — a corrupt value read as an empty
+// registry, which savePostedMatches then wrote back. The contract is
+// now fail-closed: state corrupt, the verbatim bytes preserved in KV
+// and copied to the quarantine side key, never rewritten with [].
+check("Corrupt registry JSON fails CLOSED (state corrupt, value preserved, quarantined)",
+  await (async () => {
+    resetPostedMatchesRegistryState();
+    store["kahwa:matches:sports"] = "{not json";
+    const r = await loadPostedMatches(fakeEnv, "sports");
+    return r.state === "corrupt" && r.meta.reason === "corrupt_json"
+      && store["kahwa:matches:sports"] === "{not json"
+      && store["kahwa:matches:sports:quarantine"] === "{not json";
+  })());
+check("Corrupt registry is NOT rewritten with [] by a save",
+  await (async () => {
+    await savePostedMatches(fakeEnv, "sports", [{ m: b1, ts: now }]);
+    return store["kahwa:matches:sports"] === "{not json";
+  })());
 
 // ---------- (7) extractMatchTeams shape (raw extractor: no story gate —
 // the gate lives in extractMatchKey; a transfer story names two teams

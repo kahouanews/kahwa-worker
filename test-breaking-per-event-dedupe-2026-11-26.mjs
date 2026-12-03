@@ -71,7 +71,7 @@ check("title overlap EN vs EN-rewording is below 0.7 (old dedupe missed it too)"
   const env = fakeEnv();
   env.store.set("kahwa:matches:sports", JSON.stringify([{ m: arKey, ts: NOW }]));
   const posted = await loadPostedMatches(env, "sports");
-  const keys = new Set(posted.map((e) => e.m));
+  const keys = new Set(posted.entries.map((e) => e.m));
   check("seeded registry contains the EN title's key (pick would skip it)", keys.has(enKey));
   check("seeded registry contains the EN-rewording's key too", keys.has(enKey2));
 }
@@ -80,7 +80,7 @@ check("title overlap EN vs EN-rewording is below 0.7 (old dedupe missed it too)"
   const env = fakeEnv();
   env.store.set("kahwa:matches:sports", JSON.stringify([{ m: arKey, ts: NOW - 4 * 24 * 3600 * 1000 }]));
   const posted = await loadPostedMatches(env, "sports");
-  check("4-day-old pair is pruned from the registry (72 h window)", posted.length === 0, JSON.stringify(posted));
+  check("4-day-old pair is pruned from the registry (72 h window)", posted.entries.length === 0, JSON.stringify(posted.entries));
 }
 // Non-match stories yield no key and pass through untouched.
 check("transfer story (AR) yields no match key", extractMatchKey(TRANSFER_AR, "ar") === null, JSON.stringify(extractMatchKey(TRANSFER_AR, "ar")));

@@ -592,25 +592,170 @@ function extractMatchKey(text, lang) {
   return null;
 }
 
-async function loadPostedMatches(env, page) {
+// W4-F5 (wave 6, 2026-12-03): the match registry is FAIL-CLOSED.
+// loadPostedMatches returns { state, entries, meta } — never a bare
+// list, never a coerced []. The four states (trio §4.1):
+//   ok          — successful read, valid array of {m, ts} entries,
+//                 malformed rows filtered. entries is trusted.
+//   empty       — successful read returning NO record at all
+//                 (raw === null, explicit — not an exception, not an
+//                 empty JSON string). Benign; entries = [].
+//   unavailable — the KV read threw (after one ~250 ms retry), or the
+//                 LKG rule fired. entries is UNKNOWN — treat as
+//                 "everything posted".
+//   corrupt     — the read succeeded but the value is invalid JSON,
+//                 the wrong shape, or malformed rows exceed the
+//                 threshold. entries is UNKNOWN — treat as "everything
+//                 posted". NO retry (deterministic).
+// The header policy at L48 ("If KV is unreachable, FAIL CLOSED") is
+// now true for this registry too: the old code coerced every failure
+// to [] and savePostedMatches then wrote the empty list back, wiping
+// the registry. No auto-repair, no reseed, no rebuild of a corrupt
+// value (trio §4.3): it is quarantined verbatim and held until an
+// operator rewrites a valid list or deletes the key.
+const REGISTRY_RETRY_MS = 250; // one bounded retry on read failure only
+const REGISTRY_BAD_ROWS_MAX = 5; // >5 malformed rows -> whole value corrupt
+const REGISTRY_BAD_ROWS_FRAC = 0.2; // >20% malformed rows -> whole value corrupt
+const postedMatchesQuarantineKey = (page) => postedMatchesKey(page) + ":quarantine";
+// Last-known-good: the last successfully read registry per page, in
+// memory with its read time. A later empty/shrunken read against a
+// young LKG is a stale KV read, not a real empty registry
+// (suspect_empty). Young = at least one entry still inside the 72 h
+// TTL — once the LKG entries themselves expire, an empty read is
+// genuine again and the LKG is replaced.
+// A suspect hold is spent ONCE per LKG baseline (postedMatchesSuspectHeld):
+// the very next read for the page is trusted, whatever it returns —
+// "hold once, re-read next tick". Without this, an operator deleting
+// the key (the sanctioned recovery for a corrupt value) would block
+// match posts until the LKG aged out, up to 72 h.
+// A valid empty array ("[]") is NEVER suspect: the system never writes
+// an empty list (every save carries at least the just-posted pair), so
+// a parseable "[]" can only be deliberate — never a stale artifact.
+// Only a null read (no record) or a shrunken non-empty array can be stale.
+const postedMatchesLKG = new Map(); // page -> { entries, readMs }
+const postedMatchesSuspectHeld = new Set(); // pages whose one suspect hold is spent
+// Verbatim corrupt bytes already copied to the quarantine side key,
+// per page — the copy is written once per distinct corrupt value.
+const postedMatchesQuarantined = new Map(); // page -> bytes
+// Test support only (production never calls it): clear the in-memory
+// LKG + quarantine cache so registry tests are independent.
+function resetPostedMatchesRegistryState() {
+  postedMatchesLKG.clear();
+  postedMatchesQuarantined.clear();
+  postedMatchesSuspectHeld.clear();
+}
+function lkgYoungEntries(page, nowMs) {
+  const lkg = postedMatchesLKG.get(page);
+  if (!lkg) return [];
+  const cutoff = nowMs - KV_TTL_MATCH_S * 1000;
+  return lkg.entries.filter((e) => e && typeof e.m === "string" && typeof e.ts === "number" && e.ts > cutoff);
+}
+async function quarantineCorruptRegistry(env, page, raw, site) {
+  const bytes = String(raw);
+  if (postedMatchesQuarantined.get(page) === bytes) return; // already set aside
+  postedMatchesQuarantined.set(page, bytes);
+  try {
+    await env.KAHWA_STATE.put(postedMatchesQuarantineKey(page), bytes, { expirationTtl: KV_TTL_MATCH_S });
+  } catch (e) {
+    log("registry:quarantine_fail", { site, reason: "kv_err", key: postedMatchesQuarantineKey(page) });
+  }
+}
+async function loadPostedMatches(env, page, site = "pick") {
+  const key = postedMatchesKey(page);
+  const base = { site, key };
   let raw = null;
-  try { raw = await env.KAHWA_STATE.get(postedMatchesKey(page)); } catch { /* KV read failure: fail open, the pick-time check just sees an empty registry */ }
-  let arr = [];
-  try { arr = raw ? JSON.parse(raw) : []; } catch { arr = []; }
+  let readErr = null;
+  try { raw = await env.KAHWA_STATE.get(key); } catch (e) { readErr = e; }
+  if (readErr) {
+    // One bounded retry (~250 ms) on read failure only — transient KV
+    // hiccups are real; unbounded retries would stall the slot loop.
+    await new Promise((r) => setTimeout(r, REGISTRY_RETRY_MS));
+    try { raw = await env.KAHWA_STATE.get(key); readErr = null; } catch (e) { readErr = e; }
+  }
+  if (readErr) {
+    const errText = String(readErr?.name || "") + " " + String(readErr?.message || "");
+    const reason = /timeout|abort/i.test(errText) ? "timeout" : "kv_err";
+    log("registry:load:err", { ...base, reason, retry: 1, entries: "unknown" });
+    return { state: "unavailable", entries: [], meta: { reason, key } };
+  }
+  if (raw === null || raw === undefined) {
+    // Benign ONLY against a cold LKG: a young LKG holding entries
+    // means this read is stale, not empty — hold once, re-read next tick.
+    // The hold is spent once: a second consecutive suspect read is
+    // trusted (the registry was genuinely emptied, e.g. by an operator).
+    const lkg = lkgYoungEntries(page, Date.now());
+    if (lkg.length > 0 && !postedMatchesSuspectHeld.has(page)) {
+      postedMatchesSuspectHeld.add(page);
+      log("registry:load:err", { ...base, reason: "suspect_empty", entries: "unknown", lkg: true, lkgEntries: lkg.length });
+      return { state: "unavailable", entries: [], meta: { reason: "suspect_empty", key, lkg: true, lkgEntries: lkg.length } };
+    }
+    postedMatchesSuspectHeld.delete(page);
+    postedMatchesLKG.set(page, { entries: [], readMs: Date.now() });
+    log("registry:load:absent", { ...base, entries: 0 });
+    return { state: "empty", entries: [], meta: { reason: null, key } };
+  }
+  let parsed;
+  try { parsed = JSON.parse(raw); } catch {
+    await quarantineCorruptRegistry(env, page, raw, site);
+    log("registry:load:corrupt", { ...base, reason: "corrupt_json", entries: "unknown", byteLen: String(raw).length, head: String(raw).slice(0, 200), tail: String(raw).slice(-200) });
+    return { state: "corrupt", entries: [], meta: { reason: "corrupt_json", key, byteLen: String(raw).length } };
+  }
+  if (!Array.isArray(parsed)) {
+    await quarantineCorruptRegistry(env, page, raw, site);
+    log("registry:load:bad_shape", { ...base, reason: "corrupt_shape", entries: "unknown", byteLen: String(raw).length, head: String(raw).slice(0, 200), tail: String(raw).slice(-200) });
+    return { state: "corrupt", entries: [], meta: { reason: "corrupt_shape", key, byteLen: String(raw).length } };
+  }
   const cutoff = Date.now() - KV_TTL_MATCH_S * 1000;
-  return (Array.isArray(arr) ? arr : []).filter((e) => e && typeof e.m === "string" && typeof e.ts === "number" && e.ts > cutoff);
+  const valid = (e) => e && typeof e.m === "string" && typeof e.ts === "number" && e.ts > cutoff;
+  let bad = 0;
+  const entries = [];
+  parsed.forEach((e, i) => {
+    if (valid(e)) { entries.push(e); return; }
+    // Expired rows are pruned silently (old behaviour); only
+    // malformed rows count toward the corrupt threshold.
+    if (e && typeof e.m === "string" && typeof e.ts === "number") return;
+    bad++;
+    log("registry:entry:bad", { ...base, reason: "corrupt_shape", row: i, entries: parsed.length });
+  });
+  if (bad > REGISTRY_BAD_ROWS_MAX || (parsed.length > 0 && bad / parsed.length > REGISTRY_BAD_ROWS_FRAC)) {
+    await quarantineCorruptRegistry(env, page, raw, site);
+    log("registry:load:corrupt", { ...base, reason: "corrupt_shape", entries: "unknown", badRows: bad, rows: parsed.length, byteLen: String(raw).length, head: String(raw).slice(0, 200), tail: String(raw).slice(-200) });
+    return { state: "corrupt", entries: [], meta: { reason: "corrupt_shape", key, badRows: bad, rows: parsed.length, byteLen: String(raw).length } };
+  }
+  // LKG / suspect_empty: a successful read that shrank by more than
+  // half against young LKG entries is a stale read, not a real shrink
+  // — hold once, re-read next tick. The LKG itself is NOT updated on
+  // a suspect read. A valid empty array is exempt: the system never
+  // writes "[]", so it is deliberate (operator/test), never stale.
+  const lkg = lkgYoungEntries(page, Date.now());
+  if (lkg.length > 0 && entries.length > 0 && entries.length < lkg.length / 2) {
+    if (!postedMatchesSuspectHeld.has(page)) {
+      postedMatchesSuspectHeld.add(page);
+      log("registry:load:err", { ...base, reason: "suspect_empty", entries: "unknown", lkg: true, lkgEntries: lkg.length, entriesRead: entries.length });
+      return { state: "unavailable", entries: [], meta: { reason: "suspect_empty", key, lkg: true, lkgEntries: lkg.length } };
+    }
+    // Second consecutive suspect read: the hold was already spent —
+    // trust this re-read (fall through; the LKG updates below).
+  }
+  postedMatchesSuspectHeld.delete(page);
+  postedMatchesLKG.set(page, { entries, readMs: Date.now() });
+  if (Math.random() < 0.1) log("registry:load:ok", { ...base, entries: entries.length });
+  return { state: "ok", entries, meta: { reason: null, key } };
 }
 async function savePostedMatches(env, page, arr) {
   const cutoff = Date.now() - KV_TTL_MATCH_S * 1000;
-  // Re-read and merge before writing: loadPostedMatches fails open to [] on a KV read error, so a caller's load->push->save
-  // used to write back a one-entry array and wipe the registry. A read that fails HERE skips the write instead.
-  let raw;
-  try { raw = await env.KAHWA_STATE.get(postedMatchesKey(page)); } catch (e) { log("posted_matches_save_skip", { page, reason: "kv read failed" }); return; }
-  let cur = [];
-  try { cur = raw ? JSON.parse(raw) : []; } catch { cur = []; }
+  // Re-read and merge before writing. The re-read is the fail-closed
+  // loader now: on a KV read error AND on a corrupt re-read the write
+  // is refused — the old code coerced corrupt JSON to [] here and
+  // wrote it back, wiping the registry (W4-F5 §5 F-2).
+  const reg = await loadPostedMatches(env, page, "post");
+  if (reg.state === "unavailable" || reg.state === "corrupt") {
+    log("registry:write_skipped", { page, site: "post", reason: reg.meta.reason, key: postedMatchesKey(page), entries: "unknown", lkg: reg.meta.lkg || false });
+    return;
+  }
   const valid = (e) => e && typeof e.m === "string" && typeof e.ts === "number" && e.ts > cutoff;
   const merged = new Map();
-  for (const e of [...(Array.isArray(cur) ? cur : []), ...(Array.isArray(arr) ? arr : [])]) if (valid(e)) { const p = merged.get(e.m); if (!p || e.ts > p.ts) merged.set(e.m, e); }
+  for (const e of [...reg.entries, ...(Array.isArray(arr) ? arr : [])]) if (valid(e)) { const p = merged.get(e.m); if (!p || e.ts > p.ts) merged.set(e.m, e); }
   const pruned = [...merged.values()];
   await env.KAHWA_STATE.put(postedMatchesKey(page), JSON.stringify(pruned), { expirationTtl: KV_TTL_MATCH_S }).catch((e) => log("posted_matches_write_fail", { page, reason: String(e?.name || e).slice(0, 80) }));
 }
@@ -6963,10 +7108,10 @@ function resultFactsBlock(facts) {
 // it in its bookkeeping — the helper returns factBad for the
 // caller to log, so it is never double-logged.
 async function runSlotPickChain(env, cur, base, pickNo, text, repaired, matchState) {
-  const { matchKeySet, rejectedMatchKeys } = matchState;
+  const { matchKeySet, rejectedMatchKeys, registryUnknown } = matchState;
   const tag = repaired ? { repaired: true } : {};
   let acceptedMatchKey = null;
-  let rc = null, failedAt = null, matchDup = false, liveReason = "", factBad = null;
+  let rc = null, failedAt = null, matchDup = false, registryBlocked = false, liveReason = "", factBad = null;
   let diag = diagnoseSlotLlm(text, { strictFiller: true });
   if (!diag.ok) failedAt = "diagnose";
   // 2026-11-23 (posts 122113745997518080 + 122113770801518080):
@@ -7081,7 +7226,15 @@ async function runSlotPickChain(env, cur, base, pickNo, text, repaired, matchSta
         // while cur.matchKey — stashed at pick time — was never
         // compared against the registry.
         const knownMk = cur.matchKey || null;
-        if (knownMk && (matchKeySet.has(knownMk) || rejectedMatchKeys.has(knownMk))) {
+        // W4-F5: with an unreadable registry (registryUnknown) EVERY
+        // match-keyed draft is refused — the set is "everything
+        // posted", not "nothing posted". A precautionary block is NOT
+        // a confirmed dup: it sets registryBlocked (the ladder maps
+        // it to match_registry_<state>) and never logs
+        // registry:duplicate_blocked.
+        if (knownMk && (matchKeySet.has(knownMk) || rejectedMatchKeys.has(knownMk) || registryUnknown)) {
+          if (matchKeySet.has(knownMk) || rejectedMatchKeys.has(knownMk)) log("registry:duplicate_blocked", { ...base, site: "post", key: knownMk, known: true, ...tag });
+          else registryBlocked = true;
           log("slot_match_dup", { ...base, pick: pickNo, key: knownMk, known: true, ...tag });
           rejectedMatchKeys.add(knownMk);
           diag = { ...diag, ok: false, reason: "match-dup" };
@@ -7089,7 +7242,9 @@ async function runSlotPickChain(env, cur, base, pickNo, text, repaired, matchSta
           matchDup = true;
         } else if (mk) {
           acceptedMatchKey = mk;
-          if (matchKeySet.has(mk) || rejectedMatchKeys.has(mk)) {
+          if (matchKeySet.has(mk) || rejectedMatchKeys.has(mk) || registryUnknown) {
+            if (matchKeySet.has(mk) || rejectedMatchKeys.has(mk)) log("registry:duplicate_blocked", { ...base, site: "post", key: mk, ...tag });
+            else registryBlocked = true;
             log("slot_match_dup", { ...base, pick: pickNo, key: mk, ...tag });
             rejectedMatchKeys.add(mk);
             acceptedMatchKey = null;
@@ -7102,7 +7257,7 @@ async function runSlotPickChain(env, cur, base, pickNo, text, repaired, matchSta
     }
   }
   if (diag.ok) return { ok: true, headline: diag.headline, body: diag.body, matchKey: acceptedMatchKey, headlineRatio: diag.headlineRatio, bodyRatio: diag.bodyRatio };
-  return { ok: false, reason: diag.reason, rc, failedAt, matchDup, liveReason, factBad, headline: diag.headline, body: diag.body, headlineRatio: diag.headlineRatio, bodyRatio: diag.bodyRatio };
+  return { ok: false, reason: diag.reason, rc, failedAt, matchDup, registryBlocked, liveReason, factBad, headline: diag.headline, body: diag.body, headlineRatio: diag.headlineRatio, bodyRatio: diag.bodyRatio };
 }
 
 // Maps a failed runSlotPickChain result onto the repair leg's
@@ -7149,10 +7304,19 @@ async function slotLadder(env, page, date, picked, seen, base, attempt, extraMat
   // the same match in the same slot must still be blocked). A
   // match-dup is Grade C (re-pick, never repair: the repair prompt
   // preserves the match).
-  const matches = await loadPostedMatches(env, page);
+  // W4-F5: the loader's STATE decides. On unavailable/corrupt the set
+  // below is empty AND registryUnknown is true, so runSlotPickChain
+  // refuses every match-keyed draft (the registry is "everything
+  // posted") while non-match drafts still pass — the ladder never
+  // holds a whole slot for a registry fault.
+  const reg = await loadPostedMatches(env, page, "post");
+  const registryUnknown = reg.state === "unavailable" || reg.state === "corrupt";
+  const registryState = reg.state;
+  const matches = (reg.state === "ok" || reg.state === "empty") ? reg.entries : [];
   const matchKeySet = new Set(matches.map((e) => e.m));
   for (const k of extraMatches) matchKeySet.add(k);
   const rejectedMatchKeys = new Set();
+  const matchState = { matchKeySet, rejectedMatchKeys, registryUnknown, registryState };
   // Audit E6 (27 Nov 2026): the developing-story pool rides along —
   // the initial pick's pool arrives in newerItems, each re-pick
   // refreshes it from its own pickFreshItem call, so the publish-time
@@ -7163,12 +7327,13 @@ async function slotLadder(env, page, date, picked, seen, base, attempt, extraMat
     // returnBest: the ladder grades the best failed draft itself (Grade B
     // -> repair, Grade C -> re-pick) instead of receiving a bare null.
     let llmText = await callLLM(env, cur, { systemPrompt: LLM_SLOT_PROMPT, arabicOnly: true, returnBest: true, geminiPacer });
-    let g = await runSlotPickChain(env, cur, base, p + 1, llmText, false, { matchKeySet, rejectedMatchKeys });
+    let g = await runSlotPickChain(env, cur, base, p + 1, llmText, false, matchState);
     if (g.ok) {
       return { ok: true, picked: cur, seen: curSeen, message: buildMessage("sports", g.headline, g.body, cur.sourceName), llmText, matchKey: g.matchKey || cur.matchKey || null, newerItems: ladNewer };
     }
     if (g.failedAt === "facts") log("slot_fact_fail", { ...base, pick: p + 1, bad: (g.factBad || []).join(",").slice(0, 120) });
     let diag = { ok: false, reason: g.reason, headline: g.headline, body: g.body, headlineRatio: g.headlineRatio, bodyRatio: g.bodyRatio };
+    if (g.registryBlocked) diag.reason = "match_registry_" + registryState; // W4-F5: precautionary block, not a confirmed dup
     let retryFailedThisPick = false;
     // 2026-11-29 (Man City gate v2, trio TQ2/TQ4): ONE retry per
     // slot, shared by all picks and both legs. Fires only on an
@@ -7183,12 +7348,13 @@ async function slotLadder(env, page, date, picked, seen, base, attempt, extraMat
       const retryText = await callLLM(env, cur, { systemPrompt: LLM_SLOT_PROMPT + "\n\n" + resultFactsBlock(g.rc.facts), arabicOnly: true, returnBest: true, geminiPacer });
       if (retryText) {
         llmText = retryText;
-        const g2 = await runSlotPickChain(env, cur, base, p + 1, retryText, false, { matchKeySet, rejectedMatchKeys });
+        const g2 = await runSlotPickChain(env, cur, base, p + 1, retryText, false, matchState);
         if (g2.ok) {
           return { ok: true, picked: cur, seen: curSeen, message: buildMessage("sports", g2.headline, g2.body, cur.sourceName), llmText: retryText, matchKey: g2.matchKey || cur.matchKey || null, newerItems: ladNewer };
         }
         if (g2.failedAt === "facts") log("slot_fact_fail", { ...base, pick: p + 1, bad: (g2.factBad || []).join(",").slice(0, 120) });
         diag = { ok: false, reason: g2.reason, headline: g2.headline, body: g2.body, headlineRatio: g2.headlineRatio, bodyRatio: g2.bodyRatio };
+        if (g2.registryBlocked) diag.reason = "match_registry_" + registryState; // W4-F5: precautionary block, not a confirmed dup
         retryFailedThisPick = true;
         log("slot_result_retry_fail", { ...base, pick: p + 1, reason: g2.reason, source: g.rc.facts.source, leg: "main" });
       } else {
@@ -7209,11 +7375,12 @@ async function slotLadder(env, page, date, picked, seen, base, attempt, extraMat
         // same full chain as a fresh pick (repaired log tag), and
         // the retry fires on this leg too under the shared
         // one-per-slot budget.
-        let rg = await runSlotPickChain(env, cur, base, p + 1, rep.text, true, { matchKeySet, rejectedMatchKeys });
+        let rg = await runSlotPickChain(env, cur, base, p + 1, rep.text, true, matchState);
         if (rg.ok) {
           return { ok: true, picked: cur, seen: curSeen, message: buildMessage("sports", rg.headline, rg.body, cur.sourceName), llmText: rep.text, matchKey: rg.matchKey || cur.matchKey || null, newerItems: ladNewer };
         }
         let rfs = repairFailState(rg, base, p + 1);
+        let rRegistryBlocked = !!rg.registryBlocked; // W4-F5: precautionary block, not a confirmed dup
         let rdiag = rfs.rdiag;
         let rFactFailed = rfs.rFactFailed;
         let rMatchDup = rfs.rMatchDup;
@@ -7225,11 +7392,12 @@ async function slotLadder(env, page, date, picked, seen, base, attempt, extraMat
           log("slot_result_retry", { ...base, pick: p + 1, reason: rg.rc.reason, source: rg.rc.facts.source, leg: "repair" });
           const retryText2 = await callLLM(env, cur, { systemPrompt: LLM_SLOT_PROMPT + "\n\n" + resultFactsBlock(rg.rc.facts), arabicOnly: true, returnBest: true, geminiPacer });
           if (retryText2) {
-            const rg2 = await runSlotPickChain(env, cur, base, p + 1, retryText2, true, { matchKeySet, rejectedMatchKeys });
+            const rg2 = await runSlotPickChain(env, cur, base, p + 1, retryText2, true, matchState);
             if (rg2.ok) {
               return { ok: true, picked: cur, seen: curSeen, message: buildMessage("sports", rg2.headline, rg2.body, cur.sourceName), llmText: retryText2, matchKey: rg2.matchKey || cur.matchKey || null, newerItems: ladNewer };
             }
             rfs = repairFailState(rg2, base, p + 1);
+            rRegistryBlocked = !!rg2.registryBlocked; // W4-F5
             rdiag = rfs.rdiag; rFactFailed = rfs.rFactFailed; rMatchDup = rfs.rMatchDup; rLiveFailed = rfs.rLiveFailed; rLiveReason = rfs.rLiveReason;
             rRetryFailed = true;
             log("slot_result_retry_fail", { ...base, pick: p + 1, reason: rg2.reason, source: rg.rc.facts.source, leg: "repair" });
@@ -7239,7 +7407,7 @@ async function slotLadder(env, page, date, picked, seen, base, attempt, extraMat
           }
         }
         const rgrade = (rFactFailed || rRetryFailed) ? "C" : gradeSlotDiag(rdiag);
-        const rreason = rMatchDup ? "match-dup" : rLiveFailed ? rLiveReason : rFactFailed ? "fact-check" : rdiag.reason;
+        const rreason = rRegistryBlocked ? "match_registry_" + registryState : rMatchDup ? "match-dup" : rLiveFailed ? rLiveReason : rFactFailed ? "fact-check" : rdiag.reason;
         const rratio = Math.max(rdiag.headlineRatio || 0, rdiag.bodyRatio || 0);
         if (!best || rratio > best.ratio) best = { grade: rgrade, ratio: rratio, leg: rep.leg, reason: rreason };
         lastReason = rreason;
@@ -7249,7 +7417,18 @@ async function slotLadder(env, page, date, picked, seen, base, attempt, extraMat
     if (p === SLOT_LADDER_MAX_PICKS - 1) break;
     excluded.add(cur.hash);
     const r2 = await pickFreshItem(env, page, date, excluded, new Set([...rejectedMatchKeys, ...extraMatches]));
-    if (!r2.picked) { log("slot_failed", { ...base, reason: "re-pick found no further candidate", picks: p + 1 }); tailReason = "no-further-candidate"; break; }
+    if (!r2.picked) {
+      // W4-F5: the re-pick may have failed because the registry is
+      // unreadable and every remaining candidate is a match — or the
+      // current pick itself just failed as a registry block and the
+      // re-pick found nothing else. Either way the slot is held for
+      // the registry, not for a generic "no further candidate".
+      tailReason = (r2.reason && r2.reason.startsWith("match_registry_")) ? r2.reason
+        : (registryUnknown && typeof lastReason === "string" && lastReason.startsWith("match_registry_")) ? lastReason
+        : "no-further-candidate";
+      log("slot_failed", { ...base, reason: tailReason === "no-further-candidate" ? "re-pick found no further candidate" : tailReason, picks: p + 1 });
+      break;
+    }
     cur = r2.picked; curSeen = r2.seen;
     if (r2.allCandidates && r2.allCandidates.length) ladNewer = r2.allCandidates;
   }
@@ -10103,9 +10282,15 @@ async function pickFreshItem(env, page, date, extraSeen = new Set(), extraMatche
   // within the call). selectFrom skips a candidate whose pair is in
   // either set; the winning item's key is stashed on it for the
   // registry write on publish.
-  const postedMatches = await loadPostedMatches(env, page);
-  const postedMatchKeys = new Set(postedMatches.map((e) => e.m));
+  // W4-F5: the loader's STATE decides. On unavailable/corrupt the
+  // set below is empty AND registryUnknown is true, so selectFrom
+  // refuses every match-keyed candidate (the registry is "everything
+  // posted") while non-match candidates still pass.
+  const reg = await loadPostedMatches(env, page, "pick");
+  const registryUnknown = reg.state === "unavailable" || reg.state === "corrupt";
+  const postedMatchKeys = new Set((reg.state === "ok" || reg.state === "empty") ? reg.entries.map((e) => e.m) : []);
   for (const k of extraMatches) postedMatchKeys.add(k);
+  let registryBlocked = 0; // match-keyed candidates refused only because the registry is unreadable
   // SHARED STORY-EVENT DEDUPE (fix 2026-11-26, FIFA 26 Nov): the
   // per-page event set (today + yesterday) the breaking path writes
   // — a story breaking posted this morning must never be re-picked
@@ -10183,7 +10368,11 @@ async function pickFreshItem(env, page, date, extraSeen = new Set(), extraMatche
       if (mk) {
         it.matchKey = mk;
         const dupKey = (mkEn && postedMatchKeys.has(mkEn)) ? mkEn : (mkAr && postedMatchKeys.has(mkAr)) ? mkAr : null;
-        if (dupKey) { log("slot_skip_match_dup", { page, date, key: dupKey, title: (it.title || "").slice(0, 80) }); continue; }
+        if (dupKey) { log("slot_skip_match_dup", { page, date, key: dupKey, title: (it.title || "").slice(0, 80) }); log("registry:duplicate_blocked", { page, date, site: "pick", key: dupKey, title: (it.title || "").slice(0, 80) }); continue; }
+        // W4-F5: with an unreadable registry EVERY match-keyed
+        // candidate is refused (the registry is "everything
+        // posted"); non-match candidates still pass below.
+        if (registryUnknown) { registryBlocked++; continue; }
       }
       // SHARED STORY-EVENT DEDUPE (fix 2026-11-26, FIFA 26 Nov): a
       // story already posted on THIS page — by a slot, a breaking
@@ -10272,6 +10461,15 @@ async function pickFreshItem(env, page, date, extraSeen = new Set(), extraMatche
     } catch { /* the search leg never fails the slot */ }
   }
   if (searchPicked) return { picked: searchPicked, seen, feedsChecked: feeds.length, viaSearch: true, viaSerper, viaYoucom, allCandidates: dedupCandidatePool([...candidates, ...fallbackCandidates, ...searchPool]) };
+  // W4-F5: no pick, and at least one match-keyed candidate was
+  // refused only because the registry is unreadable — hold the slot
+  // with the registry reason (the T+90 sweep retries next tick). A
+  // slot whose candidates all failed other gates keeps the old
+  // "no fresh news item" reason.
+  if (registryBlocked > 0) {
+    log("registry:hold", { page, date, site: "pick", reason: reg.meta.reason, key: postedMatchesKey(page), entries: "unknown", blocked: registryBlocked, lkg: reg.meta.lkg || false });
+    return { picked: null, reason: "match_registry_" + reg.state, seen, feedsChecked: feeds.length };
+  }
   return { picked: null, reason: "no fresh news item", seen, feedsChecked: feeds.length };
 }
 
@@ -10533,12 +10731,23 @@ async function postPickedItem(env, page, date, picked, seen, recordKey, base, at
       // the extractor misses skipped this check entirely.
       const knownMk = picked.matchKey || null;
       if (mk || knownMk) {
-        const reg = await loadPostedMatches(env, page);
-        const dupKey = (knownMk && reg.some((e) => e.m === knownMk))
+        // W4-F5: re-read the registry at post time; NEVER substitute
+        // the pick-time snapshot. On unavailable/corrupt, refuse to
+        // publish this match-keyed item only (non-match items never
+        // reach this branch). A pick-time ok followed by a post-time
+        // failure is an abort, not a fallback.
+        const reg = await loadPostedMatches(env, page, "post");
+        if (reg.state === "unavailable" || reg.state === "corrupt") {
+          log("registry:skip", { ...base, site: "post", reason: reg.meta.reason, key: postedMatchesKey(page), entries: "unknown", lkg: reg.meta.lkg || false });
+          seen.add(picked.hash);
+          return { ok: false, reason: "match_registry_" + reg.state };
+        }
+        const dupKey = (knownMk && reg.entries.some((e) => e.m === knownMk))
           ? knownMk
-          : (mk && reg.some((e) => e.m === mk)) ? mk : null;
+          : (mk && reg.entries.some((e) => e.m === mk)) ? mk : null;
         if (dupKey) {
           log("slot_match_dup", { ...base, key: dupKey });
+          log("registry:duplicate_blocked", { ...base, site: "post", key: dupKey });
           seen.add(picked.hash);
           return { ok: false, reason: "match-dup" };
         }
@@ -10759,10 +10968,16 @@ async function postPickedItem(env, page, date, picked, seen, recordKey, base, at
     if (opts.extraMatches) {
       opts.extraMatches.add(matchKey);
     } else {
-      const cur = await loadPostedMatches(env, page);
-      if (!cur.some((e) => e.m === matchKey)) {
-        cur.push({ m: matchKey, ts: now });
-        await savePostedMatches(env, page, cur);
+      // W4-F5: the post-publish save gap. If the registry re-read
+      // fails now, the save is SKIPPED and logged loudly — the dedupe
+      // window for this item closes silently otherwise. The post
+      // already happened; failing the slot then would make the sweep
+      // re-post it, which is worse.
+      const reg = await loadPostedMatches(env, page, "post");
+      if (reg.state === "unavailable" || reg.state === "corrupt") {
+        log("registry:write_skipped", { ...base, site: "post", reason: reg.meta.reason, key: postedMatchesKey(page), entries: "unknown", matchKey, lkg: reg.meta.lkg || false });
+      } else if (!reg.entries.some((e) => e.m === matchKey)) {
+        await savePostedMatches(env, page, [...reg.entries, { m: matchKey, ts: now }]);
       }
     }
   }
@@ -10941,6 +11156,9 @@ async function runBurst(env, page, date, planned) {
     const r = await postPickedItem(env, page, date, picked, postedHashes, burstKey(page, date, seq), { ...base, slot: "burst" }, seq, { batchSeen: true, extraMatches: postedMatchKeys, newerItems: allCandidates || [] });
     if (r.reason === "dry-run") { log("burst_dry_run", { ...base, posted }); break; }
     if (r.reason === "match-dup") { log("burst_match_dup", { ...base, posted }); continue; } // same match, next pick — not a failure
+    // W4-F5: a match item refused only because the registry is
+    // unreadable is the same shape — next pick, not a burst stop.
+    if (typeof r.reason === "string" && r.reason.startsWith("match_registry_")) { log("burst_match_dup", { ...base, posted, reason: r.reason }); continue; }
     if (!r.ok) { log("burst_stop", { ...base, posted, reason: r.reason }); break; } // backoff: stop at first failure
     if (r.reason === "posted") posted++;
     if (!live) break; // publishing off: postPickedItem dry-ran, stop
@@ -10962,10 +11180,18 @@ async function runBurst(env, page, date, planned) {
     // posted match pairs with whatever KV has now (one write, next
     // to the seen list — same merge-with-concurrent-updates rule).
     if (postedMatchKeys.size > 0) {
-      const curM = await loadPostedMatches(env, page);
-      let added = 0;
-      for (const k of postedMatchKeys) if (!curM.some((e) => e.m === k)) { curM.push({ m: k, ts: Date.now() }); added++; }
-      if (added > 0) await savePostedMatches(env, page, curM);
+      // W4-F5: the batched end-write refuses on an unreadable
+      // registry (never clobber it with a partial list) and logs the
+      // skipped write loudly — the posted pairs stay in memory only.
+      const regM = await loadPostedMatches(env, page, "post");
+      if (regM.state === "unavailable" || regM.state === "corrupt") {
+        log("registry:write_skipped", { ...base, site: "post", reason: regM.meta.reason, key: postedMatchesKey(page), entries: "unknown", lkg: regM.meta.lkg || false });
+      } else {
+        const mergedM = [...regM.entries];
+        let added = 0;
+        for (const k of postedMatchKeys) if (!mergedM.some((e) => e.m === k)) { mergedM.push({ m: k, ts: Date.now() }); added++; }
+        if (added > 0) await savePostedMatches(env, page, mergedM);
+      }
     }
     const fresh = await getDailyTextCount(env, page, date);
     await env.KAHWA_STATE.put(countKey(page, date), String(Math.max(fresh, startCount + posted)), { expirationTtl: KV_TTL_SLOT_S }).catch(() => {});
@@ -11167,7 +11393,7 @@ async function runSlot(env, page, slot, attempt, dateOverride) {
 
   // 4+5. Pick the next fresh, clean story (shared core — see
   // pickFreshItem above; the burst leg uses the same function).
-  const { picked, seen, feedsChecked, allCandidates } = await pickFreshItem(env, page, date);
+  const { picked, reason: pickReason, seen, feedsChecked, allCandidates } = await pickFreshItem(env, page, date);
   if (!picked) {
     // KV REDUCTION (2026-11-26, R2): no `empty` record write.
     // status "empty" is in no skip list (runSlot dedups only on
@@ -11176,7 +11402,10 @@ async function runSlot(env, page, slot, attempt, dateOverride) {
     // missing slots the same as empty ones, and the `attempts`
     // increment was unused (the failed-twice cap needs "failed").
     // The log stays — the empty slot is still visible in logs.
-    log("slot_empty", { ...base, attempts, feedsChecked });
+    log("slot_empty", { ...base, attempts, feedsChecked, pickReason: pickReason || null });
+    // W4-F5: a registry hold surfaces as the slot reason (the T+90
+    // sweep retries it); every other empty pick keeps the old reason.
+    if (typeof pickReason === "string" && pickReason.startsWith("match_registry_")) return { ok: false, reason: pickReason };
     return { ok: false, reason: "no fresh clean item" };
   }
 
@@ -15128,8 +15357,13 @@ async function pickBreakingItem(env, date, nowMs) {
   } catch {
     return { picked: null, reason: "breaking-events-kv-unavailable", seen, unimportant: 0, eventDupes: 0, matchDupes: 0 };
   }
-  const postedMatches = await loadPostedMatches(env, "sports");
-  const postedMatchKeys = new Set(postedMatches.map((e) => e.m));
+  // W4-F5: the loader's STATE decides. On unavailable/corrupt the set
+  // below is empty AND registryUnknown is true, so every match-keyed
+  // candidate below is skipped (the registry is "everything posted")
+  // while non-match candidates still pass.
+  const reg = await loadPostedMatches(env, "sports", "pick");
+  const registryUnknown = reg.state === "unavailable" || reg.state === "corrupt";
+  const postedMatchKeys = new Set((reg.state === "ok" || reg.state === "empty") ? reg.entries.map((e) => e.m) : []);
   let best = null, bestScore = -1, unimportant = 0, eventDupes = 0, matchDupes = 0;
   for (const it of candidates) {
     const age = breakingAgeMin(it, nowMs);
@@ -15161,7 +15395,10 @@ async function pickBreakingItem(env, date, nowMs) {
     // through untouched — same semantics as the slot pick.
     const mk = extractMatchKey(cleanTitle + " " + (it.description || ""), "ar")
       || extractMatchKey(cleanTitle + " " + (it.description || ""), "en");
-    if (mk && postedMatchKeys.has(mk)) { matchDupes++; continue; }
+    if (mk && (postedMatchKeys.has(mk) || registryUnknown)) {
+      if (postedMatchKeys.has(mk)) log("registry:duplicate_blocked", { site: "pick", key: mk, title: (cleanTitle || "").slice(0, 80) });
+      matchDupes++; continue;
+    }
     if (score > bestScore || (score === bestScore && (!best || age < best.ageMin))) {
       best = it; bestScore = score;
       best.hash = hash; best.score = score; best.scoreReasons = reasons; best.ageMin = age;
@@ -15831,7 +16068,7 @@ export { checkAwardNames, checkDuplicatedWords, checkDevelopingStoryFreshness, s
 // F2 test surface (2026-11-21): named exports for the node test harness
 // (test-f2-arabic-ladder.mjs) only. The Worker entrypoint is the default
 // export above; these add no runtime behaviour.
-export { diagnoseSlotLlm, gradeSlotDiag, parseSlotLlm, validArabicText, arabicRatio, repairLegs, repairSlotLlm, slotLadder, postPickedItem, runSlot, runBurst, runBreaking, pickFreshItem, searchKeenable, searchSerper, parseSerperDate, searchYoucom, parseYoucomSSE, mapYoucomResults, callLLM, llmLegs, loadBreakers, LLM_SLOT_PROMPT, LLM_SLOT_PROMPT_HAYA, LLM_REPAIR_PROMPT, LLM_SYSTEM_PROMPT_SPORTS, SLOT_LADDER_DEADLINE_MS, scoreSlotItem, hasConcreteFact, fnv1a, guardianArticlePhotoFromHtml, fetchGuardianArticlePhoto, upgradeGuardianPhotos, isGuardianItem, checkSlotFacts, checkRestorationVerbs, checkRestorationContext, checkStaleFraming, checkWriterMeaning, isRestorationStory, isDecisionRestoration, normArTokens, slotSourceText, checkArabicTypos, extractMatchKey, extractMatchTeams, isMatchStory, loadPostedMatches, savePostedMatches, normArKey, normLatin, stripArTeamPrefix, arTeamTokens, canonicalizeArNames, checkGenderAgreement, finalizeSlotText, isWomensStory, AR_NAME_FIXES, extractScorerClaims, applyClaimVerdicts, crosscheckBreakingScorers, tokenOverlap, eventMatchesTitle, readBreakingEvents, readBreakingEventsWindow, recordBreakingEvent, claimBreakingEvent, prevAlgiersDate, breakingLatinTeams, fmFindMatch, fmScorerCounts, fmTeamKey, arNameSkeleton, latinNameSkeleton, scorerNamesMatch, foreignScriptLetters, checkScriptPurity, correctNearMissTeamNames, editDistIsOne, checkNationalTeamCountry, detectSourceCountries, checkWomensQualifier, checkYouthLabel, checkGoallessContradiction, checkPointsDeduction, checkBreakingText, checkLiveMatchFacts, extractScoreClaims, wordedScoreIn, liveGoalsCount, goalCountClaimIn, fmFindMatchEntry, fmHalfTimeScore, checkBareMonths, wordNumsIn, allNumsIn, scorePairsIn, dateMentionsIn, bareMonthsIn, checkResultDirection, checkEventDate, checkTransferWindow, checkCurrentScoresFreshness, checkCurrentSituationCoverage, checkTechnicalTermGrounding, checkResultHasScore, checkAppointmentRecency, scoreFraming, writerUserMessage, arToLatinTeamMap, isRoundupDraft, extractStoryIdentity, storyClasses, storyEntity, extractStoryTeams, storySubject, latinTeamTokens, storyEventMatches, isLiveStoryEvent, storyEventAgeMs, readStoryEvents, readStoryEventsStrict, readStoryEventsWindow, readStoryEventsWindowStrict, readStoryEventsForPick, readStoryEventsForWrite, recordStoryEvent, claimStoryEvent, storyEventsKey, STORY_EVENT_MAX_AGE_MS, STORY_EVENTS_MAX };
+export { diagnoseSlotLlm, gradeSlotDiag, parseSlotLlm, validArabicText, arabicRatio, repairLegs, repairSlotLlm, slotLadder, postPickedItem, runSlot, runBurst, runBreaking, pickFreshItem, searchKeenable, searchSerper, parseSerperDate, searchYoucom, parseYoucomSSE, mapYoucomResults, callLLM, llmLegs, loadBreakers, LLM_SLOT_PROMPT, LLM_SLOT_PROMPT_HAYA, LLM_REPAIR_PROMPT, LLM_SYSTEM_PROMPT_SPORTS, SLOT_LADDER_DEADLINE_MS, scoreSlotItem, hasConcreteFact, fnv1a, guardianArticlePhotoFromHtml, fetchGuardianArticlePhoto, upgradeGuardianPhotos, isGuardianItem, checkSlotFacts, checkRestorationVerbs, checkRestorationContext, checkStaleFraming, checkWriterMeaning, isRestorationStory, isDecisionRestoration, normArTokens, slotSourceText, checkArabicTypos, extractMatchKey, extractMatchTeams, isMatchStory, loadPostedMatches, savePostedMatches, resetPostedMatchesRegistryState, normArKey, normLatin, stripArTeamPrefix, arTeamTokens, canonicalizeArNames, checkGenderAgreement, finalizeSlotText, isWomensStory, AR_NAME_FIXES, extractScorerClaims, applyClaimVerdicts, crosscheckBreakingScorers, tokenOverlap, eventMatchesTitle, readBreakingEvents, readBreakingEventsWindow, recordBreakingEvent, claimBreakingEvent, prevAlgiersDate, breakingLatinTeams, fmFindMatch, fmScorerCounts, fmTeamKey, arNameSkeleton, latinNameSkeleton, scorerNamesMatch, foreignScriptLetters, checkScriptPurity, correctNearMissTeamNames, editDistIsOne, checkNationalTeamCountry, detectSourceCountries, checkWomensQualifier, checkYouthLabel, checkGoallessContradiction, checkPointsDeduction, checkBreakingText, checkLiveMatchFacts, extractScoreClaims, wordedScoreIn, liveGoalsCount, goalCountClaimIn, fmFindMatchEntry, fmHalfTimeScore, checkBareMonths, wordNumsIn, allNumsIn, scorePairsIn, dateMentionsIn, bareMonthsIn, checkResultDirection, checkEventDate, checkTransferWindow, checkCurrentScoresFreshness, checkCurrentSituationCoverage, checkTechnicalTermGrounding, checkResultHasScore, checkAppointmentRecency, scoreFraming, writerUserMessage, arToLatinTeamMap, isRoundupDraft, extractStoryIdentity, storyClasses, storyEntity, extractStoryTeams, storySubject, latinTeamTokens, storyEventMatches, isLiveStoryEvent, storyEventAgeMs, readStoryEvents, readStoryEventsStrict, readStoryEventsWindow, readStoryEventsWindowStrict, readStoryEventsForPick, readStoryEventsForWrite, recordStoryEvent, claimStoryEvent, storyEventsKey, STORY_EVENT_MAX_AGE_MS, STORY_EVENTS_MAX };
 
 // N1 fact-date gate (PR #91)
 export {
