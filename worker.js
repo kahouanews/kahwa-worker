@@ -6620,7 +6620,7 @@ async function postToFacebook(env, category, message, link) {
 // free, unlimited Facebook posts, 2 social accounts on Free — only
 // the pages connected in WoopSocial are covered (currently Kahwa
 // sports only; connect a 2nd page in the WoopSocial dashboard to
-// cover it). Buffer's key expires 2027-11-11; WoopSocial takes over
+// cover it). Buffer's key expires 2027-12-03; WoopSocial takes over
 // as the effective rank-1 scheduler leg when Buffer is skipped.
 // ------------------------------------------------------------------
 
@@ -6682,7 +6682,7 @@ function schedulerLegs(env) {
     // to ~0; see the 100/day research).
     { id: "graph-api", rank: 0, status: "proven", kind: "graph" },
     // Rank 1 — Buffer Free (stays rank 1 until its key expires
-    // 2027-11-11 or it fails; key regeneration is a human step,
+    // 2027-12-03 or it fails; key regeneration is a human step,
     // then it auto-returns). 3 channels, 10 scheduled per channel
     // at a time (refillable queue — posts publish, slots free up;
     // NOT a monthly cap). API on Free via GraphQL since 27 May 2026
@@ -6705,7 +6705,7 @@ function schedulerLegs(env) {
     // are vars WOOPSOCIAL_ACCOUNT_ID_<PAGE> (sports:
     // 193159089465851904, the WoopSocial social account ID for Kahwa
     // sports). The Buffer replacement: when Buffer's key expires
-    // 2027-11-11, this leg becomes the effective rank-1 scheduler.
+    // 2027-12-03, this leg becomes the effective rank-1 scheduler.
     // Do NOT flip the flag until a live API test passes (a DRAFT post
     // via the API, verified in the WoopSocial dashboard, then
     // deleted — see callWoopSocial). API docs:
