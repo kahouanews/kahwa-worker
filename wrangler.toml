@@ -191,9 +191,9 @@ VOHO_CHANNEL_ID_SPORTS = "cmwgp6afx0743lmau7nud1ns7"  # Voholabs channel for Kah
 # LLM_OPENROUTER_ENDPOINT — all behaviour-neutral, code defaults
 # identical), so this file is now 36 plain vars (tomllib recount,
 # 3 Dec 2026 — the "38" above was stale); with the
-# BRIGHTBEAN_API_KEY secret set live the worker is at 64
-# (36 plain + 26 secret + 1 AI + 1 KV, verified live 3 Dec 2026) —
-# AT the Free cap, 0 spare. Do NOT add a binding without freeing one.
+# BRIGHTBEAN_API_KEY secret set live the worker has 62 vars
+# (36 plain + 26 secret), 2 spare slots under the 64-var Free cap.
+# Total bindings live are 64 (62 vars + 1 AI + 1 KV).
 BRIGHTBEAN_CHANNEL_ID = "3f3a9813-419c-4a4b-bec1-58de07284af4"
 BRIGHTBEAN_ENABLED = "true"
 WOOP_TEST_ENABLED = "true"
