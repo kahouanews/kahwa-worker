@@ -8146,7 +8146,7 @@ async function budgetClaim(env, key, ttlS) {
   const cur = await budgetRead(env, key);
   if (cur < 0) { log("budget_claim_blocked", { key, reason: "corrupt_counter" }); return -1; }
   const n = cur + 1;
-  try { await env.KAHWA_STATE.put(key, String(n), { expirationTtl: ttlS }); } catch (e) { log("budget_write_failed", { key, op: "claim", detail: String(e?.name || e).slice(0, 80) }); }
+  try { await env.KAHWA_STATE.put(key, String(n), { expirationTtl: budgetTtlFor(key, ttlS) }); } catch (e) { log("budget_write_failed", { key, op: "claim", detail: String(e?.name || e).slice(0, 80) }); }
   return n;
 }
 async function budgetRefund(env, key, ttlS) {
@@ -8154,7 +8154,27 @@ async function budgetRefund(env, key, ttlS) {
   const cur = await budgetRead(env, key);
   if (cur < 0) { log("budget_refund_blocked", { key, reason: "corrupt_counter" }); return; }
   const n = Math.max(0, cur - 1);
-  try { await env.KAHWA_STATE.put(key, String(n), { expirationTtl: ttlS }); } catch (e) { log("budget_write_failed", { key, op: "refund", detail: String(e?.name || e).slice(0, 80) }); }
+  try { await env.KAHWA_STATE.put(key, String(n), { expirationTtl: budgetTtlFor(key, ttlS) }); } catch (e) { log("budget_write_failed", { key, op: "refund", detail: String(e?.name || e).slice(0, 80) }); }
+}
+// Round-9 RV-021: budgetClaim/budgetRefund took a caller-supplied TTL
+// that was never derived from the window the key guards — a TTL
+// shorter than the window would reset the counter mid-window and
+// allow over-posting past the cap. No live caller does this today
+// (day keys 48 h, month keys 40 d), so this is hardening against a
+// future caller mistake: the TTL is clamped UP to the minimum for the
+// key's window (day 48 h, month 40 d). Unknown keys keep the caller's
+// TTL. A clamp is logged (budget_ttl_clamped) so a caller mistake is
+// visible instead of silent.
+function budgetMinTtlS(key) {
+  if (/-day:/.test(String(key || ""))) return 48 * 3600;
+  if (/-month:/.test(String(key || ""))) return 40 * 24 * 3600;
+  return 0;
+}
+function budgetTtlFor(key, ttlS) {
+  const min = budgetMinTtlS(key);
+  const ttl = Math.max(Number(ttlS) || 0, min);
+  if (ttl !== ttlS) log("budget_ttl_clamped", { key, ttlS: Number(ttlS) || 0, ttl });
+  return ttl;
 }
 function utcDayKey() { return new Date().toISOString().slice(0, 10); }
 function utcMonthKey() { return new Date().toISOString().slice(0, 7); }
