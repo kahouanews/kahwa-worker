@@ -5075,6 +5075,16 @@ const AWARD_COUNT_RES = [
   { n: 4, re: /(?:^|[^\u0600-\u06FF]|ال|وال|و)(اربعة|اربع) لاعب/ },
   { n: 5, re: /(?:^|[^\u0600-\u06FF]|ال|وال|و)(خمسة|خمس) لاعب/ },
   { n: 6, re: /(?:^|[^\u0600-\u06FF]|ال|وال|و)(ستة|ست) لاعب/ },
+  // Wave 6 W2-P1-2: word counts 7-11 were missing, so "سبعة / أحد عشر
+  // لاعبين" fell through to the dual pattern below and claimed 2.
+  // 11 MUST precede 10: "عشر" is a suffix of "احد عشر", and the
+  // left-edge guard (a space counts as a non-Arabic edge) would let
+  // the 10-pattern claim "احد عشر لاعبا" as 10.
+  { n: 7, re: /(?:^|[^\u0600-\u06FF]|ال|وال|و)(سبعة|سبع) لاعب/ },
+  { n: 8, re: /(?:^|[^\u0600-\u06FF]|ال|وال|و)(ثمانية|ثمان) لاعب/ },
+  { n: 9, re: /(?:^|[^\u0600-\u06FF]|ال|وال|و)(تسعة|تسع) لاعب/ },
+  { n: 11, re: /(?:^|[^\u0600-\u06FF]|ال|وال|و)(احد عشر) لاعب/ },
+  { n: 10, re: /(?:^|[^\u0600-\u06FF]|ال|وال|و)(عشرة|عشر) لاعب/ },
   // Dual (w6w26, w29-F02): "لاعبي الأسبوع/الشهر/الموسم/الجولة/الدوري"
   // is the generic plural ("players of the week"), not a count of
   // two — a period/collective noun right after the dual form vetoes
@@ -5279,7 +5289,7 @@ const AWARD_RATING_SOURCES = [
 // (first occurrence wins). Pure function.
 function extractSourceRatings(text) {
   const out = new Map();
-  const re = /(\p{Lu}\p{Ll}{2,}(?: \p{Lu}\p{Ll}{2,})?)(?: \([^)]*\))?\s+(\d{1,2}\.\d)/gu;
+  const re = /(\p{Lu}\p{Ll}{2,}(?: \p{Lu}\p{Ll}{2,})?)(?: \([^)]*\))?\s+(\d{1,2}\.\d{1,2})/gu; // Wave 6 W2-P1-3: two decimals — WhoScored-style ratings carry them (9.69 vs 9.60); one decimal collapsed both to 9.6, a false tie.
   for (const m of String(text || "").matchAll(re)) {
     const name = m[1];
     const norm = normLatin(name);
@@ -5473,7 +5483,7 @@ function checkTopRatedClaim(headline, body, item) {
   // after the phrase.
   const tp = draftNorm.match(AWARD_TOPRATED_RE);
   const after = tp ? draftNorm.slice(tp.index + tp[0].length) : "";
-  const m = after.match(/([\u0600-\u06FF]+(?: [\u0600-\u06FF]+)?)\s*\((\d{1,2}\.\d)\)/);
+  const m = after.match(/([\u0600-\u06FF]+(?: [\u0600-\u06FF]+)?)\s*\((\d{1,2}\.\d{1,2})\)/); // Wave 6 W2-P1-3: two decimals (see extractSourceRatings) — a draft claiming (9.69) must actually be value-checked, not silently passed.
   if (!m) return { ok: true }; // no numeric value claimed: source naming is all we can check
   const claimedName = m[1].trim();
   const claimed = parseFloat(m[2]);
@@ -5510,7 +5520,24 @@ function checkAwardNames(headline, body, item) {
   if (isXi) {
     // (2) Count: a claimed player count must equal the named players.
     let claimed = null;
-    for (const c of AWARD_COUNT_RES) if (c.re.test(draftNums)) { claimed = c.n; break; }
+    for (const c of AWARD_COUNT_RES) {
+      // W2-P1-1: a bare dual right after digits ("5 لاعبين") is a DIGIT
+      // claim, not a word count of two — the digit-claim logic below
+      // (w32-F02) owns that occurrence. The old code let the dual claim
+      // it as 2, so deleting the digit fallback alone moved the
+      // scene-setting 5 from claimed-5 to claimed-2. Only a dual with
+      // no digit directly before it claims 2.
+      if (c.n === 2) {
+        const dualRe = new RegExp(c.re.source, "g");
+        let found = false;
+        for (const dm of draftNums.matchAll(dualRe)) {
+          if (!/\d\s*$/.test(draftNums.slice(0, dm.index))) { found = true; break; }
+        }
+        if (found) { claimed = 2; break; }
+        continue;
+      }
+      if (c.re.test(draftNums)) { claimed = c.n; break; }
+    }
     // w32-F02: the FIRST digits+لاعب in the draft is not necessarily the
     // count claim — a scene-setting sentence ("شارك 5 لاعبين …") can
     // precede the XI statement ("وتضم التشكيلة … 3 لاعبين"). Prefer the
@@ -5518,11 +5545,17 @@ function checkAwardNames(headline, body, item) {
     // (the headline can name the XI too, so it must not anchor the
     // search); fall back to the first match when the body never names
     // the XI (old behaviour).
+    // Wave 6 W2-P1-1: the old `|| digitMatches[0]` fallback undid that
+    // rule — when the body DOES name the XI but the only digits+لاعب
+    // is the pre-XI scene-setting number, find returns undefined and
+    // the fallback handed back that number as the claimed count. No
+    // fallback: with an XI named, a digits+لاعب before it is NOT a
+    // count claim (claimed stays at the word-count value, or null).
     const digitMatches = [...draftNums.matchAll(/(\d+)\s*لاعب/g)];
     const headLen = normDigitsStr(normTemporalAr(headline || "")).length;
     const bodyXiAt = draftNums.indexOf("تشكيل", headLen + 1);
     const xiAt = bodyXiAt === -1 ? -1 : bodyXiAt;
-    const digitClaim = digitMatches.find((m) => xiAt === -1 || (m.index ?? 0) >= xiAt) || digitMatches[0];
+    const digitClaim = digitMatches.find((m) => xiAt === -1 || (m.index ?? 0) >= xiAt);
     if (digitClaim) claimed = +digitClaim[1];
     if (claimed !== null && claimed !== named) return { ok: false, reason: "award-count", bad: ["award:count-claimed-" + claimed + "-named-" + named] };
     // (3) Label: an XI post must say which list it is.
