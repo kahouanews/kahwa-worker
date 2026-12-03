@@ -185,7 +185,7 @@ const BANNED_NAMES = [
   "morocco", "المغرب", "المغربي",
   "uae", "الإمارات", "الامارات",
   "algeria", "الجزائر", "الجزائري",
-  "israel", "إسرائيل", "اسرائيل",
+  "israel", "إسرائيل", "اسرائيل", "israeli", "israelis",
 ];
 const BANNED_CURRENCIES = ["ILS", "AED", "DZD", "MAD"];
 // Gore heuristic (small, mechanical). The primary leg does full
@@ -2045,7 +2045,16 @@ async function callWorkersAI(env, model, item, fallbacks, systemPrompt, bannedCh
       last = { ok: false, status: 200, invalidText: true };
     } catch (e) {
       const msg = String(e?.message || e);
-      const dailyExhausted = /3036|429|limit/i.test(msg);
+      // Wave 6 W1-F4 (3 Dec 2026): the old bare-"limit" alternative
+      // matched errors with nothing to do with daily quota — "Prompt
+      // exceeds context limit", "Output token limit reached", "Rate
+      // limit exceeded, retry in 60s" — and parked the leg until
+      // midnight UTC for a condition waiting cannot fix (context length)
+      // or that clears in a minute. Daily exhaustion is only the 3036
+      // daily-limit code, a 429 in the message, or an explicit
+      // daily-quota phrase.
+      const dailyExhausted = /3036|\b429\b/i.test(msg) ||
+        /daily[^.]{0,60}(limit|quota|exceed)|quota[^.]{0,40}(exceed|exhaust)/i.test(msg);
       last = { ok: false, status: dailyExhausted ? 429 : 0, dailyExhausted, resetAt: dailyExhausted ? nextMidnightUtcMs(Date.now()) : 0 };
       if (dailyExhausted) break;
     } finally {
@@ -2311,44 +2320,66 @@ async function callGeminiRaw(env, apiKey, model, messages, maxTokens, temperatur
 // the primary model. reasoning_effort "low" is retried once without
 // it when the run throws (some Workers AI models reject the option).
 async function callWorkersAIRaw(env, model, messages, maxTokens, temperature, fallbacks) {
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), LLM_CHAT_TIMEOUT_MS);
+  // Wave 6 W1-F3 (3 Dec 2026, w15-F04 class): the old code created ONE
+  // 30 s timer before the model loop and shared it across every model
+  // and every reasoning-effort retry — a slow primary that threw at
+  // ~29 s left the fallbacks ~1 s combined, so the /chat Workers AI leg
+  // effectively had one model's worth of time, not three. The siblings
+  // were already fixed this way (callWorkersAI: fresh timer per model;
+  // callOpenAIChatRaw: fresh timer per attempt). Each model now gets its
+  // own 30 s budget covering both reasoning attempts; a timeout fails
+  // that model only, so the next fallback still gets a full budget.
+  // Worst case is 3 models x 30 s = 90 s for this leg; the chain budget
+  // (LLM_CHAT_BUDGET_MS, 80 s) is checked between legs, so the overrun
+  // is bounded to this one leg. When every model timed out and nothing
+  // else was recorded, the leg still reports status 0 (same timeout
+  // signal as before) so the walker's "timeout/no response" reason is
+  // preserved.
+  // Name the last invalid-text shape (w15-F03): without it the
+  // /chat walker logs a bare 200 for a short/empty Workers AI
+  // reply. Models that throw keep the old bare failure (no text
+  // was ever produced, so there is no shape to name).
+  let lastBad = null;
+  let sawTimeout = false;
   try {
-    // Name the last invalid-text shape (w15-F03): without it the
-    // /chat walker logs a bare 200 for a short/empty Workers AI
-    // reply. Models that throw keep the old bare failure (no text
-    // was ever produced, so there is no shape to name).
-    let lastBad = null;
     for (const m of [model, ...(fallbacks || [])]) {
-      let out = null;
-      for (const opts of [{ reasoning_effort: "low" }, {}]) {
-        try {
-          out = await Promise.race([
-            // reasoning_effort "low" (v3): gpt-oss-120b is a reasoning
-            // model; low effort leaves more of the token budget for the
-            // actual answer — the brain's replies are thousands of tokens
-            // of JSON. Verified live via REST 2026-11-10 (reasoning low +
-            // max_tokens 4000 returned a correct JSON answer).
-            env.AI.run(m, { messages, max_tokens: maxTokens, temperature, ...opts }),
-            new Promise((_, rej) => ctrl.signal.addEventListener("abort", () => rej(new Error("timeout")), { once: true })),
-          ]);
-          break;
-        } catch (e) {
-          if (String(e?.message || e) === "timeout") throw e;
-          out = null; // retry without reasoning_effort, then next model
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), LLM_CHAT_TIMEOUT_MS);
+      try {
+        let out = null;
+        for (const opts of [{ reasoning_effort: "low" }, {}]) {
+          try {
+            out = await Promise.race([
+              // reasoning_effort "low" (v3): gpt-oss-120b is a reasoning
+              // model; low effort leaves more of the token budget for the
+              // actual answer — the brain's replies are thousands of tokens
+              // of JSON. Verified live via REST 2026-11-10 (reasoning low +
+              // max_tokens 4000 returned a correct JSON answer).
+              env.AI.run(m, { messages, max_tokens: maxTokens, temperature, ...opts }),
+              new Promise((_, rej) => ctrl.signal.addEventListener("abort", () => rej(new Error("timeout")), { once: true })),
+            ]);
+            break;
+          } catch (e) {
+            // A timeout exhausts THIS model's budget: the reasoning retry
+            // would abort instantly on the same expired timer, so the
+            // model is done — the next fallback gets its own fresh budget.
+            if (String(e?.message || e) === "timeout") { sawTimeout = true; out = null; break; }
+            out = null; // retry without reasoning_effort, then next model
+          }
         }
+        if (!out) continue;
+        const text = workersAIText(out);
+        if (validChatText(text)) return { ok: true, text };
+        // Invalid text on this model: record the shape, then try the next fallback model.
+        lastBad = { badShape: text.trim() !== "" ? "short_reply" : "empty_content", contentLen: text.trim().length };
+      } finally {
+        clearTimeout(timer);
       }
-      if (!out) continue;
-      const text = workersAIText(out);
-      if (validChatText(text)) return { ok: true, text };
-      // Invalid text on this model: record the shape, then try the next fallback model.
-      lastBad = { badShape: text.trim() !== "" ? "short_reply" : "empty_content", contentLen: text.trim().length };
     }
+    if (!lastBad && sawTimeout) return { ok: false, status: 0 };
     return { ok: false, status: 200, ...(lastBad || {}) };
   } catch {
     return { ok: false, status: 0 };
-  } finally {
-    clearTimeout(timer);
   }
 }
 
