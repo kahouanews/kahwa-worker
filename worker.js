@@ -6245,6 +6245,11 @@ function arDateStr(dateMs) {
   return d.getUTCDate() + " " + AR_MONTH_NAMES[d.getUTCMonth()] + " " + d.getUTCFullYear();
 }
 function arCount(n, one, two, many) {
+  // Wave 6 W3-F06 (3 Dec 2026): a missing/non-numeric count fell through
+  // to `n + " " + many` and rendered literally ("undefined انتصارات").
+  // A missing field is omitted, never guessed — so arCount returns null
+  // and the caller drops that part.
+  if (typeof n !== "number" || !Number.isFinite(n)) return null;
   if (n === 0) return "بلا " + many;
   if (n === 1) return one;
   if (n === 2) return two;
@@ -6260,22 +6265,50 @@ function resultFactsBlock(facts) {
   const src = facts.source === "fotmob" ? "فوت موب" : facts.source === "verified-table" ? "القائمة الموثقة" : "ESPN";
   const tail = "استخدم هذه الحقائق لتصحيح الخبر، ولا تذكر أي رقم أو تاريخ غير موجود في الخبر أو في هذه الحقائق.";
   if (facts.kind === "score") {
-    const win = facts.winner, lose = win === facts.team ? facts.opponent : facts.team;
+    // Wave 6 W3-F06: a missing field rendered literally ("فاز null على …",
+    // "بنتيجة undefined-undefined"). Nothing is invented: a missing
+    // field is omitted — no winner is named when the winner is unknown,
+    // no scoreline is stated when either score is unknown, and a fact
+    // with no teams at all renders nothing.
+    if (!facts.team || !facts.opponent) return "";
+    const win = facts.winner;
+    const scoresOk = Number.isFinite(facts.score_for) && Number.isFinite(facts.score_against);
+    const dateTxt = facts.fixture_date ? " في " + arDateStr(new Date(facts.fixture_date + "T12:00:00Z").getTime()) : "";
+    if (win === "draw") {
+      const line = "تعادل " + facts.team + " و" + facts.opponent +
+        (scoresOk ? " بنتيجة " + facts.score_for + "-" + facts.score_against : "") + dateTxt;
+      return "الحقائق المؤكدة من " + src + ": " + line + ". " + tail;
+    }
+    if (typeof win !== "string" || !win) {
+      const line = facts.team + " و" + facts.opponent +
+        (scoresOk ? " بنتيجة " + facts.score_for + "-" + facts.score_against : "") + dateTxt;
+      return "الحقائق المؤكدة من " + src + ": " + line + ". " + tail;
+    }
+    const lose = win === facts.team ? facts.opponent : facts.team;
     const wg = win === facts.team ? facts.score_for : facts.score_against;
     const lg = win === facts.team ? facts.score_against : facts.score_for;
-    const dateTxt = facts.fixture_date ? " في " + arDateStr(new Date(facts.fixture_date + "T12:00:00Z").getTime()) : "";
-    const line = win === "draw"
-      ? "تعادل " + facts.team + " و" + facts.opponent + " بنتيجة " + facts.score_for + "-" + facts.score_against + dateTxt
-      : "فاز " + win + " على " + lose + " بنتيجة " + wg + "-" + lg + dateTxt;
+    const line = "فاز " + win + " على " + lose +
+      (scoresOk ? " بنتيجة " + wg + "-" + lg : "") + dateTxt;
     return "الحقائق المؤكدة من " + src + ": " + line + ". " + tail;
   }
   if (facts.kind === "form") {
-    return "الحقائق المؤكدة من " + src + ": " + facts.team + " في آخر " + facts.window + " مباريات: " +
-      arCount(facts.wins, "انتصار واحد", "انتصاران", "انتصارات") + "، " +
-      arCount(facts.draws, "تعادل واحد", "تعادلان", "تعادلات") + "، " +
-      arCount(facts.losses, "هزيمة واحدة", "هزيمتان", "هزائم") + ". " + tail;
+    // Wave 6 W3-F06: missing counts are omitted (arCount returns null),
+    // as is a missing window; a form fact with neither renders nothing.
+    if (!facts.team) return "";
+    const parts = [
+      arCount(facts.wins, "انتصار واحد", "انتصاران", "انتصارات"),
+      arCount(facts.draws, "تعادل واحد", "تعادلان", "تعادلات"),
+      arCount(facts.losses, "هزيمة واحدة", "هزيمتان", "هزائم"),
+    ].filter((p) => p !== null);
+    const windowTxt = Number.isFinite(facts.window) ? " في آخر " + facts.window + " مباريات" : "";
+    const countsTxt = parts.length ? ": " + parts.join("، ") : "";
+    if (!windowTxt && !countsTxt) return "";
+    return "الحقائق المؤكدة من " + src + ": " + facts.team + windowTxt + countsTxt + ". " + tail;
   }
   if (facts.kind === "manager") {
+    // Wave 6 W3-F06: same literal-rendering class — a missing name
+    // renders nothing instead of "undefined هو مدرب …".
+    if (!facts.manager || !facts.team || !facts.claimed_team) return "";
     return "الحقائق المؤكدة من " + src + ": " + facts.manager + " هو مدرب " + facts.team + "، وليس مدرب " + facts.claimed_team + ". " + tail;
   }
   return "";
@@ -7218,7 +7251,10 @@ async function publishViaScheduler(env, page, category, message, storyHash, medi
     if (res.ok) {
       if (breakers[leg.id]) { delete breakers[leg.id]; dirty = true; }
       if (dirty) await saveSchedBreakers(env, breakers);
-      log("sched_ok", { leg: leg.id });
+      // Wave 6 W3-F01: name a delayed/uncertain acceptance in the log —
+      // a Status200 "queued_for_next_day" / "still_publishing" used to
+      // log a bare sched_ok, indistinguishable from an on-time success.
+      log("sched_ok", { leg: leg.id, ...(res.code ? { code: res.code } : {}), ...(res.scheduledAt ? { scheduledAt: res.scheduledAt } : {}) });
       return { ok: true, postId: res.postId || null, leg: leg.id };
     }
     // Error 368: global pause — try NO other leg.
@@ -7637,11 +7673,13 @@ async function callVoholabs(env, page, message, dueAtMs, mediaUrl) {
 // is only attached when the complete call returns a string id —
 // an unready/failed upload fails closed. The media URL is never
 // logged (it may carry signed query params). Worst-case wall time
-// for a photo call is ~5 × FETCH_TIMEOUT_MS (image fetch + initiate
-// + PUT + complete + post); the chain budget (SCHED_CHAIN_BUDGET_MS)
-// is checked between legs, so a slow photo leg can only consume the
-// remainder of the chain, never overrun it — and this leg is rank
-// LAST, so nothing behind it is delayed.
+// for a photo call is NOT ~5 × FETCH_TIMEOUT_MS: the part loop below
+// runs partCount sequential PUTs (plus part-signing POSTs when the
+// initiate call returns only the first few URLs), each with its own
+// FETCH_TIMEOUT_MS budget — a 10-part upload is ~13 timeouts, and the
+// chain budget (SCHED_CHAIN_BUDGET_MS) is checked only between legs, so
+// this leg can overrun it several times over. The 10 MB media cap
+// bounds the bytes, not the part count.
 async function bbUploadImage(base, key, url) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
@@ -7652,6 +7690,14 @@ async function bbUploadImage(base, key, url) {
     if (!img.ok) return { ok: false, status: img.status };
     const ct = img.headers.get("content-type");
     if (ct) contentType = ct.split(";")[0].trim() || contentType;
+    // Wave 6 W3-F03 (3 Dec 2026): the content-type was trusted blindly —
+    // a 200 carrying an HTML error page (hotlink protection, signed-URL
+    // expiry page) was uploaded as an "image" and the leg proceeded to
+    // post with a broken asset. A declared non-image type fails here.
+    // (No header at all is still accepted: some origins omit it for a
+    // real image, and the type alone cannot prove the bytes are bad.)
+    const mediaType = ct ? ct.split(";")[0].trim().toLowerCase() : "";
+    if (mediaType && !mediaType.startsWith("image/")) return { ok: false, status: 200, code: "bad_media_type" };
     bytes = new Uint8Array(await img.arrayBuffer());
   } catch (e) {
     return { ok: false, code: "network", detail: String(e?.name || e).slice(0, 80) };
@@ -7659,6 +7705,13 @@ async function bbUploadImage(base, key, url) {
     clearTimeout(timer);
   }
   if (!bytes || bytes.byteLength === 0) return { ok: false, status: 200, code: "empty_media" };
+  // Wave 6 W3-F03: the whole image was buffered into Worker memory with
+  // no cap, unlike the sibling callShapeless media block which refuses
+  // buf.byteLength > 10e6 ("media_too_big"). A very large file (or a
+  // hostile/misconfigured origin) could exhaust Worker memory mid-upload
+  // — after some part PUTs may already have succeeded, leaving orphaned
+  // BrightBean media objects. Same 10 MB cap as the sibling.
+  if (bytes.byteLength > 10e6) return { ok: false, status: 200, code: "media_too_big" };
   const ctrl2 = new AbortController();
   const timer2 = setTimeout(() => ctrl2.abort(), FETCH_TIMEOUT_MS);
   let up;
@@ -8041,8 +8094,41 @@ async function callStatus200(env, page, message, storyHash, dueAtMs) {
       }
       return { ok: false, status: res.status };
     }
-    const id = j?.id || j?.data?.id || null;
-    return { ok: true, postId: id ? String(id) : null };
+    // Wave 6 W3-F01 (3 Dec 2026, verified against the live spec
+    // status200uploads.com/openapi.yaml, spec version 2026-10-06): the
+    // old code read only j.id / j.data.id, but this leg ALWAYS schedules
+    // (scheduledFor = dueAt, now+5m), and a scheduled answer is 202 with
+    // code "scheduled" whose identifier is scheduled_post_id (top-level,
+    // data, or status200) — so postId was ALWAYS null. Switch on the
+    // spec's code instead:
+    // - scheduled / queued_for_next_day: the post IS accepted (re-sending
+    //   would double-post — a 202 is "never a failure: do not send the
+    //   request again"), so ok:true with the scheduled_post_id; the code
+    //   + scheduledAt name the outcome honestly (queued means it lands
+    //   next UTC day, not in 5 min) instead of a bare on-time success.
+    // - still_publishing / schedule_unconfirmed: outcome unknown, the
+    //   post may already be live — again NOT a failure (a failure would
+    //   make the dispatcher try the next leg and double-post). The
+    //   status200 post id is returned when present; the code names the
+    //   uncertainty and the sweep's story_hash feed check stays the
+    //   backstop.
+    // - processing (no code): background upload, id in data/status200.
+    // - a 2xx with NO id anywhere is a failure, not a success (Ampli
+    //   w43-F01 pattern) — the dispatcher must try the next leg rather
+    //   than log sched_ok with nothing to audit against.
+    const code = j?.code || "";
+    const scheduledId = j?.scheduled_post_id || j?.data?.scheduled_post_id || j?.status200?.scheduled_post_id || null;
+    const postedId = j?.id || j?.data?.id || j?.post_id || j?.status200?.post_id || null;
+    const scheduledAt = j?.scheduled_at || j?.data?.scheduled_at || null;
+    if (code === "scheduled" || code === "queued_for_next_day") {
+      return { ok: true, postId: scheduledId ? String(scheduledId) : null, code, scheduledAt: scheduledAt || null };
+    }
+    if (code === "still_publishing" || code === "schedule_unconfirmed") {
+      return { ok: true, postId: postedId ? String(postedId) : null, code };
+    }
+    const id = postedId || scheduledId;
+    if (!id) return { ok: false, status: 200, detail: "status200: no post id returned" };
+    return { ok: true, postId: String(id) };
   } catch (e) {
     return { ok: false, code: "network", detail: String(e?.name || e).slice(0, 80) };
   } finally {
@@ -8542,7 +8628,15 @@ async function callHermoso(env, page, message, dueAtMs, mediaUrl) {
 // are never read again.)
 const shapelessProbeMarker = (page) => "kahwa:shapeless_probe_done:" + page;
 const hermosoProbeMarker = (page) => "kahwa:hermoso_probe_done:" + page;
-const LEG_PROBE_DATE_ISO = "2027-06-01T10:00:00Z";
+// Wave 6 W3-F02 (3 Dec 2026): the probe date was a hardcoded
+// 2027-06-01 — after that day both probes would schedule their test
+// post in the past (provider 400 / past-dated draft). Same fix as
+// w41-F02 for the Voholabs probe: compute the date 180 days out, so the
+// "far-future date, then delete immediately" premise holds indefinitely.
+const LEG_PROBE_DAYS_OUT = 180;
+function legProbeDateISO(nowMs = Date.now()) {
+  return new Date(nowMs + LEG_PROBE_DAYS_OUT * 24 * 3600 * 1000).toISOString();
+}
 
 async function shapelessDryRunProbe(env, page) {
   let done = null;
@@ -8559,7 +8653,7 @@ async function shapelessDryRunProbe(env, page) {
   try {
     const r = await fetchWithTimeout("https://shapelessai.com/api/posts", {
       method: "POST", headers: A,
-      body: JSON.stringify({ connectionId: conn, postText: "[TEST — Kahwa] dry-run probe (2027, deleted immediately)", scheduledAt: LEG_PROBE_DATE_ISO, visibility: "draft" }),
+      body: JSON.stringify({ connectionId: conn, postText: "[TEST — Kahwa] dry-run probe (far-future draft, deleted immediately)", scheduledAt: legProbeDateISO(), visibility: "draft" }),
     });
     const d = await r.json().catch(() => ({}));
     if (!r.ok || !d?.id) {
@@ -8597,7 +8691,7 @@ async function hermosoDryRunProbe(env, page) {
   try {
     const r = await fetchWithTimeout("https://app.hermoso.ai/v1/posts", {
       method: "POST", headers: A,
-      body: JSON.stringify({ channels: ["facebook"], caption: "[TEST — Kahwa] dry-run probe (2027 draft, deleted immediately)", scheduled_at: LEG_PROBE_DATE_ISO, visibility: "draft", targets: { pageId } }),
+      body: JSON.stringify({ channels: ["facebook"], caption: "[TEST — Kahwa] dry-run probe (far-future draft, deleted immediately)", scheduled_at: legProbeDateISO(), visibility: "draft", targets: { pageId } }),
     });
     const d = await r.json().catch(() => ({}));
     if (!r.ok || !d?.id) {
@@ -8710,7 +8804,18 @@ async function checkKillSwitches(env) {
   if (off === "1") return { ok: false, reason: "operator off flag" };
   let fbBlock;
   try { fbBlock = await env.KAHWA_STATE.get("kahwa:fb_block", "json"); } catch { return { ok: false, reason: "kill switch read failed" }; }
-  if (fbBlock && fbBlock.until > now) return { ok: false, reason: "facebook blocked" };
+  // Wave 6 W3-F05 (3 Dec 2026): the w6w40 fix made a KV READ FAILURE
+  // fail closed, but a malformed VALUE still failed open. KV "json"
+  // parses any valid JSON, so "1", 123, true, or {"until": "<string>"}
+  // made fbBlock.until undefined/NaN and the guard silently passed.
+  // A kill switch must treat "record present but uninterpretable" the
+  // same as "record unreadable": fail closed. (Absent = null = no block.)
+  if (fbBlock !== null && fbBlock !== undefined) {
+    if (typeof fbBlock !== "object" || Array.isArray(fbBlock) || typeof fbBlock.until !== "number" || !Number.isFinite(fbBlock.until)) {
+      return { ok: false, reason: "facebook block unreadable" };
+    }
+    if (fbBlock.until > now) return { ok: false, reason: "facebook blocked" };
+  }
   return { ok: true };
 }
 
