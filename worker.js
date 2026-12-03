@@ -6053,6 +6053,14 @@ function repairLegs(env, overrides) {
 // here: the main walk already records quality failures (§2e(i)); a
 // repair miss just falls through to re-pick.
 async function repairSlotLlm(env, picked, draftText, deadlineMs) {
+  // Round-9 RV-020: an omitted deadline used to mean "walk unbounded".
+  // The sole production caller (slotLadder, main 6411) always passes
+  // one (deadline = Date.now() + SLOT_LADDER_DEADLINE_MS), so the
+  // unbounded path was reachable only from a future/test caller — but
+  // repairSlotLlm is exported, so default explicitly to the whole-slot
+  // budget measured from call start instead of leaving the walk
+  // open-ended. An explicit deadline (including 0) is honoured as-is.
+  const effectiveDeadlineMs = deadlineMs ?? Date.now() + SLOT_LADDER_DEADLINE_MS;
   const overrides = await loadModelOverrides(env);
   const breakers = await loadBreakers(env);
   const legs = repairLegs(env, overrides);
@@ -6061,11 +6069,10 @@ async function repairSlotLlm(env, picked, draftText, deadlineMs) {
     // 2026-12-01 (wave 6 w6w31, w35-F01): honour the whole-slot LLM
     // deadline (SLOT_LADDER_DEADLINE_MS) — stop between legs once it
     // is past, so a repair started inside the budget cannot overrun
-    // it by whole extra leg calls. deadlineMs is optional; a call
-    // without it walks as before. (A single leg call can still run
+    // it by whole extra leg calls. (A single leg call can still run
     // past the deadline — each leg has its own 8 s cap, except
     // workers-ai, which PR #117 bounds — the walk itself is bounded.)
-    if (deadlineMs != null && Date.now() >= deadlineMs) { log("llm_repair_skip", { leg: leg.id, reason: "slot deadline passed" }); return null; }
+    if (Date.now() >= effectiveDeadlineMs) { log("llm_repair_skip", { leg: leg.id, reason: "slot deadline passed" }); return null; }
     if (leg.testFlag && (env[leg.testFlag] || "false") !== "true") { log("llm_repair_skip", { leg: leg.id, reason: "test-first flag off" }); continue; }
     if (leg.kind === "none") { log("llm_repair_skip", { leg: leg.id, reason: "no call shape" }); continue; }
     if (leg.kind === "workers-ai") {
