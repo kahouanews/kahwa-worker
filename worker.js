@@ -8120,7 +8120,10 @@ async function publishViaScheduler(env, page, category, message, storyHash, medi
       }
       if (res.code === "missing_page_binding") {
         log("sched_skip", { leg: leg.id, reason: "missing page binding" });
-        noteSkip(leg.id, "no_channel");
+        // BrightBean is Haya-only by design: its missing_page_binding
+        // is a page-coverage refusal (page_unsupported), not a missing
+        // channel. Every other leg's is a missing channel/account.
+        noteSkip(leg.id, leg.kind === "brightbean" ? "page_unsupported" : "no_channel");
         continue;
       }
       // Past this point the leg genuinely ran (a missing page binding is
@@ -8212,7 +8215,7 @@ async function publishViaScheduler(env, page, category, message, storyHash, medi
       try { await env.KAHWA_STATE.put(idemKey, JSON.stringify({ postId: w.postId, leg: w.leg, outcome: "posted_with_media", at: Date.now() }), { expirationTtl: KV_TTL_SLOT_S }); } catch { log("photo_idem_write_fail", { slot: slotId || null, category, page, leg: w.leg }); }
     }
     log("photo_published", { slot: slotId || null, category, page, leg: w.leg, postId: w.postId });
-    return { ok: true, postId: w.postId, leg: w.leg, photoOutcome: { state: "done", decision: "posted_with_media", leg: w.leg, postId: w.postId } };
+    return { ok: true, postId: w.postId, leg: w.leg, photoOutcome: { state: "done", decision: "posted_with_media", leg: w.leg, postId: w.postId, legsTried: w.legsTried } };
   }
   if (w.status === "blocked") {
     return { ok: false, isBlock: true, code: w.code, detail: w.detail };
@@ -8256,13 +8259,13 @@ async function publishViaScheduler(env, page, category, message, storyHash, medi
     if (decision.state === "failed_photo") {
       log("failed_photo", { slot: slotId || null, category, page, decision: decision.decision, attempt: photoAttempt });
     }
-    return { ok: false, photoOutcome: { state: decision.state, decision: decision.decision, legsTried, attempts: photoAttempt, firstAttemptAt: photoFirstAttemptAt, lastError, downgradeAttempted: true } };
+    return { ok: false, photoOutcome: { state: decision.state, decision: decision.decision, legsTried, attempts: photoAttempt, firstAttemptAt: photoFirstAttemptAt, lastError, mediaUrl: photoMedia, downgradeAttempted: true } };
   }
   if (decision.state === "failed_photo") {
     log("failed_photo", { slot: slotId || null, category, page, decision: decision.decision, attempt: photoAttempt });
-    return { ok: false, photoOutcome: { state: "failed_photo", decision: decision.decision, legsTried, attempts: photoAttempt, firstAttemptAt: photoFirstAttemptAt, lastError } };
+    return { ok: false, photoOutcome: { state: "failed_photo", decision: decision.decision, legsTried, attempts: photoAttempt, firstAttemptAt: photoFirstAttemptAt, lastError, mediaUrl: photoMedia } };
   }
-  return { ok: false, photoOutcome: { state: "held_photo_pending", decision: null, legsTried, attempts: photoAttempt, firstAttemptAt: photoFirstAttemptAt, lastError } };
+  return { ok: false, photoOutcome: { state: "held_photo_pending", decision: null, legsTried, attempts: photoAttempt, firstAttemptAt: photoFirstAttemptAt, lastError, mediaUrl: photoMedia } };
 }
 // Buffer Free (rank 1): GraphQL, single endpoint, always POST,
 // Bearer personal API key. createPost with dueAt +
