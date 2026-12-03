@@ -11020,7 +11020,17 @@ function eventMatchesTitle(title, events, nowMs = Date.now()) {
 async function claimBreakingEvent(env, date, title, hash, nowMs = Date.now(), identityText) {
   const clean = String(title || "").trim();
   if (!clean) return true;
-  const events = await readBreakingEvents(env, date, nowMs);
+  // Wave 6 W4-F3 (w60-F02/F03 mirror): the lenient reader returns []
+  // on a KV rejection / corrupt payload, and the put below then
+  // overwrote the day's whole legacy history with this one claim.
+  // Read strictly and return false WITHOUT putting when the read
+  // cannot be trusted.
+  let events;
+  try {
+    events = await readBreakingEventsStrict(env, date, nowMs);
+  } catch {
+    return false; // unreadable set — never overwrite it with one entry
+  }
   const identity = extractStoryIdentity(identityText || clean, "");
   if (eventMatchesTitle(clean, events, nowMs)) {
     // Already claimed/recorded in the legacy set: still mirror it
@@ -11040,7 +11050,16 @@ async function recordBreakingEvent(env, date, title, hash, identityText) {
   const clean = String(title || "").trim();
   if (!clean) return true;
   const nowMs = Date.now();
-  const events = await readBreakingEvents(env, date, nowMs);
+  // Wave 6 W4-F3 (w60-F02/F03 mirror): see claimBreakingEvent — the
+  // lenient read turned a KV rejection / corrupt payload into an
+  // empty list that this writer then overwrote the day's history
+  // with. Read strictly; return false WITHOUT putting on failure.
+  let events;
+  try {
+    events = await readBreakingEventsStrict(env, date, nowMs);
+  } catch {
+    return false; // unreadable set — never overwrite it with one entry
+  }
   const now = new Date(nowMs).toISOString();
   const record = { title: clean, hash: hash || null, at: now };
   // A same-hash claim (written by claimBreakingEvent for this post)
