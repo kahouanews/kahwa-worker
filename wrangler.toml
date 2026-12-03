@@ -1,5 +1,8 @@
 # Kahwa — Cloudflare Worker: TEXT-ONLY backup publishing leg.
-# Deployed via Git: connected to Cloudflare Workers Builds (repo kahouanews/kahwa-worker, branch main) — 2026-11-08.
+# Deploy: manual via `wrangler deploy` — NOT Workers Builds: merging
+# cannot auto-deploy (no Workers Builds config on kahwa-worker,
+# 404 error 12040). K1-F09 (2026-12-03): the old line claimed a Builds
+# connection that does not exist.
 # Part 4 of the Kahwa FINAL CHAIN (2026-11-07).
 #
 # Deploy:  npx wrangler deploy
@@ -186,15 +189,17 @@ VOHO_CHANNEL_ID_SPORTS = "cmwgp6afx0743lmau7nud1ns7"  # Voholabs channel for Kah
 # these 2 vars + the BRIGHTBEAN_API_KEY secret made 67. Round-4 freed
 # 3 vars first (SHAPELESS_TEST_ENABLED, LLM_OVH_MODEL,
 # LLM_OPENROUTER_ENDPOINT — all behaviour-neutral, code defaults
-# identical), so this file is now 38 plain vars; with the
-# BRIGHTBEAN_API_KEY secret set live the worker is back at 64
-# (38 plain + 26 secrets). Do NOT add a binding without freeing one.
+# identical), so this file is now 36 plain vars (tomllib recount,
+# 3 Dec 2026 — the "38" above was stale); with the
+# BRIGHTBEAN_API_KEY secret set live the worker has 62 vars
+# (36 plain + 26 secret), 2 spare slots under the 64-var Free cap.
+# Total bindings live are 64 (62 vars + 1 AI + 1 KV).
 BRIGHTBEAN_CHANNEL_ID = "3f3a9813-419c-4a4b-bec1-58de07284af4"
 BRIGHTBEAN_ENABLED = "true"
 WOOP_TEST_ENABLED = "true"
 WOOPSOCIAL_ACCOUNT_ID_SPORTS = "193159089465851904"
 WOOPSOCIAL_ACCOUNT_ID_NEWS = "193290403296837632"
-BUFFER_CHANNEL_ID_SPORTS = "6b083dab8541f09ecbb01000"  # Buffer channel for Kahwa sports — revives the rank-1 scheduler leg for Sports (key "Kahwa-workers" alive to 2027-11-11; all 3 channels verified live 2026-11-26; corrected — the first version pinned a wrong id that is not in this Buffer org); plain var, not a secret.
+BUFFER_CHANNEL_ID_SPORTS = "6b083dab8541f09ecbb01000"  # Buffer channel for Kahwa sports — revives the rank-1 scheduler leg for Sports (key "kahwa-worker-new" ends GlUA, expires 2027-12-03, set live 3 Dec 2026; all 3 channels verified live 2026-11-26; corrected — the first version pinned a wrong id that is not in this Buffer org); plain var, not a secret.
 BUFFER_CHANNEL_ID_NEWS = "6ae2134d2f1f5ed648fd6f66"  # Buffer channel for Kahwa news (pre-existing channel).
 BUFFER_CHANNEL_ID_HAYA = "6b083dab8541f09ecbb00ffe"  # Buffer channel for Haya tech (connected 2026-11-26).
 STATUS200_ENDPOINT = "https://status200uploads.com/api/v2/posts"
@@ -342,8 +347,9 @@ FB_PAGE_ID_HAYA = "1319960804543916"
 #   WOOPSOCIAL_API_KEY   WoopSocial API key — scheduler rank 2, TEST-FIRST ONLY
 #                        (used only when WOOP_TEST_ENABLED="true"; the Buffer
 #                        replacement — free, unlimited Facebook posts)
-#   BUFFER_API_KEY       Buffer personal API key — scheduler rank 1 (key "Kahwa-workers"
-#                        ends JcE4, expires 2027-11-11; set live 21 Nov 2026 via API PUT.
+#   BUFFER_API_KEY       Buffer personal API key — scheduler rank 1 (key "kahwa-worker-new"
+#                        ends GlUA, expires 2027-12-03; set live 3 Dec 2026 via API PUT.
+#                        Rotated 3 Dec 2026 — the old key ended JcE4, expired 2027-11-11.
 #                        NOTE: no BUFFER_API_KEY binding existed live when checked 21 Nov
 #                        2026 — the kahwa-github W5ZB key in the morning reports is NOT in
 #                        the account's key list (creation emails exist, key itself absent).
