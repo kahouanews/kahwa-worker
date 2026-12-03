@@ -7321,6 +7321,14 @@ const VOHO_PROBE_DAYS_OUT = 180;
 function vohoProbeDateMs(nowMs = Date.now()) {
   return nowMs + VOHO_PROBE_DAYS_OUT * 24 * 3600 * 1000;
 }
+// Round-9 RV-025: the orphan key must OUTLIVE the probe's 180-day due
+// horizon (vohoProbeDateMs) — the old 180-day TTL had zero margin, so
+// any delay or clock skew could let the key expire before the due date.
+// 200 days gives 20 days of margin and stays well under the KV 365-day
+// max TTL (31,536,000 s). The orphan only needs to survive until a later
+// probe run retries the delete (the done marker stays unset, so the
+// probe is retried on the next run), so 200 days is ample.
+const VOHO_PROBE_ORPHAN_TTL_DAYS = 200;
 async function vohoDryRunPhotoProbe(env, page, imageUrl) {
   let done = null;
   try {
@@ -7363,7 +7371,12 @@ async function vohoDryRunPhotoProbe(env, page, imageUrl) {
     log("voho_photo_probe_skip", { leg: "voholabs", reason: "no channel for page" });
     return;
   }
-  const res = await callVoholabs(env, page, "[TEST — Kahwa] photo probe (dry-run, to be deleted)", vohoProbeDateMs(), imageUrl);
+  // Round-9 RV-028: the probe message used to be one fixed string. A
+  // real post could in principle carry the exact same text, so append a
+  // per-run token (epoch ms) — no real post carries
+  // "[TEST — Kahwa] photo probe (dry-run, to be deleted) #<epoch-ms>".
+  const probeMessage = "[TEST — Kahwa] photo probe (dry-run, to be deleted) #" + Date.now();
+  const res = await callVoholabs(env, page, probeMessage, vohoProbeDateMs(), imageUrl);
   if (!res.ok) {
     log("voho_photo_probe_failed", { leg: "voholabs", status: res.status || 0, code: res.code || "" });
     return;
@@ -7380,9 +7393,10 @@ async function vohoDryRunPhotoProbe(env, page, imageUrl) {
     // w41-F01: persist the orphaned post id so a later probe run can
     // delete it instead of scheduling a second test post. The done
     // marker stays unset (as before) so the probe is retried. The
-    // 180-day TTL covers the probe's due date (see vohoProbeDateMs).
+    // 200-day TTL covers the probe's due date with margin (see
+    // VOHO_PROBE_ORPHAN_TTL_DAYS).
     log("voho_probe_orphan", { leg: "voholabs", postId: res.postId, deleteStatus: del.status || 0 });
-    await env.KAHWA_STATE.put(VOHO_PROBE_ORPHAN_KEY, JSON.stringify({ postId: res.postId }), { expirationTtl: 180 * 24 * 3600 }).catch(() => {});
+    await env.KAHWA_STATE.put(VOHO_PROBE_ORPHAN_KEY, JSON.stringify({ postId: res.postId }), { expirationTtl: VOHO_PROBE_ORPHAN_TTL_DAYS * 24 * 3600 }).catch(() => {});
   }
 }
 
