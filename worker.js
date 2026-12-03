@@ -10024,6 +10024,20 @@ async function getDailyTextCount(env, page, date) {
   return Number.isFinite(n) && n >= 0 ? n : 0;
 }
 
+// Wave 6 W5-F3 (w76-F01 pattern): the fail-CLOSED count read for
+// the POST /burst plan. getDailyTextCount above is fail-open (a KV
+// rejection / corrupt value reads as 0), so a burst request during a
+// KV outage planned as if nothing had posted all day — 200
+// burst-started with posted_today:0 and planned:2. The endpoint must
+// refuse to plan when the count is unreadable, instead of planning
+// blind.
+async function getDailyTextCountStrict(env, page, date) {
+  const raw = await env.KAHWA_STATE.get(countKey(page, date));
+  const n = parseInt(raw || "0", 10);
+  if (!Number.isFinite(n) || n < 0) throw new Error("invalid daily count");
+  return n;
+}
+
 // ------------------------------------------------------------------
 // DESK posts — POST /desk-post (P12-followup 2026-11-18).
 // One staged desk story (newsroom desk_publish.py) becomes one
@@ -14802,7 +14816,18 @@ export default {
       if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return Response.json({ ok: false, error: "date must be YYYY-MM-DD" }, { status: 400 });
       if (!Number.isInteger(wanted) || wanted < 1) return Response.json({ ok: false, error: "count must be a positive integer" }, { status: 400 });
       const cap = dailyTextCap(env);
-      const count = await getDailyTextCount(env, page, date);
+      // Wave 6 W5-F3: plan from the fail-closed count read. A KV
+      // rejection / corrupt value is a 503 — the endpoint refuses to
+      // plan blind instead of answering burst-started with
+      // posted_today:0 during an outage. runBurst's internal re-reads
+      // stay on the lenient reader: they are bounded by the
+      // already-computed planned count and cannot overshoot it.
+      let count;
+      try {
+        count = await getDailyTextCountStrict(env, page, date);
+      } catch (e) {
+        return Response.json({ ok: false, error: "daily count unavailable", detail: String(e?.message || e) }, { status: 503 });
+      }
       const remaining = Math.max(0, cap - count);
       const planned = Math.min(wanted, burstMaxPerCall(env), remaining);
       if (planned <= 0) {
