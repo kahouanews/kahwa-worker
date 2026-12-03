@@ -8028,6 +8028,14 @@ async function callAmpli(env, page, message, storyHash, dueAtMs) {
 // SHAPELESS_CONN_<PAGE> override; the map is the verified fallback.
 // The IDs are NOT in wrangler.toml on purpose: the worker is at
 // ~62/64 bindings (Free cap) — adding 3 more vars is not free.
+// Round-9 RV-030: the fallback is LOAD-BEARING today — no
+// SHAPELESS_CONN_<PAGE> vars exist live at all — so every fallback use
+// is logged (shapeless_conn_fallback, page only) to make staleness
+// countable. To wire via env (owed live step): set
+// SHAPELESS_CONN_NEWS=c27c9864-3383-4e89-8ee1-0d964eb0660f,
+// SHAPELESS_CONN_SPORTS=156f60a5-0199-483a-9dba-3d399b14c51d,
+// SHAPELESS_CONN_HAYA=be80bab3-0559-450e-aa4f-15f5006e9bbf
+// (values = the map below; public IDs, verified 2026-11-14).
 const SHAPELESS_CONN_BY_PAGE = {
   news: "c27c9864-3383-4e89-8ee1-0d964eb0660f",
   sports: "156f60a5-0199-483a-9dba-3d399b14c51d",
@@ -8037,6 +8045,17 @@ const SHAPELESS_CONN_BY_PAGE = {
 // the page directly. FB_PAGE_ID_<PAGE> vars override; the map is the
 // verified fallback — load-bearing while the vars are still
 // REPLACE_WITH_* placeholders live.
+// Round-9 RV-030: the fallback is LOAD-BEARING today — live
+// FB_PAGE_ID_NEWS/SPORTS are still REPLACE_WITH_* placeholders, and
+// FB_PAGE_ID_HAYA does not exist at all (the existing FB_PAGE_ID_TECH
+// serves the direct-posting path, not this leg: the leg looks up
+// FB_PAGE_ID_<page> with page in news/sports/haya). Every fallback use
+// is logged (hermoso_page_fallback, page only) to make staleness
+// countable. To wire via env (owed live step): set
+// FB_PAGE_ID_NEWS=1421674611030655,
+// FB_PAGE_ID_SPORTS=1376897938841799,
+// FB_PAGE_ID_HAYA=1319960804543916 (new var)
+// (values = the map below; public Page IDs, verified 2026-11-14).
 const HERMOSO_PAGE_BY_PAGE = {
   news: "1421674611030655",
   sports: "1376897938841799",
@@ -8044,40 +8063,83 @@ const HERMOSO_PAGE_BY_PAGE = {
 };
 
 const SHAPELESS_DAY_CAP = 10;    // Free: 10 posts per UTC day, all pages
+// Round-9 RV-027: the UTC day/month keys below MATCH the provider
+// reset for Shapeless — VERIFIED 3 Dec 2026 against the vendor docs
+// (shapelessai.com/docs + /free: "10 posts a day, 60 a month, counted
+// on the UTC day and month each post goes out in"; a 402
+// free_daily_cap / free_monthly_cap carries resetsAt, honoured by the
+// 402 arm in callShapeless). No TZ fix was needed here; this comment
+// is the verification record.
 const SHAPELESS_MONTH_CAP = 125; // Free: 125 credits/month, all pages
 const HERMOSO_MONTH_CAP = 5;     // Free: 5 posts per calendar month, all pages
+// Round-9 RV-027: the Hermoso month TZ is UNVERIFIED — no monthly
+// reset is stated in the current vendor docs (Free is stated as 10
+// posts total on 3 channels, with no reset); the UTC-month key is kept
+// as the conservative per-month approximation and the provider's
+// 402/refusal is the backstop (the 402 arm below fails closed until
+// next UTC month start). Owed live check: confirm the reset against
+// the live Hermoso account (usage endpoint / a 402 resetsAt
+// observation). NOTE: the vendor's current "10 posts total" Free
+// allowance is stricter over time than this 5/month local cap — the
+// local counter is a per-month guard only, not the provider limit.
 
 function shapelessConnFor(env, page) {
   const v = env["SHAPELESS_CONN_" + String(page || "").toUpperCase()] || "";
   if (v && !v.startsWith("REPLACE_WITH_")) return v;
-  return SHAPELESS_CONN_BY_PAGE[page] || "";
+  const fb = SHAPELESS_CONN_BY_PAGE[page] || "";
+  if (fb) log("shapeless_conn_fallback", { leg: "shapeless", page: String(page || "") });
+  return fb;
 }
 function hermosoPageIdFor(env, page) {
   const v = env["FB_PAGE_ID_" + String(page || "").toUpperCase()] || "";
   if (v && !v.startsWith("REPLACE_WITH_")) return v;
-  return HERMOSO_PAGE_BY_PAGE[page] || "";
+  const fb = HERMOSO_PAGE_BY_PAGE[page] || "";
+  if (fb) log("hermoso_page_fallback", { leg: "hermoso", page: String(page || "") });
+  return fb;
 }
 
 // Shared-budget counters (KAHWA_STATE). Keys:
 //   kahwa:shapeless-day:<YYYY-MM-DD UTC>   (TTL 48 h)
 //   kahwa:shapeless-month:<YYYY-MM UTC>     (TTL 40 d)
 //   kahwa:hermoso-month:<YYYY-MM UTC>       (TTL 40 d)
+// Round-9 RV-026: a corrupt/unreadable counter used to read as 0,
+// silently — a non-numeric KV value (NaN) or a KV error reset the
+// counter and allowed over-posting up to the cap again. Corruption now
+// surfaces: budgetRead returns -1 (distinct from any valid count) and
+// logs budget_read_corrupt {key, reason} (never the value). All cap
+// gates treat a negative read as exhausted (fail-closed); claim/refund
+// refuse to write over a corrupt counter (budget_claim_blocked /
+// budget_refund_blocked) instead of laundering it back to a fresh 1/0.
 async function budgetRead(env, key) {
   if (!env.KAHWA_STATE) return 0;
+  let raw;
   try {
-    const n = parseInt((await env.KAHWA_STATE.get(key)) || "0", 10);
-    return Number.isFinite(n) && n > 0 ? n : 0;
-  } catch { return 0; }
+    raw = await env.KAHWA_STATE.get(key);
+  } catch (e) {
+    log("budget_read_corrupt", { key, reason: "kv_error", detail: String(e?.name || e).slice(0, 80) });
+    return -1;
+  }
+  if (raw == null || raw === "") return 0;
+  const n = parseInt(String(raw), 10);
+  if (!Number.isFinite(n) || n < 0) {
+    log("budget_read_corrupt", { key, reason: "corrupt_value" });
+    return -1;
+  }
+  return n;
 }
 async function budgetClaim(env, key, ttlS) {
   if (!env.KAHWA_STATE) return 1;
-  const n = (await budgetRead(env, key)) + 1;
+  const cur = await budgetRead(env, key);
+  if (cur < 0) { log("budget_claim_blocked", { key, reason: "corrupt_counter" }); return -1; }
+  const n = cur + 1;
   try { await env.KAHWA_STATE.put(key, String(n), { expirationTtl: ttlS }); } catch (e) { log("budget_write_failed", { key, op: "claim", detail: String(e?.name || e).slice(0, 80) }); }
   return n;
 }
 async function budgetRefund(env, key, ttlS) {
   if (!env.KAHWA_STATE) return;
-  const n = Math.max(0, (await budgetRead(env, key)) - 1);
+  const cur = await budgetRead(env, key);
+  if (cur < 0) { log("budget_refund_blocked", { key, reason: "corrupt_counter" }); return; }
+  const n = Math.max(0, cur - 1);
   try { await env.KAHWA_STATE.put(key, String(n), { expirationTtl: ttlS }); } catch (e) { log("budget_write_failed", { key, op: "refund", detail: String(e?.name || e).slice(0, 80) }); }
 }
 function utcDayKey() { return new Date().toISOString().slice(0, 10); }
@@ -8118,11 +8180,16 @@ async function callShapeless(env, page, message, dueAtMs, mediaUrl) {
   if (!key || !conn) return { ok: false, code: !key ? "not_configured" : "missing_page_binding" };
   const dayKey = "kahwa:shapeless-day:" + utcDayKey();
   const monthKey = "kahwa:shapeless-month:" + utcMonthKey();
-  if ((await budgetRead(env, dayKey)) >= SHAPELESS_DAY_CAP) {
-    return { ok: false, status: 402, dailyExhausted: true, resetAt: nextUtcMidnightMs(Date.now()), detail: "shapeless: daily cap reached" };
+  const dayN = await budgetRead(env, dayKey);
+  if (dayN < 0 || dayN >= SHAPELESS_DAY_CAP) {
+    // Round-9 RV-026: a negative read means the counter is corrupt /
+    // unreadable — fail CLOSED (block the post) instead of treating it
+    // as 0 and over-posting.
+    return { ok: false, status: 402, dailyExhausted: true, resetAt: nextUtcMidnightMs(Date.now()), detail: dayN < 0 ? "shapeless: daily budget unreadable" : "shapeless: daily cap reached" };
   }
-  if ((await budgetRead(env, monthKey)) >= SHAPELESS_MONTH_CAP) {
-    return { ok: false, status: 402, dailyExhausted: true, resetAt: nextMonthStartMs(Date.now()), detail: "shapeless: monthly credit cap reached" };
+  const monthN = await budgetRead(env, monthKey);
+  if (monthN < 0 || monthN >= SHAPELESS_MONTH_CAP) {
+    return { ok: false, status: 402, dailyExhausted: true, resetAt: nextMonthStartMs(Date.now()), detail: monthN < 0 ? "shapeless: monthly budget unreadable" : "shapeless: monthly credit cap reached" };
   }
   const base = "https://shapelessai.com/api";
   const A = { authorization: "Bearer " + String(key).trim(), "user-agent": "kahwa-worker" };
@@ -8236,8 +8303,12 @@ async function callHermoso(env, page, message, dueAtMs, mediaUrl) {
   const pageId = hermosoPageIdFor(env, page);
   if (!key || !pageId) return { ok: false, code: !key ? "not_configured" : "missing_page_binding" };
   const monthKey = "kahwa:hermoso-month:" + utcMonthKey();
-  if ((await budgetRead(env, monthKey)) >= HERMOSO_MONTH_CAP) {
-    return { ok: false, status: 402, dailyExhausted: true, resetAt: nextMonthStartMs(Date.now()), detail: "hermoso: monthly cap reached" };
+  const monthN = await budgetRead(env, monthKey);
+  if (monthN < 0 || monthN >= HERMOSO_MONTH_CAP) {
+    // Round-9 RV-026: a negative read means the counter is corrupt /
+    // unreadable — fail CLOSED (block the post) instead of treating it
+    // as 0 and over-posting.
+    return { ok: false, status: 402, dailyExhausted: true, resetAt: nextMonthStartMs(Date.now()), detail: monthN < 0 ? "hermoso: monthly budget unreadable" : "hermoso: monthly cap reached" };
   }
   const base = "https://app.hermoso.ai/v1";
   const A = { authorization: "Bearer " + String(key).trim(), "user-agent": "kahwa-worker" };
@@ -8978,8 +9049,12 @@ async function searchYoucom(env, page) {
   const query = KEENABLE_QUERIES[category] || KEENABLE_QUERIES.news;
   const key = YOUCOM_DAY_KEY + utcDayKey();
   try {
-    if ((await budgetRead(env, key)) >= YOUCOM_DAILY_CAP) {
-      log("search_youcom_cap", { page, cap: YOUCOM_DAILY_CAP });
+    const youN = await budgetRead(env, key);
+    // Round-9 RV-026: a negative read means the counter is corrupt /
+    // unreadable — fail CLOSED (no search) instead of treating it as 0
+    // and burning provider quota past the cap.
+    if (youN < 0 || youN >= YOUCOM_DAILY_CAP) {
+      log("search_youcom_cap", { page, cap: YOUCOM_DAILY_CAP, reason: youN < 0 ? "corrupt_counter" : "cap" });
       return [];
     }
   } catch { /* cap read is best-effort; proceed */ }
