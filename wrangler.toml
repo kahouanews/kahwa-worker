@@ -41,7 +41,9 @@ WORKER_ENABLED = "true"        # "false" = Worker does nothing at all (second ki
 HAYA_POST_ENABLED = "true"    # "false" = Haya (tech) slots are CHECK-ONLY: the Worker never posts for Haya (GLUE.md §1.2 — no verified Haya publish step). Flip to "true" only when a Haya publish step is confirmed and the owner approves.
 NEWS_POST_ENABLED = "false"   # owner-ordered NEWS STOP 21 Nov 2026 19:37 CET: "false" = the Worker never posts for News (slots, /burst, /desk-post, /slot-check, sweep, /run). Haya keeps publishing. Flip back to "true" ONLY on the owner's order.
 SPORTS_POST_ENABLED = "false" # owner-ordered SPORTS STOP 30 Nov 2026 00:46 CET: "false" = the Worker never posts for Sports (slots, /burst, breaking, /slot-check, sweep, /run). Fail-closed default in worker.js: an unset var stops Sports too. Flip back to "true" ONLY on the owner's order.
-HAYA_HC_CHECK_UUID = "2f5c74cde011967010ad4824ea575c808ce69bf4"  # Hermes T2 (radical-2 2026-11-19): Healthchecks ping key for haya-0800 — NOT a secret; plain var so the Worker can ping it. Keep in sync with the literal fallback in hcPingHaya (worker.js).
+# HAYA_HC_CHECK_UUID REMOVED 3 Dec 2026 (RV-030, Momo's order): freed one var slot at the 64-var Workers Free ceiling.
+# Behaviour-neutral: live value was identical to the code default in hcPingHaya (worker.js), so the Haya
+# Healthchecks ping is unchanged. Do NOT re-add without freeing a slot.
 
 # CAPACITY (vs schedule — see worker.js CAPACITY note):
 # The scheduled rate is 12 slots/day per page (8 full posts via
@@ -50,7 +52,8 @@ HAYA_HC_CHECK_UUID = "2f5c74cde011967010ad4824ea575c808ce69bf4"  # Hermes T2 (ra
 # two vars bound it. Defaults = the scheduled rate; raise ONLY
 # deliberately, with measurement.
 DAILY_TEXT_CAP_PER_PAGE = "12"  # max Worker text posts per page per day (burst leg enforces it; slots are capped structurally at 12 by their KV keys)
-BURST_MAX_PER_CALL = "2"        # max posts per /burst call (CPU: ~2–4 ms per post of a 10 ms cap)
+# BURST_MAX_PER_CALL REMOVED 3 Dec 2026 (RV-030, Momo's order): freed one var slot at the 64-var Workers Free ceiling.
+# Behaviour-neutral: live value was "2", identical to the code default (burstMaxPerCall, worker.js). Do NOT re-add without freeing a slot.
 
 # LLM legs — FIXED ordered chain in worker.js (llmLegs), BEST→WEAKEST,
 # new legs on top, old legs below as the safety net (owner rule
@@ -96,8 +99,10 @@ BURST_MAX_PER_CALL = "2"        # max posts per /burst call (CPU: ~2–4 ms per 
 # chat/completions, model "glm-4.7-flash". Third-party rate hints
 # (~1 QPS, ~1,000 calls/day) are UNOFFICIAL.
 ZAI_TEST_ENABLED = "true"  # UNGATED 2026-11-10 (LLM revive) — ZAI_API_KEY IS set as a Worker secret (live settings read 30 Nov 2026), so the leg is live and firing (test-first), NOT skipping for "no key". Z.ai account exists since 2026-11-08.
-LLM_ZAI_MODEL = "glm-4.7-flash"
-LLM_ZAI_ENDPOINT = "https://api.z.ai/api/paas/v4/chat/completions"
+# LLM_ZAI_MODEL REMOVED 3 Dec 2026 (RV-030, Momo's order): freed one var slot at the 64-var Workers Free ceiling.
+# Behaviour-neutral: live value was "glm-4.7-flash", identical to the code default (m() helper, worker.js). Do NOT re-add without freeing a slot.
+# LLM_ZAI_ENDPOINT REMOVED 3 Dec 2026 (RV-030, Momo's order): freed one var slot at the 64-var Workers Free ceiling.
+# Behaviour-neutral: live value was "https://api.z.ai/api/paas/v4/chat/completions", identical to the code default (v() helper, worker.js). Do NOT re-add without freeing a slot.
 # Fanar (rank 2, TEST-FIRST): Fanar-C-2-27B, 50 RPM; FANAR_API_KEY is set.
 # UNGATED 2026-11-10 (LLM revive). Key dies after 90 days idle — weekly ping needed.
 # CORRECTION 2026-11-22: the 21 Nov note claiming the flag was dead (0 refs)
@@ -151,6 +156,11 @@ VOHO_TEST_ENABLED = "true"
 # dry-run probe L9604, leg check L10206 — all `|| "false"`), so the
 # Shapeless leg stays test-first-off exactly as before. Re-adding
 # the flag needs a binding freed first.
+# SHAPELESS_CONN_* (RV-030, 3 Dec 2026): Shapeless scheduler-leg connection IDs per page (public UUIDs, not secrets).
+# Wired via env vars (SHAPELESS_CONN_BY_PAGE fallback in worker.js) — the live values match these exactly.
+SHAPELESS_CONN_NEWS = "c27c9864-3383-4e89-8ee1-0d964eb0660f"
+SHAPELESS_CONN_SPORTS = "156f60a5-0199-483a-9dba-3d399b14c51d"
+SHAPELESS_CONN_HAYA = "be80bab3-0559-450e-aa4f-15f5006e9bbf"
 # VOHO_API_BASE is the real base URL recorded by the live test
 # 2026-11-11. Channel IDs
 # are vars (public IDs, not secrets) — only Haya has one so far. Buffer channel
@@ -195,7 +205,8 @@ AMPLI_ENDPOINT = "https://www.useampli.com/api/v1/posts"
 # "@cf/zai-org/glm-4.7-flash" or "@cf/google/gemma-4-26b-a4b-it"
 # (~1,700/day each). Qwen3.8-27B does NOT fit (~13,541/day) —
 # NEVER use it here.
-LLM_WORKERS_AI_MODEL = "@cf/openai/gpt-oss-120b"
+# LLM_WORKERS_AI_MODEL REMOVED 3 Dec 2026 (RV-030, Momo's order): freed one var slot at the 64-var Workers Free ceiling.
+# Behaviour-neutral: live value was "@cf/openai/gpt-oss-120b", identical to the code default (m() helper, worker.js). Do NOT re-add without freeing a slot.
 # Gemini (ranks 0–1, PRODUCTION PRIMARY): model ids are vars —
 # verify on the AI Studio console at deploy (Google renames models;
 # a 404 moves to the next leg). Limits VERIFIED in our own AI Studio
@@ -210,8 +221,10 @@ LLM_WORKERS_AI_MODEL = "@cf/openai/gpt-oss-120b"
 # slow leg is moved past by the chain's 25s budget / breaker. Gemma
 # uses DIRECT AI Studio only — Gemma via OpenRouter is DEAD.
 # Gemini 3.8 Flash is NOT a leg (20 RPD — fails outright at 300/day).
-LLM_GEMINI_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models"
-LLM_GEMINI_FLASHLITE_MODEL = "gemini-3.5-flash-lite"
+# LLM_GEMINI_ENDPOINT REMOVED 3 Dec 2026 (RV-030, Momo's order): freed one var slot at the 64-var Workers Free ceiling.
+# Behaviour-neutral: live value was "https://generativelanguage.googleapis.com/v1beta/models", identical to the code default (worker.js). Do NOT re-add without freeing a slot.
+# LLM_GEMINI_FLASHLITE_MODEL REMOVED 3 Dec 2026 (RV-030, Momo's order): freed one var slot at the 64-var Workers Free ceiling.
+# Behaviour-neutral: live value was "gemini-3.5-flash-lite", identical to the code default (m() helper, worker.js). Do NOT re-add without freeing a slot.
 # NVIDIA NIM — RE-POINTED 2026-11-22 (Momo's order — the account works):
 # rank-26 leg now points at moonshotai/kimi-k3.1-pro + an auto-failover
 # chain (minimax-m3.1-flash → muse-glimmer-30b → nemotron-3.5-lightning →
@@ -307,11 +320,13 @@ LLM_OPENROUTER_MODEL = "baidu/ernie-5.5-flash-preview:free"
 # similar): ~1,500–3,000 thinking tokens/post, 50–90s latency —
 # non-thinking instruct models only.
 
-FB_API_VERSION = "v26.0"
+# FB_API_VERSION REMOVED 3 Dec 2026 (RV-030, Momo's order): freed one var slot at the 64-var Workers Free ceiling.
+# Behaviour-neutral: live value was "v26.0", identical to the code default (worker.js). Do NOT re-add without freeing a slot.
 
-# Page IDs — REPLACE with the real numeric Page IDs before deploy.
-# (Public IDs, not secrets — but never guess them; copy from
-# facebook.com > Page > Settings, or GET /me/accounts.)
+# Page IDs (RV-030, 3 Dec 2026): real numeric Page IDs (public IDs, not secrets — verified 2026-11-14).
+FB_PAGE_ID_NEWS = "1421674611030655"
+FB_PAGE_ID_SPORTS = "1376897938841799"
+FB_PAGE_ID_HAYA = "1319960804543916"
 
 # --- Secrets (set with `wrangler secret put <NAME>` — NEVER here) ----
 #   GROQ_API_KEY         Groq API key (free tier) — ranks 7–9, only if signup ever unblocks (rank 7 = gpt-oss-120b)
