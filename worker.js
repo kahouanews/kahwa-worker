@@ -14285,7 +14285,20 @@ function stripResultClaims(headline, body, clauses) {
   const norm = (s) => String(s).trim().replace(/[.!؟،\n]+$/g, "");
   const drop = new Set((clauses || []).map((c) => norm(c)));
   if (!drop.size) return null;
-  const strip = (text) => String(text || "").split(/[.!؟؛،\n]+/).map((s) => s.trim()).filter(Boolean).filter((s) => !drop.has(norm(s))).join("، ");
+  // Wave 6 W5-F5 (3 Dec 2026): dropping one failing clause used to
+  // re-join EVERY surviving clause with "، ", flattening all periods /
+  // ! / ؟ into commas — in the body AND the headline, even though the
+  // headline lost no clause. Each surviving clause now keeps its own
+  // terminator (and spacing): the text is split into segments that carry
+  // their terminator, the failing clauses are dropped, and the survivors
+  // are concatenated unchanged.
+  const strip = (text) => {
+    const segs = String(text || "").match(/[^.!؟؛،\n]+[.!؟؛،\n]*\s*/g) || [];
+    return segs.filter((s) => {
+      const core = s.replace(/[.!؟؛،\n\s]+$/g, "").trim();
+      return core && !drop.has(norm(core));
+    }).join("").trim();
+  };
   const h = strip(headline), b = strip(body);
   const headlineWas = String(headline || "").trim(), bodyWas = String(body || "").trim();
   if (!h && !b) return null; // nothing left at all
@@ -14897,7 +14910,18 @@ export default {
         ...(existing?.status === "done" && status === "done" && existing?.verified ? { verified: existing.verified } : {}),
         ...(existing?.status === "done" && status === "done" && existing?.attempts !== undefined ? { attempts: existing.attempts } : {}),
       };
-      await env.KAHWA_STATE.put(key, JSON.stringify(value), { expirationTtl: KV_TTL_SLOT_S });
+      // Wave 6 W5-F4 (3 Dec 2026): this was the only KV write in the glue
+      // endpoints with no try/catch (its own read two lines above IS
+      // fail-closed per w76-F01). A write failure threw out of the handler
+      // — unhandled 500, slot unrecorded — while the post may already be
+      // on Facebook, and the T+90 sweep later re-ran the slot for a
+      // second post in the same window. Answer 503 like the read failure
+      // so CircleCI can retry.
+      try {
+        await env.KAHWA_STATE.put(key, JSON.stringify(value), { expirationTtl: KV_TTL_SLOT_S });
+      } catch {
+        return Response.json({ ok: false, error: "slot-state KV write failed" }, { status: 503 });
+      }
       return Response.json({ recorded: true, key });
     }
 
