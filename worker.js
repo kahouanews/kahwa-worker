@@ -6797,8 +6797,9 @@ function schedulerLegs(env) {
     // All 3 Pages are ticked in the tffh account's Meta connector
     // (verified 2026-11-14); the leg addresses the page by its
     // Facebook Page ID (FB_PAGE_ID_<PAGE> var, with the verified IDs
-    // as the hardcoded fallback in HERMOSO_PAGE_BY_PAGE — the vars
-    // are still REPLACE_WITH_* placeholders live). TEST-FIRST: flag
+    // as the hardcoded fallback in HERMOSO_PAGE_BY_PAGE — no
+    // FB_PAGE_ID_* vars exist live at all, verified 3 Dec 2026 via
+    // the Cloudflare API). TEST-FIRST: flag
     // HERMOSO_TEST_ENABLED="true" REQUIRED. Do NOT flip it until the
     // dry-run proof passes (far-future 2027 DRAFT created + read back
     // + deleted — see hermosoDryRunProbe). Rank 9 reuses the vacated
@@ -8026,12 +8027,19 @@ async function callAmpli(env, page, message, storyHash, dueAtMs) {
 // Shapeless connection IDs (GET /api/connections, verified
 // 2026-11-14, browser task): public IDs, not secrets. Vars
 // SHAPELESS_CONN_<PAGE> override; the map is the verified fallback.
-// The IDs are NOT in wrangler.toml on purpose: the worker is at
-// ~62/64 bindings (Free cap) — adding 3 more vars is not free.
+// The IDs are NOT in wrangler.toml on purpose: the worker is at the
+// Workers Free limit of 64 variables exactly (38 plain + 26 secret,
+// verified 3 Dec 2026 via the Cloudflare API) — adding vars is
+// refused (400 code 10055) until slots are freed.
 // Round-9 RV-030: the fallback is LOAD-BEARING today — no
 // SHAPELESS_CONN_<PAGE> vars exist live at all — so every fallback use
 // is logged (shapeless_conn_fallback, page only) to make staleness
-// countable. To wire via env (owed live step): set
+// countable. Wiring via env is BLOCKED 3 Dec 2026: the worker is at
+// the Workers Free limit of 64 variables (38 plain + 26 secret); an
+// add returns 400 code 10055. To wire these 3, 3 variable slots must
+// be freed first (no var is provably dead — every live var name occurs
+// in worker.js, incl. dynamic PREFIX_<PAGE> lookups) or upgrade to
+// Workers Paid. Values to set when slots exist:
 // SHAPELESS_CONN_NEWS=c27c9864-3383-4e89-8ee1-0d964eb0660f,
 // SHAPELESS_CONN_SPORTS=156f60a5-0199-483a-9dba-3d399b14c51d,
 // SHAPELESS_CONN_HAYA=be80bab3-0559-450e-aa4f-15f5006e9bbf
@@ -8043,16 +8051,16 @@ const SHAPELESS_CONN_BY_PAGE = {
 };
 // Hermoso page IDs (Facebook Page IDs, public): the leg addresses
 // the page directly. FB_PAGE_ID_<PAGE> vars override; the map is the
-// verified fallback — load-bearing while the vars are still
-// REPLACE_WITH_* placeholders live.
-// Round-9 RV-030: the fallback is LOAD-BEARING today — live
-// FB_PAGE_ID_NEWS/SPORTS are still REPLACE_WITH_* placeholders, and
-// FB_PAGE_ID_HAYA does not exist at all (the existing FB_PAGE_ID_TECH
-// serves the direct-posting path, not this leg: the leg looks up
-// FB_PAGE_ID_<page> with page in news/sports/haya). Every fallback use
-// is logged (hermoso_page_fallback, page only) to make staleness
-// countable. To wire via env (owed live step): set
-// FB_PAGE_ID_NEWS=1421674611030655,
+// verified fallback — load-bearing: no FB_PAGE_ID_* vars exist live
+// at all (verified 3 Dec 2026 via the Cloudflare API — the live-sync
+// settings snapshot showing REPLACE_WITH_* placeholders is stale).
+// Round-9 RV-030: every fallback use is logged (hermoso_page_fallback,
+// page only) to make staleness countable. The leg looks up
+// FB_PAGE_ID_<page> with page in news/sports/haya. Wiring via env is
+// BLOCKED 3 Dec 2026 by the Workers Free 64-variable limit (see the
+// Shapeless comment above — an add returns 400 code 10055); 3 slots
+// must be freed first or upgrade to Paid. Values to set when slots
+// exist: FB_PAGE_ID_NEWS=1421674611030655,
 // FB_PAGE_ID_SPORTS=1376897938841799,
 // FB_PAGE_ID_HAYA=1319960804543916 (new var)
 // (values = the map below; public Page IDs, verified 2026-11-14).
