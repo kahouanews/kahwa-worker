@@ -8010,9 +8010,15 @@ async function callAmpli(env, page, message, storyHash, dueAtMs) {
 // attempt — the credit/post relation is UNVERIFIED; the provider's
 // 402 free_daily_cap is the hard backstop); Hermoso 5 posts/calendar
 // month. A claim is made AFTER the media upload and BEFORE the
-// create call, and refunded (best-effort) ONLY on 402/429/auth/
-// no-id — exactly the goalbot's rule ("a failed post keeps its
-// slot": other failures keep the claim). KV read-modify-write can
+// create call, and refunded (best-effort) on 402/429/auth/
+// no-id AND on 5xx/408 — a 5xx/408 is a DEFINITIVE error response
+// (round 9 RV-022: the provider answered and no post id came back,
+// so nothing is known to have published; refunding keeps a provider
+// outage from burning the scarce caps). Only failures with NO
+// response at all keep the claim — exactly the goalbot's rule ("a
+// failed post keeps its slot": other failures keep the claim),
+// because there the post may have landed. Timeout (AbortError) IS
+// refunded, in the catch blocks below (w44-F02). KV read-modify-write can
 // race by ±1 under concurrent slots; the provider cap is the
 // backstop, and the volume (36 slots/day) makes a race harmless.
 // ==================================================================
@@ -8104,7 +8110,8 @@ async function fetchWithTimeout(url, init = {}) {
 // CLOSED (no text downgrade — a photo slot marked done without its
 // photo would be a silent loss, same rule as the Voholabs photo
 // path). A failed create keeps the budget claim (goalbot rule),
-// except 402/429/auth/no-id, which refund it.
+// except 402/429/auth/no-id and 5xx/408 (round 9 RV-022: a definitive
+// error response — no post id — refunds it), which refund it.
 async function callShapeless(env, page, message, dueAtMs, mediaUrl) {
   const key = env.SHAPELESS_KEY;
   const conn = shapelessConnFor(env, page);
@@ -8184,6 +8191,13 @@ async function callShapeless(env, page, message, dueAtMs, mediaUrl) {
         const resetsAt = j?.resetsAt ? Date.parse(j.resetsAt) : 0;
         return { ok: false, status: 402, dailyExhausted: true, resetAt: Number.isFinite(resetsAt) && resetsAt > 0 ? resetsAt : nextUtcMidnightMs(Date.now()) };
       }
+      // Round 9 RV-022: 5xx/408 is a definitive error response — the
+      // provider answered, no post id came back — so the claim is
+      // refunded like 402/429/auth/no-id. (Residual risk, same class
+      // already accepted for those arms: a provider that created the
+      // post and then failed would leave a duplicate on retry; the
+      // 402 arm is the backstop if the post actually landed.)
+      if (res.status === 408 || res.status >= 500) { await refund(); return { ok: false, status: res.status }; }
       return { ok: false, status: res.status };
     }
     const id = j?.id || null;
@@ -8215,7 +8229,8 @@ async function callShapeless(env, page, message, dueAtMs, mediaUrl) {
 // authentication_error → authFailed. Media hosting failure FAILS
 // CLOSED (no text downgrade). Budget: 5 posts/calendar month,
 // SHARED across pages — the claim is made before the create call
-// and refunded only on 402/429/auth/no-id (goalbot rule).
+// and refunded on 402/429/auth/no-id and 5xx/408 (round 9 RV-022;
+// goalbot rule for the no-response failures that keep it).
 async function callHermoso(env, page, message, dueAtMs, mediaUrl) {
   const key = env.HERMOSO_KEY;
   const pageId = hermosoPageIdFor(env, page);
@@ -8284,6 +8299,10 @@ async function callHermoso(env, page, message, dueAtMs, mediaUrl) {
         await refund();
         return { ok: false, status: 402, dailyExhausted: true, resetAt: nextMonthStartMs(Date.now()) };
       }
+      // Round 9 RV-022: same 5xx/408 refund as callShapeless above —
+      // a definitive error response (no post id) refunds the claim;
+      // only no-response failures keep it (goalbot rule).
+      if (res.status === 408 || res.status >= 500) { await refund(); return { ok: false, status: res.status, detail: errCode ? String(errCode).slice(0, 80) : undefined }; }
       if (res.ok && !j?.id) { await refund(); return { ok: false, status: 200, detail: "hermoso: no post id returned" }; }
       return { ok: false, status: res.status, detail: errCode ? String(errCode).slice(0, 80) : undefined };
     }
