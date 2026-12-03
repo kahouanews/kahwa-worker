@@ -5868,9 +5868,16 @@ function checkCausalClaims(headline, body, item) {
   for (const cl of clauses) {
     const mi = cl.search(CAUSAL_MARKER_RE);
     if (mi === -1) continue;
-    const causeToks = cl.slice(mi).split(/[^\u0600-\u06FFa-z]+/).filter(Boolean).slice(0, 8);
+    const causeToks = cl.slice(mi).toLowerCase().split(/[^\u0600-\u06FFa-z]+/).filter(Boolean).slice(0, 8);
     for (const concept of CAUSE_LEXICON) {
-      if (!causeToks.some((t) => causeTokenMatches(t, concept.ar))) continue;
+      // Round 9 RV-019: the gate tested Arabic stems only, so an English
+      // cause word ("بسبب injury", "عقب red card") never matched any
+      // concept and passed unchecked even when the source never mentions
+      // that cause. Test the English stems too — the source grounding
+      // below already did. Lowercasing first: the draft is not
+      // lowercased, so capital "Injury" would split into "njury" at
+      // the tokeniser above.
+      if (!causeToks.some((t) => causeTokenMatches(t, concept.ar) || causeEnMatches(t, concept.en))) continue;
       const groundedAr = srcArToks.some((t) => causeTokenMatches(t, concept.ar));
       const groundedEn = srcEnToks.some((w) => causeEnMatches(w, concept.en));
       if (!groundedAr && !groundedEn) return { ok: false, reason: "causal-unsupported", bad: ["causal:unsupported-" + concept.key] };
