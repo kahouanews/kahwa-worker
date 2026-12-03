@@ -7446,6 +7446,17 @@ function schedWebhooks(env) {
 const BRIGHTBEAN_API_BASE = "https://api-platform.brightbean.xyz/api/v1";
 const BB_USER_AGENT = "kahwa-worker/1.0";
 
+// W3-F04: every leg declares `media: "photo" | "none"` — the ONLY
+// field publishViaScheduler partitions on. "photo" means the leg
+// accepts and publishes mediaUrl and refuses to post if the media
+// upload fails (fail-closed: callVoholabs, callShapeless,
+// callHermoso, callBrightBean all upload-then-attach and return
+// failure on any upload failure, never a text post). "none" means
+// text-only: the leg's call shape takes no mediaUrl at all. A leg
+// with no media field (or any other value) reads as "none"
+// (fail-closed default) — a new leg is text-only until it declares
+// photo capability. If a leg cannot distinguish "posted with media"
+// from "posted", it is not a photo leg: declare "none".
 function schedulerLegs(env) {
   const wh = schedWebhooks(env);
   return [
@@ -7455,7 +7466,7 @@ function schedulerLegs(env) {
     // rate limit 4,800 × engaged users/24 h is the known unquantified
     // risk on this leg — a new page with ~0 engaged users formulas
     // to ~0; see the 100/day research).
-    { id: "graph-api", rank: 0, status: "proven", kind: "graph" },
+    { id: "graph-api", rank: 0, status: "proven", kind: "graph", media: "none", },
     // Rank 1 — Buffer Free (stays rank 1 until its key expires
     // 2027-12-03 or it fails; key regeneration is a human step,
     // then it auto-returns). 3 channels, 10 scheduled per channel
@@ -7468,7 +7479,7 @@ function schedulerLegs(env) {
     // — at regeneration (24–26 Nov, human step) choose 1 YEAR.
     // Media: NO file-upload endpoint — images/video must be hosted
     // at a public, stable HTTPS URL.
-    { id: "buffer", rank: 1, status: "proven", kind: "buffer",
+    { id: "buffer", rank: 1, status: "proven", kind: "buffer", media: "none",
       endpoint: "https://api.buffer.com", key: env.BUFFER_API_KEY },
     // Rank 2 — WoopSocial — TEST-FIRST ONLY, never the default until
     // a live API test passes. Free, unlimited Facebook posts, API +
@@ -7485,7 +7496,7 @@ function schedulerLegs(env) {
     // via the API, verified in the WoopSocial dashboard, then
     // deleted — see callWoopSocial). API docs:
     // https://docs.woopsocial.com/api-reference/posts/create-post
-    { id: "woopsocial", rank: 2, status: "test-first", kind: "woopsocial", testFlag: "WOOP_TEST_ENABLED",
+    { id: "woopsocial", rank: 2, status: "test-first", kind: "woopsocial", media: "none", testFlag: "WOOP_TEST_ENABLED",
       endpoint: "https://api.woopsocial.com/v1", key: env.WOOPSOCIAL_API_KEY },
     // Rank 3 — Voholabs Studio — TEST-FIRST ONLY, never the default
     // until a live test passes. Free, unlimited channels + unlimited
@@ -7504,7 +7515,7 @@ function schedulerLegs(env) {
     // channel ID comes from VOHO_CHANNEL_ID_<PAGE>. An empty base
     // means the leg is skipped. Re-check Voholabs pricing in early
     // Dec 2026 (the free plan is the most likely to change).
-    { id: "voholabs", rank: 3, status: "test-first", kind: "voholabs", testFlag: "VOHO_TEST_ENABLED",
+    { id: "voholabs", rank: 3, status: "test-first", kind: "voholabs", media: "photo", testFlag: "VOHO_TEST_ENABLED",
       endpoint: (env.VOHO_API_BASE || "").replace(/\/$/, ""), key: env.VOHO_API_KEY },
     // Rank 4 — Activepieces, the LIVE fallback (1,000 runs/mo free,
     // no card; Facebook Pages piece verified, Nov 2026: Create Page
@@ -7516,7 +7527,7 @@ function schedulerLegs(env) {
     // leg's webhook instead". Covers 139% of the 720/mo need.
     // Payload: legacy {page, message, story_hash} (the flow was
     // built against the Worker's original webhook shape).
-    { id: "activepieces", rank: 4, status: "proven", kind: "webhook", payload: "legacy",
+    { id: "activepieces", rank: 4, status: "proven", kind: "webhook", media: "none", payload: "legacy",
       webhookUrl: env.ACTIVEPIECES_WEBHOOK_URL || "" },
     // REMOVED 2026-11-14 (dormant-legs package, approved by Momo): rank 5 OttoKit — Free is 250 tasks/mo, account never opened. Ranks are not renumbered.
     // Rank 5 — ShapelessAI (added 2026-11-14, owner order: the leg
@@ -7535,7 +7546,7 @@ function schedulerLegs(env) {
     // not the primary path — it fires only when Buffer / WoopSocial /
     // Voholabs / Activepieces all fail, so the 10/day is not burned
     // on posts Activepieces could have carried.
-    { id: "shapeless", rank: 5, status: "test-first", kind: "shapeless", testFlag: "SHAPELESS_TEST_ENABLED",
+    { id: "shapeless", rank: 5, status: "test-first", kind: "shapeless", media: "photo", testFlag: "SHAPELESS_TEST_ENABLED",
       key: env.SHAPELESS_KEY },
     // Rank 6 — Latenode (added 2026-11-09): Free, 10,000 CPU-sec/mo.
     // Webhook trigger → Facebook Pages "Create Post". KEY: Page
@@ -7546,7 +7557,7 @@ function schedulerLegs(env) {
     // sends one). Webhook (prod):
     // https://webhook.latenode.com/121736/prod/ca86cd01-3b7f-4803-a25c-d3744a253dbf
     // (stored as secret LATENODE_WEBHOOK_URL).
-    { id: "latenode", rank: 6, status: "proven", kind: "webhook", payload: "kahwa",
+    { id: "latenode", rank: 6, status: "proven", kind: "webhook", media: "none", payload: "kahwa",
       webhookUrl: wh.latenode || env.LATENODE_WEBHOOK_URL || "" },
     // Rank 7 — FastHook (added 2026-11-09): Free, 5,000 credits/mo,
     // 3 active workflows, webhook trigger on Free (0 credits).
@@ -7554,7 +7565,7 @@ function schedulerLegs(env) {
     // directly (POST /{page_id}/feed, message from payload text).
     // Page DYNAMIC from payload page_id. Payload: kahwa
     // {text, page_id}. Webhook stored as secret FASTHOOK_WEBHOOK_URL.
-    { id: "fasthook", rank: 7, status: "proven", kind: "webhook", payload: "kahwa",
+    { id: "fasthook", rank: 7, status: "proven", kind: "webhook", media: "none", payload: "kahwa",
       webhookUrl: env.FASTHOOK_WEBHOOK_URL || "" },
     // Rank 8 — Albato (added 2026-11-09): Free, 100 transactions/mo,
     // 5 active automations, 2 steps/automation. Webhook trigger →
@@ -7565,7 +7576,7 @@ function schedulerLegs(env) {
     // Payload: kahwa {text, page_id} (page_id is declared but the
     // action ignores it — the page is fixed per automation).
     // Trial auto-applied at signup, ends 2026-11-16 → reverts to Free.
-    { id: "albato", rank: 8, status: "proven", kind: "webhook", payload: "kahwa",
+    { id: "albato", rank: 8, status: "proven", kind: "webhook", media: "none", payload: "kahwa",
       webhookUrlByPage: {
         news: wh.albato_news || env.ALBATO_WEBHOOK_URL_NEWS || "",
         sports: wh.albato_sports || env.ALBATO_WEBHOOK_URL_SPORTS || "",
@@ -7591,7 +7602,7 @@ function schedulerLegs(env) {
     // nothing while idle. Placed at rank 9 on purpose: it fires only
     // when ranks 0–8 all fail, so the 5/month is not burned on the
     // first 5 posts of the month.
-    { id: "hermoso", rank: 9, status: "test-first", kind: "hermoso", testFlag: "HERMOSO_TEST_ENABLED",
+    { id: "hermoso", rank: 9, status: "test-first", kind: "hermoso", media: "photo", testFlag: "HERMOSO_TEST_ENABLED",
       key: env.HERMOSO_KEY },
     // Rank 10 — IFTTT (added 2026-11-09): Free, 1,000 credits/mo.
     // Webhooks event "kahwa_publish" → Facebook Pages "Create a
@@ -7602,7 +7613,7 @@ function schedulerLegs(env) {
     // (trigger 20 + filter 30 + action 40) = ~11 posts/month —
     // EMERGENCY leg only, very low volume. Payload: kahwa
     // {text, page_id}. Webhook stored as secret IFTTT_WEBHOOK_URL.
-    { id: "ifttt", rank: 10, status: "proven", kind: "webhook", payload: "kahwa",
+    { id: "ifttt", rank: 10, status: "proven", kind: "webhook", media: "none", payload: "kahwa",
       webhookUrlByPage: { news: wh.ifttt || env.IFTTT_WEBHOOK_URL || "" } },
     // Rank 11 — Make (1,000 credits/mo free, no card; Facebook Pages
     // module exists; native scheduling UNVERIFIED — the schedule
@@ -7611,7 +7622,7 @@ function schedulerLegs(env) {
     // LAST RESORT by owner decision (2026-11-09): Make is the last
     // option — every other leg is tried first. Payload: legacy
     // {page, message, story_hash}.
-    { id: "make", rank: 11, status: "proven", kind: "webhook", payload: "legacy",
+    { id: "make", rank: 11, status: "proven", kind: "webhook", media: "none", payload: "legacy",
       webhookUrl: env.MAKE_WEBHOOK_URL || "" },
     // Rank 12 — Status 200 Uploads (NEW, Oct 2026; emergency only):
     // free forever, no card, REST API on Free with unlimited keys
@@ -7626,7 +7637,7 @@ function schedulerLegs(env) {
     // OpenAPI spec (status200uploads.com/openapi.yaml): POST
     // /api/v2/posts, Bearer <rl_key>, body {post:{accountId:
     // "@salsalo", platform:"facebook", content:{text}, scheduledFor?}}.
-    { id: "status200", rank: 12, status: "proven", kind: "status200",
+    { id: "status200", rank: 12, status: "proven", kind: "status200", media: "none",
       endpoint: env.STATUS200_ENDPOINT || "", key: env.STATUS200_API_KEY },
     // Rank 13 — Ampli (emergency only): free $0, 3 channels, 30
     // published posts/mo, MCP + public API on every plan (1 API key
@@ -7635,7 +7646,7 @@ function schedulerLegs(env) {
     // Endpoint is a var (AMPLI_ENDPOINT). Shape verified 2026-11-10
     // from useampli.com/docs: POST /api/v1/posts, Bearer <vf_key>,
     // body {socialAccountIds:[id], caption, publishNow:true}.
-    { id: "ampli", rank: 13, status: "proven", kind: "ampli",
+    { id: "ampli", rank: 13, status: "proven", kind: "ampli", media: "none",
       endpoint: env.AMPLI_ENDPOINT || "", key: env.AMPLI_API_KEY },
     // Rank 14 — Zapier (100 tasks/mo free, no card; Facebook Pages
     // is a standard app). Micro-emergency only (~4 days at 24/day).
@@ -7643,19 +7654,19 @@ function schedulerLegs(env) {
     // the 14-day Pro trial that came free with sign-up (ends ~24 Nov
     // 2026); after the trial it may stop on the Free plan unless
     // upgraded. Payload "zapier" {page_id, message} matches the Zap.
-    { id: "zapier", rank: 14, status: "proven", kind: "webhook", payload: "zapier",
+    { id: "zapier", rank: 14, status: "proven", kind: "webhook", media: "none", payload: "zapier",
       webhookUrl: env.ZAPIER_WEBHOOK_URL || "" },
     // Rank 15 — Metricool (manual-only): free, no card, 1 brand,
     // 20 posts/mo — but NO API on Free (API on Advanced/Custom
     // only). Dashboard only, so it cannot be automated. No call
     // shape — the dispatcher logs and skips it. LAST-RESORT ONLY:
     // used only if all automated legs fail.
-    { id: "metricool", rank: 15, status: "manual", kind: "none" },
+    { id: "metricool", rank: 15, status: "manual", kind: "none", media: "none", },
     // Rank 16 — Manual floor (Business Suite / Publer dashboard).
     // No call shape — the dispatcher logs and skips it. The Graph
     // API buffer (≥24 h deep) covers the outage while a human
     // queues. LAST-RESORT ONLY: used only if all automated legs fail.
-    { id: "manual", rank: 16, status: "manual", kind: "none" },
+    { id: "manual", rank: 16, status: "manual", kind: "none", media: "none", },
     // Rank 17 — BrightBean Studio — TEST-FIRST ONLY, never the default
     // until a live test passes. Free, no card (verified live 2 Dec
     // 2026: no post cap in the UI, no posting-channel cap stated,
@@ -7675,7 +7686,7 @@ function schedulerLegs(env) {
     // every leg ranked ahead of it fails or skips, so while
     // Voholabs works nothing changes. Append-only: the existing
     // order above is untouched (ranks are not renumbered).
-    { id: "brightbean", rank: 17, status: "test-first", kind: "brightbean", testFlag: "BRIGHTBEAN_ENABLED",
+    { id: "brightbean", rank: 17, status: "test-first", kind: "brightbean", media: "photo", testFlag: "BRIGHTBEAN_ENABLED",
       endpoint: "https://api-platform.brightbean.xyz/api/v1", key: env.BRIGHTBEAN_API_KEY },
   ];
 }
@@ -7725,6 +7736,108 @@ function normalisePhotoMediaUrl(value) {
   return v;
 }
 
+// W3-F04 photo partition (wave 2, 3 Dec 2026): the reconciled trio
+// verdict (comparison W3-F04-comparison.md §4). Retry budget: 3
+// photo attempts total, on subsequent scheduler ticks (existing
+// cadence as backoff; no new timers). Freshness deadline: 60 min
+// from firstAttemptAt.
+// Slot-queue alignment (comparison F-3, checked): the slot queue's
+// own windows are LOOSER — SLOT_MAX_AGE_MIN is 240 min (publish
+// freshness) and KV_TTL_SLOT_S is 48 h (record TTL); the sweep
+// recovers past T+90. The 60-min photo deadline is the binding
+// constraint and sits inside the 240-min slot window, so no slot
+// window overrides it.
+const PHOTO_MAX_ATTEMPTS = 3;
+const PHOTO_FRESHNESS_MS = 60 * 60 * 1000;
+const PHOTO_IDEM_PREFIX = "photo:idem:";
+const PHOTO_DOWNGRADE_PREFIX = "photo:downgraded:";
+// Codes that name an ASSET fault (the media itself is bad), whatever
+// HTTP status rides with them: a malformed URL, a non-image origin,
+// an empty file, an over-size file. These stop the WHOLE photo walk
+// at once (blocked_bad_media) — no other leg can post the asset.
+const PHOTO_ASSET_FAIL_CODES = new Set(["invalid_media_url", "bad_media_type", "empty_media", "media_too_big"]);
+// Codes from a media STEP (upload / fetch of the asset): a 4xx here
+// means the asset was rejected; a 429 / 5xx / 0 / 200 means the
+// provider or origin failed, not the asset (retryable).
+const PHOTO_MEDIA_STEP_CODES = new Set(["media_fetch_failed", "media_upload_failed", "photo_upload_failed"]);
+
+// A leg's declared media capability. Absent/unknown reads as "none"
+// (fail-closed): a new leg is text-only until it declares "photo".
+function photoLegMedia(leg) {
+  return leg && leg.media === "photo" ? "photo" : "none";
+}
+
+// W3-F04 leg outcomes (Fable's taxonomy — the most complete).
+// Classify a photo leg's result into exactly one verdict, grounded
+// in what the leg functions actually return:
+// - ok:true with a post id -> posted_with_media (the four photo legs
+//   upload-then-attach fail-closed, so a success means media attached)
+// - authFailed -> fail_terminal (the leg's own key was rejected)
+// - a media-step 4xx, or an asset code -> fail_media
+// - 402 / dailyExhausted -> fail_terminal (cap exhausted until reset;
+//   not retryable inside the 3-attempt / 60-min budget)
+// - network error whose detail names an abort/timeout -> ambiguous
+//   (the request was in flight when it died: the post may have
+//   landed, so the slot stops — never risk a double post by walking
+//   on; any other network error is pre-send -> fail_transient)
+// - 429 / 408 / 5xx / no-id / anything else -> fail_transient
+function photoLegVerdict(res) {
+  if (!res) return "fail_transient";
+  if (res.ok) return res.postId ? "posted_with_media" : "fail_transient";
+  if (res.authFailed) return "fail_terminal";
+  if (PHOTO_ASSET_FAIL_CODES.has(res.code || "")) return "fail_media";
+  if (PHOTO_MEDIA_STEP_CODES.has(res.code || "")) {
+    const st = res.status || 0;
+    if (st === 429 || st >= 500 || st === 0 || st === 200) return "fail_transient";
+    return "fail_media";
+  }
+  if (res.status === 401 || res.status === 403) return "fail_terminal";
+  if (res.status === 402 || res.dailyExhausted) return "fail_terminal";
+  if (res.code === "network") {
+    return /abort|timeout/i.test(String(res.detail || "")) ? "ambiguous" : "fail_transient";
+  }
+  return "fail_transient";
+}
+
+// W3-F04 hold/terminal decision (Fable's branches, GPT's states and
+// budget). Pure: legsTried is [{leg, verdict, reason}], photoAttempt
+// is this dispatch's photo attempt number (1-based), firstAttemptAt
+// the ms epoch of the first photo attempt for this slot.
+function decidePhotoOutcome(legsTried, photoAttempt, firstAttemptAt, nowMs) {
+  const verdicts = (legsTried || []).map((t) => t.verdict);
+  if (verdicts.length === 0) {
+    // No photo leg exists in the table at all: no capability.
+    return { state: "failed_photo", decision: "photo_capability_absent" };
+  }
+  if (verdicts.includes("fail_media")) {
+    return { state: "failed_photo", decision: "blocked_bad_media" };
+  }
+  if (verdicts.includes("ambiguous")) {
+    return { state: "failed_photo", decision: "blocked_ambiguous" };
+  }
+  if (verdicts.every((v) => v === "skipped_config" || v === "fail_terminal")) {
+    // Retrying a config fault is spinning: terminal on pass 1.
+    return { state: "failed_photo", decision: "blocked_no_photo_leg" };
+  }
+  // At least one fail_transient: retryable — unless the budget or the
+  // freshness deadline is exhausted.
+  if (photoAttempt >= PHOTO_MAX_ATTEMPTS || nowMs - firstAttemptAt > PHOTO_FRESHNESS_MS) {
+    return { state: "failed_photo", decision: "photo_undeliverable" };
+  }
+  return { state: "held_photo_pending", decision: null };
+}
+
+// W3-F04 idempotency key (GPT): slotId + sha256(message + mediaUrl).
+// If a prior attempt recorded a remote post id for this key, the slot
+// reconciles to done instead of re-publishing. Stored under
+// PHOTO_IDEM_PREFIX in KAHWA_STATE (TTL KV_TTL_SLOT_S).
+async function photoIdempotencyKey(slotId, message, mediaUrl) {
+  const data = new TextEncoder().encode((slotId || "") + "\n" + (message || "") + "\n" + (mediaUrl || ""));
+  const hash = await crypto.subtle.digest("SHA-256", data);
+  const hex = [...new Uint8Array(hash)].map((b) => b.toString(16).padStart(2, "0")).join("");
+  return PHOTO_IDEM_PREFIX + (slotId || "") + ":" + hex;
+}
+
 // Walk the ordered scheduler legs top→bottom and return the first
 // successful publish, or { ok: false }. Rules (research report §5.2):
 // - 401/403 → key expired/revoked: OPEN immediately (probe hourly),
@@ -7743,29 +7856,63 @@ function normalisePhotoMediaUrl(value) {
 // Scheduled legs (Buffer/Voholabs/Status200/Ampli) get dueAt = now +
 // 5 min: the post is due now, so it is scheduled as soon as the
 // leg allows (Buffer needs a future dueAt).
-async function publishViaScheduler(env, page, category, message, storyHash, mediaUrl) {
+// W3-F04 (wave 2, 3 Dec 2026) — the photo partition (reconciled trio
+// verdict, comparison W3-F04-comparison.md §4): the table is
+// partitioned by each leg's declared `media` field, never reordered.
+// hasMedia === false → the full table in rank order, byte-identical
+// to today (graph-api rank 0; the live Haya path). hasMedia === true
+// → photo legs only, existing relative rank order (Voholabs →
+// Shapeless → Hermoso → BrightBean); first photo success seals the
+// slot, records the winning leg, stops. No second pass into text
+// legs — a silent downgrade is never acceptable. Exhaustion holds
+// (held_photo_pending, 3 attempts / 60 min) or goes terminal
+// (failed_photo, never done). The per-call downgrade hatch
+// (opts.allowTextDowngrade) is the only text fallback, recorded
+// before the text attempt, never on fail_media. postToFacebook stays
+// text-only: no call site can reach it when hasMedia is true (the
+// graph leg declares media "none", so it is never in the photo walk).
+async function publishViaScheduler(env, page, category, message, storyHash, mediaUrl, opts = {}) {
   // mediaUrl: a photo URL for this post, threaded through to legs
-  // that can carry a photo (Voholabs, Shapeless, Hermoso). When a
-  // photo is present the photo legs ranked ahead of the best non-photo
-  // leg are tried FIRST (w40-F02) — the old order
-  // let the text-only Graph leg win and "succeed" before any photo
-  // leg was tried, so a photo post could never happen. Callers pass
-  // undefined for posts that are allowed text-only: breaking posts,
-  // and — while TEXT_ONLY is on — every slot too (postPickedItem
-  // drops the photo there; slots refuse text-only before reaching
-  // here unless TEXT_ONLY bypasses that gate).
+  // that can carry a photo. Callers pass undefined for posts that
+  // are allowed text-only: breaking posts, and — while TEXT_ONLY is
+  // on — every slot too (postPickedItem drops the photo there).
   // W3-F04 tripwire (GPT, ship-first, observability-only): a photo
   // post arriving while TEXT_ONLY is on is the latent hole — today
   // postPickedItem strips mediaUrl under TEXT_ONLY, so hasMedia can
   // only be true here if a caller passes mediaUrl directly. Log it
   // loudly; no behaviour change, no gate touched. The partition
-  // (W3-F04 commit 2) turns this into a terminal hold.
+  // below turns this into a terminal hold.
   const photoMedia = normalisePhotoMediaUrl(mediaUrl);
   const hasMedia = photoMedia !== null;
+  // Photo-hold counters for this dispatch: the slot attempt number
+  // comes from the caller (postPickedItem reads the prior slot
+  // record); direct callers default to attempt 1 / now.
+  const photoAttempt = Number.isInteger(opts.photoAttempt) && opts.photoAttempt >= 1 ? opts.photoAttempt : 1;
+  const photoFirstAttemptAt = Number.isFinite(opts.photoFirstAttemptAt) ? opts.photoFirstAttemptAt : Date.now();
+  const slotId = typeof opts.slotKey === "string" && opts.slotKey ? opts.slotKey : (typeof storyHash === "string" ? storyHash : "");
   if (hasMedia && isTextOnly(env)) {
     log("PHOTO_TEXT_ONLY_TRIPWIRE", { page, category, storyHash, hasMedia: true, textOnly: true });
+    // W3-F04 §4.4: TEXT_ONLY + a caller passes mediaUrl — do not
+    // publish as text; hold terminal with the mediaUrl recorded.
+    log("failed_photo", { page, category, storyHash, decision: "photo_blocked_by_text_only", attempt: photoAttempt });
+    return { ok: false, photoOutcome: { state: "failed_photo", decision: "photo_blocked_by_text_only", legsTried: [], attempts: photoAttempt, firstAttemptAt: photoFirstAttemptAt, lastError: "TEXT_ONLY=true", mediaUrl: photoMedia } };
+  }
+  if (hasMedia && (!/^https:\/\/[^/\s]+/i.test(photoMedia) || photoMedia.length > 2048)) {
+    // W3-F04 §4.1: a malformed URL emits photo_media_invalid and
+    // goes to the hold path (terminal, pass 1 — deterministic, no
+    // retry), never to a text post. The URL itself is never logged.
+    log("photo_media_invalid", { page, category, storyHash });
+    log("failed_photo", { page, category, storyHash, decision: "photo_media_invalid", attempt: photoAttempt });
+    return { ok: false, photoOutcome: { state: "failed_photo", decision: "photo_media_invalid", legsTried: [], attempts: photoAttempt, firstAttemptAt: photoFirstAttemptAt, lastError: "malformed mediaUrl", mediaUrl: photoMedia } };
   }
   const legs = schedulerLegs(env);
+  // W3-F04 SUPERSEDED (wave 2, 3 Dec 2026): the w40-F02 hoist below
+  // is replaced by the media partition — reordering photo legs first
+  // still ended in the silent text downgrade (the exact W3-F04 bug,
+  // just later in the walk). The block is kept, unexecuted by the
+  // walk, for one release so the change is a reviewable diff with a
+  // trivial rollback; remove it the release after. Do NOT re-enable
+  // it: the partition below is authoritative.
   const PHOTO_LEGS = new Set(["voholabs", "shapeless", "hermoso", "brightbean"]);
   // BrightBean is a photo leg (media upload proven) but rank 17 is never
   // hoisted: only photo legs ranked ahead of Activepieces (rank 4) move up.
@@ -7795,172 +7942,328 @@ async function publishViaScheduler(env, page, category, message, storyHash, medi
         return [...hoisted, ...rest];
       })()
     : legs;
+  // W3-F04 partition (authoritative): photo legs only for a photo
+  // post, in existing relative rank order; the full table otherwise.
+  // The partition reads ONLY the declared `media` field
+  // (photoLegMedia: absent/unknown → "none", fail-closed). The
+  // hoist result above (orderedLegs) is intentionally not walked.
+  const photoLegs = legs.filter((l) => photoLegMedia(l) === "photo");
+  const textLegs = legs.filter((l) => photoLegMedia(l) !== "photo");
   const breakers = await loadSchedBreakers(env);
   const t0 = Date.now();
   const dueAtMs = Date.now() + 5 * 60 * 1000;
   let dirty = false;
-  let attempted = 0; // legs that actually ran (past the missing-binding skip) — w40-F03
 
-  for (const leg of orderedLegs) {
-    if (Date.now() - t0 > SCHED_CHAIN_BUDGET_MS) {
-      log("sched_budget", { reason: "chain budget exceeded" });
-      break;
+  // One walk over one ordered leg list. Returns success / blocked
+  // (error 368) / exhausted. The breaker bookkeeping, skip logs and
+  // dispatch arms are byte-identical to the old single loop in both
+  // modes; in a photo walk each leg additionally records its W3-F04
+  // verdict in legsTried, and the walk stops at once on fail_media
+  // (bad asset — no other leg can post it) or ambiguous (the post
+  // may have landed — never risk a double post by walking on).
+  async function runWalk(walkLegs, isPhotoWalk) {
+    const legsTried = [];
+    let attempted = 0; // legs that actually ran (past the missing-binding skip) — w40-F03
+    function noteSkip(legId, reason) {
+      if (!isPhotoWalk) return;
+      legsTried.push({ leg: legId, verdict: "skipped_config", reason });
+      log("PHOTO_LEG_SKIP", { leg: legId, verdict: "skipped_config", reason });
     }
-    if (leg.testFlag && (env[leg.testFlag] || "false") !== "true") {
-      log("sched_skip", { leg: leg.id, reason: "test-first flag off" });
-      continue;
+    function noteFail(legId, verdict, reason) {
+      if (!isPhotoWalk) return;
+      legsTried.push({ leg: legId, verdict, reason });
+      log("PHOTO_LEG_FAIL", { leg: legId, verdict, reason });
     }
-    if (leg.kind === "none") {
-      log("sched_skip", { leg: leg.id, reason: "manual leg — human only, last resort" });
-      continue;
-    }
-    // Per-kind configuration check (an unconfigured leg costs nothing).
-    if (leg.kind === "buffer" && (!leg.key || !env["BUFFER_CHANNEL_ID_" + page.toUpperCase()])) {
-      log("sched_skip", { leg: leg.id, reason: "no key/channel configured" });
-      continue;
-    }
-    if (leg.kind === "voholabs" && (!leg.key || !leg.endpoint)) {
-      log("sched_skip", { leg: leg.id, reason: "no key/endpoint configured" });
-      continue;
-    }
-    if (leg.kind === "brightbean" && (!leg.key || !leg.endpoint)) {
-      log("sched_skip", { leg: leg.id, reason: "no key/endpoint configured" });
-      continue;
-    }
-    if (leg.kind === "woopsocial" && (!leg.key || !env["WOOPSOCIAL_ACCOUNT_ID_" + page.toUpperCase()])) {
-      log("sched_skip", { leg: leg.id, reason: "no key/account configured" });
-      continue;
-    }
-    // Shapeless/Hermoso (ranks 5/9, added 2026-11-14): per-page
-    // connection (Shapeless) / Page ID (Hermoso) — both legs cover
-    // all 3 pages, so there is NO page-coverage guard here (unlike
-    // Status200/Ampli below); a page with no mapping is a config
-    // skip, never a leg failure.
-    if (leg.kind === "shapeless" && (!leg.key || !shapelessConnFor(env, page))) {
-      log("sched_skip", { leg: leg.id, reason: "no key/connection configured" });
-      continue;
-    }
-    if (leg.kind === "hermoso" && (!leg.key || !hermosoPageIdFor(env, page))) {
-      log("sched_skip", { leg: leg.id, reason: "no key/page configured" });
-      continue;
-    }
-    // Webhook legs: resolve the URL. A leg may carry a single
-    // webhookUrl (dynamic-page legs: OttoKit, Latenode, FastHook,
-    // Pipedream, Activepieces, Make, Zapier) or a per-page map
-    // webhookUrlByPage (fixed-page legs: Albato has one automation
-    // per page; IFTTT is News-only). No URL for this page = skip.
-    let webhookUrl = "";
-    if (leg.kind === "webhook") {
-      webhookUrl = leg.webhookUrlByPage ? (leg.webhookUrlByPage[page] || "") : (leg.webhookUrl || "");
-      if (!webhookUrl) {
-        log("sched_skip", { leg: leg.id, reason: "no webhook URL configured for page " + page });
+    for (const leg of walkLegs) {
+      if (Date.now() - t0 > SCHED_CHAIN_BUDGET_MS) {
+        log("sched_budget", { reason: "chain budget exceeded" });
+        break;
+      }
+      if (leg.testFlag && (env[leg.testFlag] || "false") !== "true") {
+        log("sched_skip", { leg: leg.id, reason: "test-first flag off" });
+        noteSkip(leg.id, "flag_off");
         continue;
       }
-    }
-    if ((leg.kind === "status200" || leg.kind === "ampli") && (!leg.key || !leg.endpoint)) {
-      log("sched_skip", { leg: leg.id, reason: "no key/endpoint configured" });
-      continue;
-    }
-    // Page coverage (verified 2026-11-10): Status 200 Free = 1 profile,
-    // so it can only post to Kahwa news. Ampli Free = 3 accounts
-    // (news 1986, sports 1987, Haya 2125 — connected 2026-11-22). A leg
-    // that cannot serve this page is SKIPPED, never a failure — the
-    // breaker must not open for a page the leg never served.
-    if (leg.kind === "status200" && page !== "news") {
-      log("sched_skip", { leg: leg.id, reason: "Status200 is News-only on Free (1 profile)" });
-      continue;
-    }
-    if (leg.kind === "ampli" && !AMPLI_ACCOUNT_BY_PAGE[page]) {
-      log("sched_skip", { leg: leg.id, reason: "no Ampli account for page " + page });
-      continue;
-    }
-    const br = breakers[leg.id];
-    if (br && br.openUntil > Date.now()) {
-      log("sched_skip", { leg: leg.id, reason: "breaker OPEN", openUntil: br.openUntil });
-      continue;
-    }
+      if (leg.kind === "none") {
+        log("sched_skip", { leg: leg.id, reason: "manual leg — human only, last resort" });
+        noteSkip(leg.id, "manual");
+        continue;
+      }
+      // Per-kind configuration check (an unconfigured leg costs nothing).
+      if (leg.kind === "buffer" && (!leg.key || !env["BUFFER_CHANNEL_ID_" + page.toUpperCase()])) {
+        log("sched_skip", { leg: leg.id, reason: "no key/channel configured" });
+        noteSkip(leg.id, !leg.key ? "no_key" : "no_channel");
+        continue;
+      }
+      if (leg.kind === "voholabs" && (!leg.key || !leg.endpoint)) {
+        log("sched_skip", { leg: leg.id, reason: "no key/endpoint configured" });
+        noteSkip(leg.id, "no_key");
+        continue;
+      }
+      if (leg.kind === "brightbean" && (!leg.key || !leg.endpoint)) {
+        log("sched_skip", { leg: leg.id, reason: "no key/endpoint configured" });
+        noteSkip(leg.id, "no_key");
+        continue;
+      }
+      if (leg.kind === "woopsocial" && (!leg.key || !env["WOOPSOCIAL_ACCOUNT_ID_" + page.toUpperCase()])) {
+        log("sched_skip", { leg: leg.id, reason: "no key/account configured" });
+        noteSkip(leg.id, !leg.key ? "no_key" : "no_channel");
+        continue;
+      }
+      // Shapeless/Hermoso (ranks 5/9, added 2026-11-14): per-page
+      // connection (Shapeless) / Page ID (Hermoso) — both legs cover
+      // all 3 pages, so there is NO page-coverage guard here (unlike
+      // Status200/Ampli below); a page with no mapping is a config
+      // skip, never a leg failure.
+      if (leg.kind === "shapeless" && (!leg.key || !shapelessConnFor(env, page))) {
+        log("sched_skip", { leg: leg.id, reason: "no key/connection configured" });
+        noteSkip(leg.id, !leg.key ? "no_key" : "no_channel");
+        continue;
+      }
+      if (leg.kind === "hermoso" && (!leg.key || !hermosoPageIdFor(env, page))) {
+        log("sched_skip", { leg: leg.id, reason: "no key/page configured" });
+        noteSkip(leg.id, !leg.key ? "no_key" : "no_channel");
+        continue;
+      }
+      // Webhook legs: resolve the URL. A leg may carry a single
+      // webhookUrl (dynamic-page legs: OttoKit, Latenode, FastHook,
+      // Pipedream, Activepieces, Make, Zapier) or a per-page map
+      // webhookUrlByPage (fixed-page legs: Albato has one automation
+      // per page; IFTTT is News-only). No URL for this page = skip.
+      let webhookUrl = "";
+      if (leg.kind === "webhook") {
+        webhookUrl = leg.webhookUrlByPage ? (leg.webhookUrlByPage[page] || "") : (leg.webhookUrl || "");
+        if (!webhookUrl) {
+          log("sched_skip", { leg: leg.id, reason: "no webhook URL configured for page " + page });
+          noteSkip(leg.id, "no_channel");
+          continue;
+        }
+      }
+      if ((leg.kind === "status200" || leg.kind === "ampli") && (!leg.key || !leg.endpoint)) {
+        log("sched_skip", { leg: leg.id, reason: "no key/endpoint configured" });
+        noteSkip(leg.id, "no_key");
+        continue;
+      }
+      // Page coverage (verified 2026-11-10): Status 200 Free = 1 profile,
+      // so it can only post to Kahwa news. Ampli Free = 3 accounts
+      // (news 1986, sports 1987, Haya 2125 — connected 2026-11-22). A leg
+      // that cannot serve this page is SKIPPED, never a failure — the
+      // breaker must not open for a page the leg never served.
+      if (leg.kind === "status200" && page !== "news") {
+        log("sched_skip", { leg: leg.id, reason: "Status200 is News-only on Free (1 profile)" });
+        noteSkip(leg.id, "page_unsupported");
+        continue;
+      }
+      if (leg.kind === "ampli" && !AMPLI_ACCOUNT_BY_PAGE[page]) {
+        log("sched_skip", { leg: leg.id, reason: "no Ampli account for page " + page });
+        noteSkip(leg.id, "page_unsupported");
+        continue;
+      }
+      const br = breakers[leg.id];
+      if (br && br.openUntil > Date.now()) {
+        log("sched_skip", { leg: leg.id, reason: "breaker OPEN", openUntil: br.openUntil });
+        noteSkip(leg.id, "breaker_open");
+        continue;
+      }
 
-    let res = null;
-    try {
-      if (leg.kind === "graph") res = await postToFacebook(env, category, message);
-      else if (leg.kind === "buffer") res = await callBuffer(env, page, message, dueAtMs);
-      else if (leg.kind === "voholabs") res = await callVoholabs(env, page, message, dueAtMs, mediaUrl);
-      else if (leg.kind === "brightbean") res = await callBrightBean(env, page, message, dueAtMs, mediaUrl);
+      let res = null;
+      try {
+        if (leg.kind === "graph") res = await postToFacebook(env, category, message);
+        else if (leg.kind === "buffer") res = await callBuffer(env, page, message, dueAtMs);
+        else if (leg.kind === "voholabs") res = await callVoholabs(env, page, message, dueAtMs, mediaUrl);
+        else if (leg.kind === "brightbean") res = await callBrightBean(env, page, message, dueAtMs, mediaUrl);
 
-      else if (leg.kind === "woopsocial") res = await callWoopSocial(env, page, message, dueAtMs);
-      else if (leg.kind === "shapeless") res = await callShapeless(env, page, message, dueAtMs, mediaUrl);
-      else if (leg.kind === "hermoso") res = await callHermoso(env, page, message, dueAtMs, mediaUrl);
-      else if (leg.kind === "webhook") res = await callSchedulerWebhook(env, webhookUrl, page, category, message, storyHash, leg.payload || "legacy");
-      else if (leg.kind === "status200") res = await callStatus200(env, page, message, storyHash, dueAtMs);
-      else if (leg.kind === "ampli") res = await callAmpli(env, page, message, storyHash, dueAtMs);
-    } catch (e) {
-      res = { ok: false, status: 0 };
-      log("sched_error", { leg: leg.id, reason: String(e?.name || e).slice(0, 80) });
+        else if (leg.kind === "woopsocial") res = await callWoopSocial(env, page, message, dueAtMs);
+        else if (leg.kind === "shapeless") res = await callShapeless(env, page, message, dueAtMs, mediaUrl);
+        else if (leg.kind === "hermoso") res = await callHermoso(env, page, message, dueAtMs, mediaUrl);
+        else if (leg.kind === "webhook") res = await callSchedulerWebhook(env, webhookUrl, page, category, message, storyHash, leg.payload || "legacy");
+        else if (leg.kind === "status200") res = await callStatus200(env, page, message, storyHash, dueAtMs);
+        else if (leg.kind === "ampli") res = await callAmpli(env, page, message, storyHash, dueAtMs);
+      } catch (e) {
+        res = { ok: false, status: 0 };
+        log("sched_error", { leg: leg.id, reason: String(e?.name || e).slice(0, 80) });
+      }
+      // w40-F01: a leg kind with no dispatch arm leaves res null — log
+      // and skip it instead of throwing on `res.ok` outside the try,
+      // which used to abort the whole chain with no leg tried. (No leg
+      // kind schedulerLegs() emits today is unhandled; this is defence
+      // for a future leg added to the table without a dispatcher arm.)
+      if (!res) {
+        log("sched_skip", { leg: leg.id, reason: "unhandled kind " + leg.kind });
+        noteSkip(leg.id, "unhandled_kind");
+        continue;
+      }
+      if (res.ok && !(isPhotoWalk && !res.postId)) {
+        if (breakers[leg.id]) { delete breakers[leg.id]; dirty = true; }
+        if (dirty) await saveSchedBreakers(env, breakers);
+        // Wave 6 W3-F01: name a delayed/uncertain acceptance in the log —
+        // a Status200 "queued_for_next_day" / "still_publishing" used to
+        // log a bare sched_ok, indistinguishable from an on-time success.
+        log("sched_ok", { leg: leg.id, ...(res.code ? { code: res.code } : {}), ...(res.scheduledAt ? { scheduledAt: res.scheduledAt } : {}) });
+        return { status: "success", postId: res.postId || null, leg: leg.id, attempted, legsTried };
+      }
+      if (res.ok) {
+        // W3-F04: a photo walk success without a post id seals
+        // nothing — the leg functions already fail closed on no-id,
+        // so this is defence only. Rewrite it as a retryable failure
+        // and fall through to the shared failure bookkeeping below
+        // (which records the verdict + breaker state exactly once).
+        res = { ok: false, status: 200, code: "no_post_id" };
+      }
+      // Error 368: global pause — try NO other leg.
+      // Q-004 P2-8: save accumulated breaker state first — the old
+      // one-line return discarded failures recorded earlier in this
+      // chain (the next tick then retried legs that had just failed).
+      if (res.isBlock) {
+        if (dirty) await saveSchedBreakers(env, breakers);
+        return { status: "blocked", code: res.code, detail: res.detail, attempted, legsTried };
+      }
+      if (res.code === "missing_page_binding") {
+        log("sched_skip", { leg: leg.id, reason: "missing page binding" });
+        noteSkip(leg.id, "no_channel");
+        continue;
+      }
+      // Past this point the leg genuinely ran (a missing page binding is
+      // a post-dispatch skip, not an attempt — w40-F03).
+      attempted++;
+      // Queue full: skip this leg for THIS post only — do not OPEN
+      // the breaker, do not count a failure (it drains as posts publish).
+      if (res.queueFull) {
+        log("sched_queue_full", { leg: leg.id, reason: "queue full — this post only" });
+        noteSkip(leg.id, "queue_full");
+        continue;
+      }
+      // Failure: classify (photo mode) + breaker bookkeeping (unchanged).
+      const verdict = isPhotoWalk ? photoLegVerdict(res) : null;
+      if (isPhotoWalk) noteFail(leg.id, verdict, res.code || ("http_" + (res.status || 0)));
+      const prev = breakers[leg.id] || { failures: 0, openUntil: 0 };
+      const failures = prev.failures + 1;
+      let openUntil = 0;
+      if (res.authFailed) {
+        // 401/403: key expired/revoked — human step needed; probe hourly.
+        openUntil = Date.now() + SCHED_AUTH_OPEN_MS;
+        log("sched_auth_expired", { leg: leg.id, reason: "key expired — human step needed" });
+      } else if (res.dailyExhausted) {
+        openUntil = res.resetAt || Date.now() + SCHED_BREAKER_OPEN_MS;
+      } else if (failures >= 3) {
+        const waitMs = res.retryAfter ? res.retryAfter * 1000 : 0;
+        openUntil = Date.now() + Math.max(SCHED_BREAKER_OPEN_MS, waitMs);
+      }
+      breakers[leg.id] = { failures, openUntil };
+      dirty = true;
+      log("sched_fail", { leg: leg.id, status: res.status || 0, failures, openUntil });
+      // W3-F04: fail_media stops the WHOLE walk immediately (the
+      // asset is bad — no other leg can post it); ambiguous stops
+      // the slot (the post may have landed — never risk a double
+      // post by walking on). The breaker state above is still
+      // recorded, exactly as for any other failure.
+      if (isPhotoWalk && (verdict === "fail_media" || verdict === "ambiguous")) break;
     }
-    // w40-F01: a leg kind with no dispatch arm leaves res null — log
-    // and skip it instead of throwing on `res.ok` outside the try,
-    // which used to abort the whole chain with no leg tried. (No leg
-    // kind schedulerLegs() emits today is unhandled; this is defence
-    // for a future leg added to the table without a dispatcher arm.)
-    if (!res) {
-      log("sched_skip", { leg: leg.id, reason: "unhandled kind " + leg.kind });
-      continue;
-    }
-    if (res.ok) {
-      if (breakers[leg.id]) { delete breakers[leg.id]; dirty = true; }
-      if (dirty) await saveSchedBreakers(env, breakers);
-      // Wave 6 W3-F01: name a delayed/uncertain acceptance in the log —
-      // a Status200 "queued_for_next_day" / "still_publishing" used to
-      // log a bare sched_ok, indistinguishable from an on-time success.
-      log("sched_ok", { leg: leg.id, ...(res.code ? { code: res.code } : {}), ...(res.scheduledAt ? { scheduledAt: res.scheduledAt } : {}) });
-      return { ok: true, postId: res.postId || null, leg: leg.id };
-    }
-    // Error 368: global pause — try NO other leg.
-    // Q-004 P2-8: save accumulated breaker state first — the old
-    // one-line return discarded failures recorded earlier in this
-    // chain (the next tick then retried legs that had just failed).
-    if (res.isBlock) {
-      if (dirty) await saveSchedBreakers(env, breakers);
-      return { ok: false, isBlock: true, code: res.code, detail: res.detail };
-    }
-    if (res.code === "missing_page_binding") {
-      log("sched_skip", { leg: leg.id, reason: "missing page binding" });
-      continue;
-    }
-    // Past this point the leg genuinely ran (a missing page binding is
-    // a post-dispatch skip, not an attempt — w40-F03).
-    attempted++;
-    // Queue full: skip this leg for THIS post only — do not OPEN
-    // the breaker, do not count a failure (it drains as posts publish).
-    if (res.queueFull) {
-      log("sched_queue_full", { leg: leg.id, reason: "queue full — this post only" });
-      continue;
-    }
-    // Failure: record it, open the breaker per the rule, move on.
-    const prev = breakers[leg.id] || { failures: 0, openUntil: 0 };
-    const failures = prev.failures + 1;
-    let openUntil = 0;
-    if (res.authFailed) {
-      // 401/403: key expired/revoked — human step needed; probe hourly.
-      openUntil = Date.now() + SCHED_AUTH_OPEN_MS;
-      log("sched_auth_expired", { leg: leg.id, reason: "key expired — human step needed" });
-    } else if (res.dailyExhausted) {
-      openUntil = res.resetAt || Date.now() + SCHED_BREAKER_OPEN_MS;
-    } else if (failures >= 3) {
-      const waitMs = res.retryAfter ? res.retryAfter * 1000 : 0;
-      openUntil = Date.now() + Math.max(SCHED_BREAKER_OPEN_MS, waitMs);
-    }
-    breakers[leg.id] = { failures, openUntil };
-    dirty = true;
-    log("sched_fail", { leg: leg.id, status: res.status || 0, failures, openUntil });
+    if (dirty) await saveSchedBreakers(env, breakers);
+    // w40-F03: tell "nothing was configured / every leg skipped" apart
+    // from "every attempted leg failed" — the old single reason made a
+    // misconfiguration indistinguishable from a total outage.
+    return { status: "exhausted", attempted, legsTried };
   }
-  if (dirty) await saveSchedBreakers(env, breakers);
-  // w40-F03: tell "nothing was configured / every leg skipped" apart
-  // from "every attempted leg failed" — the old single reason made a
-  // misconfiguration indistinguishable from a total outage.
-  return { ok: false, reason: attempted === 0 ? "all scheduler legs skipped (config)" : "all scheduler legs failed" };
-}
 
+  // Text post: the full table in rank order, byte-identical to today.
+  if (!hasMedia) {
+    const w = await runWalk(legs, false);
+    if (w.status === "success") return { ok: true, postId: w.postId, leg: w.leg };
+    if (w.status === "blocked") return { ok: false, isBlock: true, code: w.code, detail: w.detail };
+    return { ok: false, reason: w.attempted === 0 ? "all scheduler legs skipped (config)" : "all scheduler legs failed" };
+  }
+
+  // Photo post: photo legs only. One event per dispatch + per-leg lines.
+  // The mediaUrl itself is never logged (it may carry signed params);
+  // the slot record (KV, not logs) is what carries it.
+  log("PHOTO_DISPATCH", { slot: slotId || null, category, page, photoLegs: photoLegs.map((l) => l.id), textLegsExcluded: textLegs.length });
+  log("TEXTLEG_SUPPRESSED", { slot: slotId || null, category, page, excluded: textLegs.map((l) => l.id) });
+
+  // Idempotency before the walk (GPT's key): slotId +
+  // sha256(message + mediaUrl). A prior attempt that recorded a
+  // remote post id reconciles to done — no second publish. A KV
+  // read failure fails CLOSED (ordinary failure; the slot retries
+  // via the normal failed path). Do NOT implement Opus's
+  // "claimOnce-style guard around L7304" — no such primitive exists
+  // in the worker (that line is inside vohoDeletePost).
+  let idemKey = null;
+  try {
+    idemKey = await photoIdempotencyKey(slotId, message, photoMedia);
+  } catch {
+    return { ok: false, reason: "photo idempotency key unavailable" };
+  }
+  if (env.KAHWA_STATE && idemKey) {
+    let prior = null;
+    try {
+      prior = await env.KAHWA_STATE.get(idemKey, "json");
+    } catch {
+      return { ok: false, reason: "photo idempotency check unavailable" };
+    }
+    if (prior && typeof prior.postId === "string" && prior.postId) {
+      log("photo_idem_hit", { slot: slotId || null, category, page, leg: prior.leg || null });
+      return { ok: true, postId: prior.postId, leg: prior.leg || null, reconciled: true, photoOutcome: { state: "done", decision: "posted_with_media", leg: prior.leg || null, postId: prior.postId } };
+    }
+  }
+
+  const w = await runWalk(photoLegs, true);
+  if (w.status === "success") {
+    if (env.KAHWA_STATE && idemKey) {
+      try { await env.KAHWA_STATE.put(idemKey, JSON.stringify({ postId: w.postId, leg: w.leg, outcome: "posted_with_media", at: Date.now() }), { expirationTtl: KV_TTL_SLOT_S }); } catch { log("photo_idem_write_fail", { slot: slotId || null, category, page, leg: w.leg }); }
+    }
+    log("photo_published", { slot: slotId || null, category, page, leg: w.leg, postId: w.postId });
+    return { ok: true, postId: w.postId, leg: w.leg, photoOutcome: { state: "done", decision: "posted_with_media", leg: w.leg, postId: w.postId } };
+  }
+  if (w.status === "blocked") {
+    return { ok: false, isBlock: true, code: w.code, detail: w.detail };
+  }
+  // Exhausted: decide hold vs terminal from the legs tried.
+  const legsTried = w.legsTried;
+  const lastFail = [...legsTried].reverse().find((t) => t.verdict !== "skipped_config");
+  const lastError = (lastFail && lastFail.reason) || (legsTried.length ? legsTried[legsTried.length - 1].reason : "no photo leg could serve this post");
+  const decision = decidePhotoOutcome(legsTried, photoAttempt, photoFirstAttemptAt, Date.now());
+  const verdictMap = {};
+  for (const t of legsTried) verdictMap[t.leg] = t.verdict + (t.reason ? ":" + t.reason : "");
+  log("PHOTO_PUBLISH_EXHAUSTED", { slot: slotId || null, category, page, attempt: photoAttempt, verdicts: verdictMap });
+  // The downgrade hatch (§4.4): per-call only, photo legs tried
+  // first in full, never on fail_media (a broken asset means the
+  // content is incomplete, not merely unillustrated) and never on
+  // ambiguous (the post may have landed — a text walk could double
+  // post). The record is written BEFORE the text attempt.
+  const hasFailMedia = legsTried.some((t) => t.verdict === "fail_media");
+  const hasAmbiguous = legsTried.some((t) => t.verdict === "ambiguous");
+  if (opts.allowTextDowngrade === true && !hasFailMedia && !hasAmbiguous) {
+    const downgradeKey = PHOTO_DOWNGRADE_PREFIX + (slotId || storyHash || "");
+    const downgradeRecord = { outcome: "done_text_downgraded", droppedMediaUrl: photoMedia, photoLegsTried: legsTried, caller: typeof opts.caller === "string" ? opts.caller : null, slotId: slotId || null, remotePostId: null, at: Date.now() };
+    if (env.KAHWA_STATE && (slotId || storyHash)) {
+      try { await env.KAHWA_STATE.put(downgradeKey, JSON.stringify(downgradeRecord), { expirationTtl: KV_TTL_SLOT_S }); } catch { log("photo_downgrade_record_fail", { slot: slotId || null, category, page }); }
+    }
+    const tw = await runWalk(textLegs, false);
+    if (tw.status === "success") {
+      if (env.KAHWA_STATE && (slotId || storyHash)) {
+        try { await env.KAHWA_STATE.put(downgradeKey, JSON.stringify({ ...downgradeRecord, remotePostId: tw.postId, leg: tw.leg }), { expirationTtl: KV_TTL_SLOT_S }); } catch { /* the pre-attempt record already carries the loss */ }
+      }
+      if (env.KAHWA_STATE && idemKey) {
+        try { await env.KAHWA_STATE.put(idemKey, JSON.stringify({ postId: tw.postId, leg: tw.leg, outcome: "done_text_downgraded", at: Date.now() }), { expirationTtl: KV_TTL_SLOT_S }); } catch { log("photo_idem_write_fail", { slot: slotId || null, category, page, leg: tw.leg }); }
+      }
+      log("done_text_downgraded", { slot: slotId || null, category, page, leg: tw.leg, postId: tw.postId });
+      return { ok: true, postId: tw.postId, leg: tw.leg, photoOutcome: { state: "done", decision: "done_text_downgraded", droppedMediaUrl: photoMedia, photoLegsTried: legsTried, caller: downgradeRecord.caller, slotId: slotId || null, remotePostId: tw.postId, leg: tw.leg } };
+    }
+    if (tw.status === "blocked") {
+      return { ok: false, isBlock: true, code: tw.code, detail: tw.detail };
+    }
+    // The text walk failed too: the photo branch outcome governs.
+    if (decision.state === "failed_photo") {
+      log("failed_photo", { slot: slotId || null, category, page, decision: decision.decision, attempt: photoAttempt });
+    }
+    return { ok: false, photoOutcome: { state: decision.state, decision: decision.decision, legsTried, attempts: photoAttempt, firstAttemptAt: photoFirstAttemptAt, lastError, downgradeAttempted: true } };
+  }
+  if (decision.state === "failed_photo") {
+    log("failed_photo", { slot: slotId || null, category, page, decision: decision.decision, attempt: photoAttempt });
+    return { ok: false, photoOutcome: { state: "failed_photo", decision: decision.decision, legsTried, attempts: photoAttempt, firstAttemptAt: photoFirstAttemptAt, lastError } };
+  }
+  return { ok: false, photoOutcome: { state: "held_photo_pending", decision: null, legsTried, attempts: photoAttempt, firstAttemptAt: photoFirstAttemptAt, lastError } };
+}
 // Buffer Free (rank 1): GraphQL, single endpoint, always POST,
 // Bearer personal API key. createPost with dueAt +
 // schedulingType "scheduled". Errors arrive inside HTTP 200 as an
@@ -10707,17 +11010,33 @@ async function postPickedItem(env, page, date, picked, seen, recordKey, base, at
   // carries one (fetchFeed extracts item images since the
   // fix/feed-image-extraction PR; items without an image have no
   // `image` key). Slots refuse a pick with no image (photo gate
-  // above), so this is always set for slots. publishViaScheduler
-  // tries the photo legs (Voholabs, Shapeless, Hermoso) first when
-  // a photo is present (gated by VOHO_TEST_ENABLED +
-  // PUBLISHING_ENABLED + DRY_RUN as always).
+  // above), so this is always set for slots. W3-F04: when a photo
+  // is present the dispatcher walks photo legs ONLY (partition, not
+  // the old w40-F02 hoist) — a photo post can never silently become
+  // a text post. Exhaustion holds the slot (held_photo_pending) or
+  // goes terminal (failed_photo), never done.
   // TEXT_ONLY (owner 2026-11-20): when on, NO photo is forwarded at
   // all — publishViaScheduler runs its text-only path (no photo leg
   // is tried with a photo, no upload, no render). This covers slots
   // AND breaking (breaking already bypasses the gates above, but it
   // still forwarded picked.image until now).
   const mediaUrl = isTextOnly(env) ? undefined : (picked.image || undefined);
-  const fb = await publishViaScheduler(env, page, category, message, picked.hash, mediaUrl);
+  // W3-F04: the photo-hold counters ride from the prior slot record
+  // (runSlot passes it as opts.prevSlotState): photoAttempts counts
+  // photo dispatches for THIS slot (1-based), firstAttemptAt is
+  // preserved across holds so the 60-min deadline is measured from
+  // the first photo attempt, not the latest tick. Burst/breaking
+  // callers pass no prior record: attempt 1 / now.
+  const prevPhoto = opts.prevSlotState?.status === "held_photo_pending" ? opts.prevSlotState : null;
+  const photoAttempt = (prevPhoto?.photoAttempts || 0) + 1;
+  const photoFirstAttemptAt = prevPhoto?.firstAttemptAt || now;
+  // The stored headline is the message's first line (Arabic) — the
+  // sweep matches on it, because the English source title is never
+  // in an Arabic post. Computed here (was below the publish call) so
+  // the photo-hold record can carry it too: the sweep feed-checks
+  // held records the same way it feed-checks failed ones.
+  const headline = message.split("\n")[0].replace(/^[^\p{L}\p{N}]+/u, "").trim().slice(0, 80);
+  const fb = await publishViaScheduler(env, page, category, message, picked.hash, mediaUrl, { slotKey: recordKey, photoAttempt, photoFirstAttemptAt });
   // Haya HC pinger (Hermes T2, radical-2 2026-11-19): ping haya-0800 on the
   // 08:00 Algiers slot only (base.slot === 1; burst calls pass slot:"burst"
   // and are excluded). Best-effort; unreachable while publishing is OFF
@@ -10727,6 +11046,26 @@ async function postPickedItem(env, page, date, picked, seen, recordKey, base, at
     if (fb.isBlock) {
       await env.KAHWA_STATE.put("kahwa:fb_block", JSON.stringify({ reason: "error 368", until: now + KV_TTL_FB_BLOCK_S * 1000 }), { expirationTtl: KV_TTL_FB_BLOCK_S }).catch(() => {});
       log("fb_block_set", { ...base, code: fb.code });
+    }
+    // W3-F04: a photo outcome writes held_photo_pending /
+    // failed_photo on the SLOT path only (burst + breaking keep
+    // today's plain "failed": they have no hold lifecycle, and the
+    // partition already prevented the silent downgrade there). The
+    // record carries attempts (slot attempt, as today) +
+    // photoAttempts + firstAttemptAt + lastError + legsTried +
+    // decision + mediaUrl, so the sweep can feed-check it
+    // (story_hash + headline) and the next tick can resume the
+    // budget. Never a done marker on any held/blocked path.
+    if (fb.photoOutcome && !isBurstRecord && !opts.breakingRewrite) {
+      const po = fb.photoOutcome;
+      const photoRecord = { page, status: po.state, leg: "worker", attempts: attempt, photoAttempts: po.attempts, firstAttemptAt: po.firstAttemptAt, lastError: po.lastError, legsTried: po.legsTried || [], decision: po.decision || null, mediaUrl: po.mediaUrl || mediaUrl || null, story_hash: picked.hash, story_title: picked.title, headline, updated_utc: now };
+      await env.KAHWA_STATE.put(recordKey, JSON.stringify(photoRecord), { expirationTtl: KV_TTL_SLOT_S }).catch(() => { log("slot_failed_record_fail", { ...base, reason: po.state, attempts: attempt }); });
+      if (po.state === "failed_photo") {
+        log("slot_photo_failed", { ...base, attempts: attempt, photoAttempts: po.attempts, decision: po.decision });
+        return { ok: false, reason: "photo failed: " + (po.decision || "failed_photo") };
+      }
+      log("slot_photo_held", { ...base, attempts: attempt, photoAttempts: po.attempts, lastError: po.lastError });
+      return { ok: false, reason: "photo held for retry" };
     }
     if (!isBurstRecord) await env.KAHWA_STATE.put(recordKey, JSON.stringify({ page, status: "failed", leg: "worker", attempts: attempt, story_hash: picked.hash, story_title: picked.title, updated_utc: now }), { expirationTtl: KV_TTL_SLOT_S }).catch(() => { log("slot_failed_record_fail", { ...base, reason: "facebook error", attempts: attempt }); });
     log("slot_failed", { ...base, attempts: attempt, code: fb.code || fb.reason, detail: fb.detail });
@@ -10741,10 +11080,8 @@ async function postPickedItem(env, page, date, picked, seen, recordKey, base, at
   // it). A scheduler leg (Buffer/Voholabs/...) returns a QUEUE id, so
   // the post is not on Facebook yet by construction: record that
   // honestly (verified:"queued") and let the T+90 sweep confirm it from
-  // the Page feed. The stored headline is the message's first line
-  // (Arabic) — the sweep matches on it, because the English source
-  // title is never in an Arabic post.
-  const headline = message.split("\n")[0].replace(/^[^\p{L}\p{N}]+/u, "").trim().slice(0, 80);
+  // the Page feed. (The headline was computed above the publish call —
+  // the photo-hold record uses it too.)
   let verified = "queued";
   if (fb.leg === "graph-api") {
     const exists = fb.postId ? await verifyFbPostId(env, category, fb.postId) : false;
@@ -11152,6 +11489,16 @@ async function runSlot(env, page, slot, attempt, dateOverride) {
     log("slot_skip", { ...base, reason: "failed twice, giving up for this slot" });
     return { ok: false, reason: "failed twice" };
   }
+  // W3-F04: a photo-terminal slot is never auto-retried — failed_photo
+  // is terminal (failed, not done, not skipped) and is re-driven by
+  // hand only. The sweep selector and /slot-check refuse it too;
+  // this guard covers POST /run and any direct runSlot caller. A
+  // held_photo_pending record is deliberately NOT skipped here: the
+  // next tick re-runs it (the photo retry driver).
+  if (slotState?.status === "failed_photo") {
+    log("slot_skip", { ...base, reason: "photo terminal, hand re-drive only", decision: slotState.decision || null });
+    return { ok: false, reason: "photo terminal" };
+  }
   const attempts = (slotState?.attempts || 0) + 1;
 
   // 3b. Haya (tech) gate — the SINGLE gate for Haya posting
@@ -11207,7 +11554,7 @@ async function runSlot(env, page, slot, attempt, dateOverride) {
   // Audit E6 (27 Nov 2026): the pick pool rides along so the
   // publish-time freshness re-check can refuse a pick superseded by
   // a newer update on the same story.
-  const r = await postPickedItem(env, page, date, picked, seen, slotKey(page, date, slot), base, attempts, { newerItems: allCandidates || [] });
+  const r = await postPickedItem(env, page, date, picked, seen, slotKey(page, date, slot), base, attempts, { newerItems: allCandidates || [], prevSlotState: slotState });
   return { ...r, slot, category };
 }
 
@@ -15479,6 +15826,13 @@ export default {
         // CircleCI is mid-run: the slot is being handled, do not post.
         return Response.json({ slot: p.slot, date: p.date, page: p.page, status: "already-done", leg: state.leg || null, post_id: null });
       }
+      // W3-F04: a photo-terminal slot is never auto-retried — report
+      // it terminal and start no backup (runSlot refuses it too). A
+      // held_photo_pending slot DOES start a backup here: the T+30
+      // check is one of the photo retry drivers.
+      if (state?.status === "failed_photo") {
+        return Response.json({ slot: p.slot, date: p.date, page: p.page, status: "terminal-photo-failed", leg: state.leg || null, post_id: null, decision: state.decision || null });
+      }
       // No per-page skip here: runSlot step 3b (HAYA_POST_ENABLED)
       // is the single gate for Haya — "false" returns haya-no-publish
       // with no record, "true" runs the backup like any page.
@@ -15553,6 +15907,15 @@ export default {
       const finished = existing?.status === "done" || existing?.status === "dry-run-done";
       if (finished && (status === "claimed" || status === "failed" || (status === "dry-run-done" && existing?.status === "done"))) {
         return Response.json({ recorded: false, key, reason: "slot already done" });
+      }
+      // W3-F04: a held or photo-terminal record carries the photo
+      // audit trail (mediaUrl, legsTried, decision, firstAttemptAt).
+      // A late "claimed" / "failed" / "dry-run-done" from CircleCI
+      // must not overwrite it — only a "done" (the post happened)
+      // may replace a photo hold/terminal.
+      const photoHeld = existing?.status === "held_photo_pending" || existing?.status === "failed_photo";
+      if (photoHeld && status !== "done") {
+        return Response.json({ recorded: false, key, reason: "slot held/terminal for photo, only done may overwrite" });
       }
       const value = {
         page, status,
@@ -15637,6 +16000,12 @@ export default {
           if (s?.status === "dry-run-done" && !live) return false;
           if (s?.status === "done" && s?.verified === "fb-id") return false;
           if (s?.status === "claimed" && now - (s.updated_utc || 0) < CLAIM_STALE_MS) return false;
+          // W3-F04: a photo-terminal slot is never auto-recovered —
+          // failed_photo is re-driven by hand only. A
+          // held_photo_pending slot IS selected past T+90: the sweep
+          // is one of the photo retry drivers (sweepRecover feed-checks
+          // it first, then re-runs it via runSlot).
+          if (s?.status === "failed_photo") return false;
           // Only slots more than 90 minutes past their start.
           return now > slotStartUtcMs(date, slot) + 90 * 60 * 1000;
         })
@@ -15870,6 +16239,13 @@ export { checkResultClaims, extractFormClaims, extractManagerClaims, stripResult
 // Wave 6 w6w34 (2026-12-01): test-only exports for the template/scheduler
 // regression test (test-w6w34-template-sched-2026-12-01.mjs). No runtime behaviour.
 export { templateText, schedWebhooks, schedulerLegs };
+
+// Wave 2 W3-F04 (3 Dec 2026): test-only exports for the photo
+// partition regression test (tests/test-fix-w3-f04-photo-partition-2026-12-03.mjs).
+// No runtime behaviour. publishViaScheduler is deliberately NOT
+// exported here — the test appends that export to a temp copy (the
+// w40-F02 pattern); exporting it twice is a SyntaxError.
+export { normalisePhotoMediaUrl, photoLegMedia, photoLegVerdict, decidePhotoOutcome, photoIdempotencyKey, PHOTO_MAX_ATTEMPTS, PHOTO_FRESHNESS_MS };
 
 // Wave 6 w6w02 (1 Dec 2026): test-only export for the isNonSoccerSports
 // whole-word regression test (test-isnonsoccer-whole-word-2026-12-01.mjs).
