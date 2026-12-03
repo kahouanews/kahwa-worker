@@ -12,6 +12,12 @@
 //   Q-004 P2-8  Error-368 early return discards breaker failures recorded
 //            earlier in the same chain (reachable on a photo post: a photo
 //            leg fails, then the Graph leg returns 368).
+//            SUPERSEDED in scenario by W3-F04 (3 Dec 2026): a photo post
+//            never walks text legs, so the Graph leg can no longer be
+//            reached after a photo leg fails. The invariant survives —
+//            breaker failures recorded in the walk must persist through
+//            the walk's terminal path — and is asserted below on the
+//            photo walk's exhaustion path instead.
 //   w40-F03  terminal return collapses "all legs skipped (config)" with
 //            "all legs failed (outage)" into one reason string.
 //
@@ -123,8 +129,12 @@ test("w39-F01: corrupt KV value does not abort the publish chain", async () => {
 // ---------- Q-004 P2-8: Error 368 saves earlier breaker failures ----------
 
 test("P2-8: isBlock return persists the photo leg's failure", async () => {
+  // W3-F04 partition: on a photo post the Graph leg is never walked,
+  // so no 368 can follow a photo-leg failure. The P2-8 invariant is
+  // asserted on the photo walk's terminal path instead — the Voholabs
+  // breaker failure recorded in the walk must survive it.
   const kv = makeKv({});
-  installFetch({
+  const calls = installFetch({
     "studio.voholabs.com": { status: 500, body: { error: "boom" } },
     "graph.facebook.com": { status: 403, body: { error: { code: 368, message: "spam block" } } },
   });
@@ -138,9 +148,11 @@ test("P2-8: isBlock return persists the photo leg's failure", async () => {
   });
   const r = await worker.publishViaScheduler(env, "haya", "tech", MSG, "hash-2", PHOTO);
   assert.equal(r.ok, false);
-  assert.equal(r.isBlock, true);
+  assert.equal(r.isBlock, undefined, "no isBlock: the Graph leg is never walked on a photo post");
+  assert.equal(r.photoOutcome.state, "held_photo_pending", "transient photo failure holds: " + JSON.stringify(r));
+  assert.ok(!calls.some((u) => u.includes("graph.facebook.com")), "Graph must never be called on a photo post");
   const saved = JSON.parse(kv.store.get("kahwa:sched-breakers"));
-  assert.equal(saved.voholabs.failures, 1, "voholabs failure must survive the 368 return");
+  assert.equal(saved.voholabs.failures, 1, "voholabs failure must survive the walk's terminal path");
 });
 
 // ---------- w40-F03: skipped vs failed terminal reasons differ ----------
