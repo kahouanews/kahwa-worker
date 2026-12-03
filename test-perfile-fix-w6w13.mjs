@@ -41,6 +41,13 @@ function check(name, cond, extra = "") {
 }
 
 // ---------- Part A: /chat end-to-end ----------
+// W1-F1/W1-F7 (3 Dec 2026): minute opens live in isolate memory, so
+// a per-minute 429 in T4 would still be cooling Gemini down when T5
+// runs a millisecond later. The fake clock jumps past the 60 s
+// minute cooldown between the two tests.
+const realNow = Date.now;
+let timeOffsetMs = 0;
+Date.now = () => realNow() + timeOffsetMs;
 let fetchLog = [];
 let fanarMode = "ok";
 let geminiMode = "ok";
@@ -59,10 +66,10 @@ function fanarBody() {
 
 const PER_MIN_BODY = { error: { code: 429, status: "RESOURCE_EXHAUSTED",
   message: "Quota exceeded for quota metric 'GenerateContent requests' and limit 'GenerateContent requests per minute'. Please retry in 46s.",
-  details: [{ violations: [{ quotaId: "GenerateRequestsPerMinutePerProjectPerModel-FreeTier" }] }] } };
+  details: [{ "@type": "type.googleapis.com/google.rpc.QuotaFailure", violations: [{ quotaId: "GenerateRequestsPerMinutePerProjectPerModel-FreeTier" }] }] } };
 const PER_DAY_BODY = { error: { code: 429, status: "RESOURCE_EXHAUSTED",
   message: "Quota exceeded for quota metric 'GenerateContent requests' and limit 'GenerateContent requests per day'.",
-  details: [{ violations: [{ quotaId: "GenerateRequestsPerDayPerProjectPerModel-FreeTier" }] }] } };
+  details: [{ "@type": "type.googleapis.com/google.rpc.QuotaFailure", violations: [{ quotaId: "GenerateRequestsPerDayPerProjectPerModel-FreeTier" }] }] } };
 
 function geminiResp() {
   geminiCalls++;
@@ -151,26 +158,6 @@ function reset(fMode, gMode) {
   check("T3 N1: reason names badshape reasoning_only (len 0)", a && a.reason === "badshape reasoning_only (len 0) (finish_reason stop)", JSON.stringify(a));
 }
 
-// T4 (F02): Gemini per-minute 429 — NOT daily exhaustion, no midnight breaker.
-{
-  const kv = reset("ok", "429-per-minute");
-  const r = await callChat({ ...baseEnv(), KAHWA_STATE: kv, GEMINI_API_KEY: "test-gemini-key" }, { messages: smallMsg });
-  const a = legAttempt(r.json, "gemini-flashlite");
-  check("T4 F02: per-minute 429 reason is plain http 429", a && a.reason === "http 429", JSON.stringify(a));
-  const b = breakersOf(kv)["gemini-flashlite"];
-  check("T4 F02: per-minute 429 opens no midnight breaker", b && b.failures === 1 && b.openUntil === 0, JSON.stringify(b));
-}
-
-// T5 (F02 control): Gemini per-day 429 — still daily exhaustion until Pacific midnight.
-{
-  const kv = reset("ok", "429-per-day");
-  const r = await callChat({ ...baseEnv(), KAHWA_STATE: kv, GEMINI_API_KEY: "test-gemini-key" }, { messages: smallMsg });
-  const a = legAttempt(r.json, "gemini-flashlite");
-  check("T5 F02: per-day 429 reason is daily quota exhausted", a && a.reason === "http 429 daily quota exhausted", JSON.stringify(a));
-  const b = breakersOf(kv)["gemini-flashlite"];
-  check("T5 F02: per-day 429 opens breaker past now", b && b.failures === 1 && b.openUntil > Date.now(), JSON.stringify(b));
-}
-
 // T6 (F03a): Gemini 200 with empty candidates — named badshape, not bare 200.
 {
   const kv = reset("ok", "empty-candidates");
@@ -203,6 +190,46 @@ function reset(fMode, gMode) {
   check("T9 F03b: workers-ai empty text names badshape empty_content (len 0)", a && a.reason === "badshape empty_content (len 0)", JSON.stringify(a));
 }
 
+// T4 (F02, reworded by W1-F1): Gemini per-minute 429 — NOT daily
+// exhaustion. A minute 429 writes NO breaker entry at all (no
+// reliability count, no KV write); the 60 s open lives in isolate
+// memory only. Runs after T6–T9 so the memory cooldown cannot
+// pollute the 200-shape tests above.
+{
+  const kv = reset("ok", "429-per-minute");
+  const r = await callChat({ ...baseEnv(), KAHWA_STATE: kv, GEMINI_API_KEY: "test-gemini-key" }, { messages: smallMsg });
+  const a = legAttempt(r.json, "gemini-flashlite");
+  check("T4 F02: per-minute 429 reason is plain http 429", a && a.reason === "http 429", JSON.stringify(a));
+  const b = breakersOf(kv)["gemini-flashlite"];
+  check("T4 F02: per-minute 429 writes no breaker entry", !b, JSON.stringify(b));
+  check("T4 F02: per-minute 429 writes no quota KV entry either", !kv.store.get("kahwa:llm-quota"), kv.store.get("kahwa:llm-quota") || "");
+  // An immediate second call skips Gemini on the in-memory
+  // cooldown instead of calling it again.
+  const r2 = await callChat({ ...baseEnv(), KAHWA_STATE: kv, GEMINI_API_KEY: "test-gemini-key" }, { messages: smallMsg });
+  const a2 = legAttempt(r2.json, "gemini-flashlite");
+  check("T4 F02: immediate re-call skips Gemini on the memory cooldown", a2 && a2.outcome === "skip" && String(a2.reason || "").startsWith("quota cooldown"), JSON.stringify(a2));
+  check("T4 F02: re-call made no second Gemini fetch", geminiCalls === 1, `geminiCalls=${geminiCalls}`);
+}
+
+// Past the 60 s minute cooldown, so T5 can call Gemini again.
+timeOffsetMs += 61000;
+
+// T5 (F02 control, reworded by W1-F1/W1-F7): Gemini per-day 429 —
+// still daily exhaustion until Pacific midnight (+60 s cushion +
+// jitter), but a 429 is a scheduling signal, not a health signal:
+// the reliability counter is NOT incremented (failures stays 0).
+// The daily quota record persists with an hourly first probe.
+{
+  const kv = reset("ok", "429-per-day");
+  const r = await callChat({ ...baseEnv(), KAHWA_STATE: kv, GEMINI_API_KEY: "test-gemini-key" }, { messages: smallMsg });
+  const a = legAttempt(r.json, "gemini-flashlite");
+  check("T5 F02: per-day 429 reason is daily quota exhausted", a && a.reason === "http 429 daily quota exhausted", JSON.stringify(a));
+  const b = breakersOf(kv)["gemini-flashlite"];
+  check("T5 F02: per-day 429 opens breaker past now, failures NOT counted", b && b.failures === 0 && b.openUntil > Date.now() && b.openUntil <= Date.now() + 24 * 3600 * 1000, JSON.stringify(b));
+  const q = kv.store.get("kahwa:llm-quota") ? JSON.parse(kv.store.get("kahwa:llm-quota"))["gemini-flashlite"] : null;
+  check("T5 F02: per-day 429 persists a daily quota record with hourly probe", q && q.class === "daily" && q.source === "quota_id" && q.nextProbeMs > Date.now() && q.nextProbeMs <= Date.now() + 3600 * 1000 + 60000, JSON.stringify(q));
+}
+
 // ---------- Part B: F04 — per-attempt timer, verbatim extraction ----------
 // callOpenAIChatRaw is not exported, so the test extracts it verbatim from
 // ./worker.js (same markers the scratch proof used) and runs it with a
@@ -226,10 +253,15 @@ function reset(fMode, gMode) {
     slice("function nextMidnightPacificMs(nowMs) {", "\nfunction parseRetryAfter"),
     slice("function parseRetryAfter(v) {", "\n// Go duration strings"),
     slice("function parseGoDurationMs(v) {", "\n// Walk the ordered legs"),
+    // W1-F1/W1-F7 (3 Dec 2026): callOpenAIChatRaw routes resetAt
+    // through the shared clamp now — include it and the
+    // Retry-After ms parser it uses.
+    slice("function parseRetryAfterInfo(v, nowMs) {", "\nfunction parseRetryDelayMs"),
+    slice("function clampBreakerOpen(o) {", "\n// W1-F7 §4.5"),
     slice("async function callOpenAIChatRaw(", "\n// /chat twin of callOpenAIChain"),
   ];
   const factory = new Function(
-    `const LLM_CHAT_TIMEOUT_MS = 120;\nconst log = () => {};\n${chunks.join("\n")}\nreturn { callOpenAIChatRaw };`
+    `const LLM_CHAT_TIMEOUT_MS = 120;\nconst LLM_BREAKER_OPEN_MS = 900000;\nconst LLM_BREAKER_HONOUR_MAX_MS = 3600000;\nconst LLM_BREAKER_MAX_OPEN_MS = 86400000;\nconst log = () => {};\n${chunks.join("\n")}\nreturn { callOpenAIChatRaw };`
   );
   const { callOpenAIChatRaw } = factory();
 

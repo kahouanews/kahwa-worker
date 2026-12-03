@@ -1637,6 +1637,464 @@ const LLM_CHAT_BUDGET_MS = 80000; // whole-chain budget for /chat (keeps the req
 const LLM_CHAT_MAX_TOKENS_DEFAULT = 4000; // a morning script JSON is thousands of tokens
 const LLM_CHAT_MAX_TOKENS_MAX = 8000;
 
+// ------------------------------------------------------------------
+// Wave 6 W1-F1 + W1-F7 (3 Dec 2026, trio verdicts, one change): the
+// Gemini 429 classifier and the shared breaker clamp.
+//
+// W1-F1: callGemini treated EVERY 429 as daily exhaustion (breaker
+// until Pacific midnight). Now one shared pure classifier,
+// classifyGemini429, serves both callGemini (slot) and
+// callGeminiRaw (/chat); daily needs positive proof, ambiguous is a
+// minutes-scale open, never midnight. The per-kind quota record sits
+// ALONGSIDE (not inside) the reliability breaker record, under the
+// separate KV key kahwa:llm-quota.
+// W1-F7: every breaker openUntil/resetAt goes through ONE shared
+// clamp, clampBreakerOpen — 24 h hard ceiling, last step, always.
+// The live OVH entry parked till 2027-01-01 heals through the
+// read-side guard in loadBreakers: no manual KV edit, ever.
+// Interaction: W1-F1 per-kind opens route through the W1-F7 clamp;
+// the 24 h ceiling is final. The F7 15-min floor does NOT stretch
+// F1 minute/unknown opens (their own floors already apply:
+// 15 s minute, 30 s unknown) — only the ceiling binds there.
+// ------------------------------------------------------------------
+const LLM_BREAKER_HONOUR_MAX_MS = 60 * 60 * 1000; // longest transient wait honoured exactly (W1-F7 §4.1)
+const LLM_BREAKER_MAX_OPEN_MS = 24 * 60 * 60 * 1000; // hard ceiling, write and read, final step (W1-F7 §4.1)
+const LLM_BREAKER_READ_SKEW_MS = 5 * 60 * 1000; // margin before the read guard treats a legacy entry as invalid (W1-F7 §4.1)
+const LLM_QUOTA_KEY = "kahwa:llm-quota"; // per-leg Gemini quota records, alongside (not inside) kahwa:llm-breakers (W1-F1 §4.3)
+
+// In-isolate Gemini state (W1-F1 §4.3/§4.4): minute opens live here
+// only (a 60–120 s open is shorter than KV cross-colo propagation,
+// so a KV write buys nothing); the last-call timestamps space
+// Gemini calls 4.5 s apart across every walker in this isolate
+// (slot + repair + retry share one isolate). Bounded: one entry per
+// Gemini leg (there is exactly one: gemini-flashlite).
+const GEMINI_QUOTA_MEM = new Map(); // legId -> quota record (minute / short unknown opens)
+const GEMINI_LAST_CALL_MS = {}; // legId -> Date.now() of the last Gemini call issued
+
+function sleepMs(ms) { return new Promise((r) => setTimeout(r, ms)); }
+
+// Retry-After header -> ms at parse time (W1-F7 §4.2: one ms field,
+// one conversion point; also closes Q-001 P1-3). Delta-seconds form
+// or HTTP-date form (past date -> 0). Non-numeric / negative -> 0.
+// Large finite values are returned as-is: the clamp bands them, the
+// classifier applies its own >24 h absurdity rule.
+function parseRetryAfterMs(v, nowMs) {
+  if (v === null || v === undefined) return 0;
+  const s = String(v).trim();
+  if (!s) return 0;
+  if (/^-?\d+$/.test(s)) {
+    const n = parseInt(s, 10);
+    return n > 0 ? n * 1000 : 0;
+  }
+  const t = Date.parse(s);
+  if (!Number.isFinite(t)) return 0;
+  return t > nowMs ? t - nowMs : 0;
+}
+function parseRetryAfterInfo(v, nowMs) {
+  if (v === null || v === undefined) return { ms: 0, form: null, raw: "" };
+  const raw = String(v);
+  const s = raw.trim();
+  if (!s) return { ms: 0, form: null, raw: "" };
+  if (/^-?\d+$/.test(s)) {
+    const n = parseInt(s, 10);
+    return { ms: n > 0 ? n * 1000 : 0, form: n > 0 ? "retry-after-secs" : null, raw: raw.slice(0, 32) };
+  }
+  const t = Date.parse(s);
+  if (!Number.isFinite(t)) return { ms: 0, form: null, raw: raw.slice(0, 32) };
+  return t > nowMs ? { ms: t - nowMs, form: "retry-after-date", raw: raw.slice(0, 32) } : { ms: 0, form: null, raw: raw.slice(0, 32) };
+}
+
+// Go duration ("27s", "1.5s", "500ms", "2m59.56s") + Retry-After
+// header -> the larger valid value, in ms (W1-F1 §4.2: larger of the
+// two, class unaffected). Absurd values (negative, non-numeric,
+// >86,400 s) -> absent (ms 0). Never throws. raw keeps the original
+// strings for the llm.429 log line.
+function parseRetryDelayMs(bodyText, retryAfterHeader, nowMs) {
+  let bodyMs = 0; let bodyRaw = "";
+  try {
+    const data = JSON.parse(bodyText || "");
+    const details = Array.isArray(data?.error?.details) ? data.error.details : [];
+    for (const d of details) {
+      if (d && typeof d === "object" && /RetryInfo$/.test(String(d["@type"] || "")) && d.retryDelay) {
+        bodyRaw = String(d.retryDelay);
+        const ms = parseGoDurationMs(bodyRaw);
+        if (Number.isFinite(ms) && ms > 0 && ms <= 86400000) bodyMs = ms;
+        break;
+      }
+    }
+  } catch { /* unparseable body -> no body hint */ }
+  const info = parseRetryAfterInfo(retryAfterHeader, nowMs);
+  const headerMs = info.ms > 0 && info.ms <= 86400000 ? info.ms : 0;
+  return { ms: Math.max(bodyMs, headerMs), raw: bodyRaw || info.raw || "" };
+}
+
+// W1-F1 §4.1: ONE shared pure classifier for both Gemini paths.
+// Signal order, stop at the first verdict:
+//   1. google.rpc.QuotaFailure violations[].quotaId — perday -> DAILY,
+//      else perminute -> MINUTE (both present -> DAILY, binding).
+//   2. Same entry, violations[].quotaMetric / description.
+//   3. Raw-body regex (perday / perminute, punctuation-insensitive).
+//   4. Nothing usable -> unknown (short open, never midnight).
+// Daily needs positive proof; a short retry delay never downgrades
+// a proven DAILY (it is timing only). Quota-id strings are
+// unverified against a captured real 429 (F-1): if the guess is
+// wrong the fallbacks degrade to MINUTE, never to the old bug.
+function classifyGemini429(res, bodyText, nowMs = Date.now()) {
+  const text = typeof bodyText === "string" ? bodyText : "";
+  const norm = (s) => String(s || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+  const retry = parseRetryDelayMs(text, res?.headers?.get ? res.headers.get("retry-after") : null, nowMs);
+  const out = { kind: "unknown", source: "unknown", quotaIds: [], retryAfterMs: retry.ms, retryAfterRaw: retry.raw };
+  let data = null;
+  try { data = text ? JSON.parse(text) : null; } catch { data = null; }
+  const details = Array.isArray(data?.error?.details) ? data.error.details : [];
+  const quotaFailures = details.filter((d) => d && typeof d === "object" && /QuotaFailure$/.test(String(d["@type"] || "")));
+  const violations = quotaFailures.flatMap((d) => Array.isArray(d.violations) ? d.violations : []);
+  for (const v of violations) { if (v && typeof v.quotaId === "string" && v.quotaId) out.quotaIds.push(v.quotaId); }
+  const hasDay = (s) => norm(s).includes("perday");
+  const hasMinute = (s) => norm(s).includes("perminute");
+  // 1. quotaId.
+  if (violations.some((v) => hasDay(v?.quotaId))) { out.kind = "daily"; out.source = "quota_id"; return out; }
+  if (violations.some((v) => hasMinute(v?.quotaId))) { out.kind = "minute"; out.source = "quota_id"; return out; }
+  // 2. quotaMetric / description.
+  if (violations.some((v) => hasDay(v?.quotaMetric) || hasDay(v?.description))) { out.kind = "daily"; out.source = "quota_metric"; return out; }
+  if (violations.some((v) => hasMinute(v?.quotaMetric) || hasMinute(v?.description))) { out.kind = "minute"; out.source = "quota_metric"; return out; }
+  // 3. Raw-body regex (normalised, so "per-day" / "per day" match).
+  const nBody = norm(text);
+  if (nBody.includes("perday")) { out.kind = "daily"; out.source = "body_regex"; return out; }
+  if (nBody.includes("perminute")) { out.kind = "minute"; out.source = "body_regex"; return out; }
+  return out;
+}
+
+// W1-F7 §4.2/§4.3: ONE shared clamp for EVERY writer of openUntil /
+// resetAt (callLLM, callLLMChat, callOpenAIChat, callOpenAIChatRaw,
+// dead-leg park, and the W1-F1 quota opens). No writer computes
+// `now + something` directly. Banding (boundary = next 00:00
+// Pacific for Gemini legs, next 00:00 UTC for every other leg):
+//   transient: d<=15m -> now+15m; 15m<d<=60m -> now+d; d>60m -> now+60m
+//   daily/long: d>0 -> earlier(now+d, boundary+postBoundaryMs);
+//     no usable d -> boundary+postBoundaryMs
+//   minute/unknown (W1-F1): exact now+d (their own floors already
+//     apply); only the 24 h ceiling binds
+//   dead: now+24h (or earlier of requested and now+24h)
+// Then: floor 15 min (all kinds except minute/unknown), ceiling
+// 24 h (final step, always). Jitter (0–60 s, per leg) is applied
+// before the ceiling so finalOpenUntil <= now+24h always. Invalid
+// durations (NaN/negative/zero/Infinity/unparseable) -> 0 ("no
+// provider hint"), class floor applies. Never throws.
+// postBoundaryMs: the W1-F1 daily cushion (60 s + jitter) past the
+// Pacific boundary for Gemini daily opens; 0 for every other path,
+// so an OpenAI daily open lands exactly on its UTC boundary.
+function clampBreakerOpen(o) {
+  const nowMs = o.nowMs;
+  const isGemini = !!o.isGemini;
+  const kind = o.kind || "transient";
+  let requestedMs = Number(o.requestedMs);
+  if (!Number.isFinite(requestedMs) || requestedMs <= 0) requestedMs = 0;
+  const boundaryMs = isGemini ? nextMidnightPacificMs(nowMs) : nextMidnightUtcMs(nowMs);
+  const postBoundaryMs = Number.isFinite(o.postBoundaryMs) && o.postBoundaryMs > 0 ? o.postBoundaryMs : 0;
+  const jitterMs = Number.isFinite(o.jitterMs) && o.jitterMs > 0 ? o.jitterMs : 0;
+  let t;
+  if (kind === "daily" || kind === "long") {
+    t = requestedMs > 0 ? Math.min(nowMs + requestedMs, boundaryMs + postBoundaryMs) : boundaryMs + postBoundaryMs;
+    t += jitterMs;
+  } else if (kind === "unknown" || kind === "minute") {
+    t = requestedMs > 0 ? nowMs + requestedMs : nowMs + LLM_BREAKER_OPEN_MS;
+  } else if (kind === "dead") {
+    t = requestedMs > 0 ? Math.min(nowMs + requestedMs, nowMs + LLM_BREAKER_MAX_OPEN_MS) : nowMs + LLM_BREAKER_MAX_OPEN_MS;
+  } else { // transient
+    if (requestedMs <= 0 || requestedMs <= LLM_BREAKER_OPEN_MS) t = nowMs + LLM_BREAKER_OPEN_MS;
+    else if (requestedMs <= LLM_BREAKER_HONOUR_MAX_MS) t = nowMs + requestedMs;
+    else t = nowMs + LLM_BREAKER_HONOUR_MAX_MS;
+  }
+  if (kind !== "unknown" && kind !== "minute" && t < nowMs + LLM_BREAKER_OPEN_MS) t = nowMs + LLM_BREAKER_OPEN_MS; // row 6: floor wins
+  if (t > nowMs + LLM_BREAKER_MAX_OPEN_MS) t = nowMs + LLM_BREAKER_MAX_OPEN_MS; // row 7: ceiling, final
+  const capped = requestedMs > 0 && t < nowMs + requestedMs;
+  return { openUntil: t, openMs: t - nowMs, kind, src: o.src || "floor", rawWait: typeof o.rawWait === "string" ? o.rawWait.slice(0, 32) : "", requestedMs, capped, boundaryMs };
+}
+
+// W1-F7 §4.5: read-side guard. Pure: returns { keep, overcap,
+// entry }. Entries WITH openedAt: effective = min(openUntil,
+// openedAt+24h+60s slack) — the window is capped from when it
+// OPENED, never re-anchored to now (clamping to now+24h on every
+// read would push a legacy park forward forever). Legacy entries
+// WITHOUT openedAt: openUntil > now+24h+5min skew -> expired
+// (half-open, probe-eligible now) — this is how the live OVH entry
+// (openUntil 2027-01-01, no openedAt) heals with NO manual KV edit.
+// Expired entries are KEPT (their failures count survives); only
+// overcap legacy entries and malformed (non-object) entries drop.
+// The guard never writes to KV.
+function effectiveBreakerEntry(entry, nowMs) {
+  if (!entry || typeof entry !== "object" || Array.isArray(entry)) return { keep: false, overcap: false, entry: null };
+  const openUntil = Number.isFinite(entry.openUntil) ? entry.openUntil : 0;
+  const openedAtMs = typeof entry.openedAt === "string" ? Date.parse(entry.openedAt) : NaN;
+  if (Number.isFinite(openedAtMs)) {
+    const effective = Math.min(openUntil, openedAtMs + LLM_BREAKER_MAX_OPEN_MS + 60000);
+    if (effective === openUntil) return { keep: true, overcap: false, entry };
+    return { keep: true, overcap: false, entry: { ...entry, openUntil: effective } };
+  }
+  // Legacy: no openedAt.
+  if (openUntil - nowMs > LLM_BREAKER_MAX_OPEN_MS + LLM_BREAKER_READ_SKEW_MS) return { keep: false, overcap: true, entry: null };
+  return { keep: true, overcap: false, entry };
+}
+
+// W1-F1 §4.1: read a 429 error body with a hard 1 s timeout and an
+// 8 KB cap, inside a catch that cannot throw out of the caller.
+// Only ever called on the 429 branch.
+async function readErrorBody(res) {
+  try {
+    if (!res || typeof res.text !== "function") return "";
+    let timer = null;
+    const timeout = new Promise((resolve) => { timer = setTimeout(() => resolve(""), 1000); });
+    const text = await Promise.race([res.text().catch(() => ""), timeout]);
+    if (timer) clearTimeout(timer);
+    return typeof text === "string" ? text.slice(0, 8192) : "";
+  } catch { return ""; }
+}
+
+// W1-F1 §4.1 + W1-F7 V7: the shared Gemini 429 result. Both
+// callGemini (slot) and callGeminiRaw (/chat) return exactly this
+// shape on a 429 — one classifier, one clamp, no drift. resetAt is
+// the first-open advisory; the walker recomputes the real open from
+// the quota record (ladder, probes, escalation) before writing the
+// breaker.
+async function gemini429Result(res, nowMs = Date.now()) {
+  const bodyText = await readErrorBody(res);
+  const cls = classifyGemini429(res, bodyText, nowMs);
+  let firstOpenMs;
+  if (cls.kind === "minute") {
+    firstOpenMs = Math.min(Math.max(cls.retryAfterMs > 0 ? cls.retryAfterMs : 60000, 15000), 120000);
+  } else if (cls.kind === "daily" && cls.source === "body_regex") {
+    firstOpenMs = 3600000;
+  } else if (cls.kind === "daily") {
+    firstOpenMs = Math.max(0, nextMidnightPacificMs(nowMs) + 60000 - nowMs);
+  } else {
+    firstOpenMs = Math.min(Math.max(cls.retryAfterMs > 0 ? cls.retryAfterMs : 300000, 30000), 900000);
+  }
+  const clamped = clampBreakerOpen({ nowMs, isGemini: true, requestedMs: firstOpenMs, kind: cls.kind, src: cls.source, rawWait: cls.retryAfterRaw, postBoundaryMs: cls.kind === "daily" ? 60000 : 0 });
+  return { ok: false, status: res.status, retryAfter: cls.retryAfterMs > 0 ? cls.retryAfterMs / 1000 : 0, retryAfterMs: cls.retryAfterMs, dailyExhausted: cls.kind === "daily", resetAt: clamped.openUntil, rateKind: cls.kind, quotaSource: cls.source, quotaIds: cls.quotaIds, retryAfterRaw: cls.retryAfterRaw, bodyPreview: bodyText.slice(0, 500) };
+}
+
+// W1-F1 §4.3: per-kind quota open. Pure. prev is the leg's prior
+// quota record (or null). Returns the new record plus the walker
+// decisions (countFailure, persist). Minute/daily 429s NEVER
+// increment the reliability counter ("a 429 is a scheduling signal,
+// not a health signal"); unknown counts ONCE (per invocation — the
+// walker passes alreadyEscalated). Minute opens are in-memory only
+// (persist=false); unknown persists only when the open is >= 60 s;
+// daily always persists. Scope is leg-scoped: the worker has exactly
+// ONE Gemini leg (gemini-flashlite; the Gemma leg was removed
+// 2026-11-18) on the single GEMINI_API_KEY, so a project-scoped
+// daily cools the same one leg either way — keyGroup scoping would
+// change nothing, so keyGroup is the leg id (W1-F1 §4.3 conditional,
+// confirmed from llmLegs/wrangler bindings 3 Dec 2026).
+function geminiQuotaOpen(cls, prev, nowMs, opts = {}) {
+  const legId = opts.legId || "gemini-flashlite";
+  const jitterMs = Number.isFinite(opts.jitterMs) && opts.jitterMs > 0 ? opts.jitterMs : 0;
+  const alreadyEscalated = !!opts.alreadyEscalated;
+  const isProbe = !!opts.isProbe;
+  const hintMs = Number.isFinite(cls.retryAfterMs) && cls.retryAfterMs > 0 ? cls.retryAfterMs : 0;
+  const quotaIdSeen = cls.quotaIds && cls.quotaIds.length ? String(cls.quotaIds[0]).slice(0, 120) : "";
+  const probeCount = isProbe && prev ? (prev.probeCount || 0) + 1 : (prev ? (prev.probeCount || 0) : 0);
+  if (alreadyEscalated && prev && prev.class === cls.kind) {
+    // One escalation per invocation: the cooldown and the counter
+    // stand as the first 429 of this invocation set them.
+    return { ...prev, lastSeen429Ms: nowMs, probeCount, openMs: Math.max(0, (prev.cooldownUntilMs || 0) - nowMs), countFailure: false, persist: false };
+  }
+  if (cls.kind === "minute") {
+    const n = (prev && prev.class === "minute" ? prev.consecutive429 || 0 : 0) + 1;
+    const baseMs = hintMs > 0 ? Math.min(Math.max(hintMs, 15000), 120000) : 60000;
+    const ladderMs = n === 1 ? 0 : n === 2 ? 120000 : 300000;
+    const openMs = Math.max(baseMs, ladderMs);
+    return { class: "minute", source: cls.source, keyGroup: legId, quotaIdSeen, lastSeen429Ms: nowMs, probeCount, consecutive429: n, openMs, cooldownUntilMs: nowMs + openMs, nextProbeMs: null, countFailure: false, persist: false, jitterMs: 0 };
+  }
+  if (cls.kind === "daily") {
+    const confirmed = cls.source === "quota_id" || cls.source === "quota_metric" ||
+      (prev && prev.class === "daily" && prev.source === "body_regex"); // message-daily probe returned daily again -> midnight
+    if (confirmed) {
+      // 24 h ceiling is final (W1-F7 interaction): just after a
+      // Pacific midnight the next one is ~24 h away, so midnight +
+      // 60 s + jitter can reach 24 h + 2 min — cap it.
+      const openMs = Math.min(nextMidnightPacificMs(nowMs) + 60000 + jitterMs - nowMs, LLM_BREAKER_MAX_OPEN_MS);
+      return { class: "daily", source: cls.source, keyGroup: legId, quotaIdSeen, lastSeen429Ms: nowMs, probeCount, consecutive429: (prev && prev.class === "daily" ? (prev.consecutive429 || 0) + 1 : 1), openMs, cooldownUntilMs: nowMs + openMs, nextProbeMs: nowMs + 3600000, countFailure: false, persist: true, jitterMs };
+    }
+    // Message/body_regex daily: 60-min open, then one half-open probe.
+    return { class: "daily", source: cls.source, keyGroup: legId, quotaIdSeen, lastSeen429Ms: nowMs, probeCount, consecutive429: 1, openMs: 3600000, cooldownUntilMs: nowMs + 3600000, nextProbeMs: nowMs + 3600000, countFailure: false, persist: true, jitterMs: 0 };
+  }
+  // unknown: 1st clamp(hint ?? 5min, 30s, 15min); 2nd 15 min; 3rd+
+  // 30 min, rolling 6 h window; never midnight. Reset on any success
+  // (the walker deletes the record) or after 15 min with no 429
+  // (the window check below).
+  const inWindow = prev && prev.class === "unknown" && Number.isFinite(prev.lastSeen429Ms) && nowMs - prev.lastSeen429Ms <= 6 * 3600000;
+  const n = (inWindow ? (prev.consecutive429 || 0) : 0) + 1;
+  const openMs = n === 1 ? Math.min(Math.max(hintMs > 0 ? hintMs : 300000, 30000), 900000) : n === 2 ? 900000 : 1800000;
+  return { class: "unknown", source: cls.source, keyGroup: legId, quotaIdSeen, lastSeen429Ms: nowMs, probeCount, consecutive429: n, openMs, cooldownUntilMs: nowMs + openMs, nextProbeMs: null, countFailure: true, persist: openMs >= 60000, jitterMs: 0 };
+}
+
+// W1-F1 §4.3: the leg's live quota view. A persisted record wins
+// while its cooldown runs; otherwise the in-isolate memory record.
+// Expired records are ignored (not deleted here — the next success
+// or the next quota open replaces them). probeDue: a daily record
+// whose first probe is due (quotaId/quotaMetric/legacy proof) and
+// whose cooldown has not yet expired — the walker lets exactly this
+// one call through as a probe.
+function quotaStateForLeg(memMap, quotaMap, legId, nowMs) {
+  let record = null;
+  const stored = quotaMap ? quotaMap[legId] : null;
+  if (stored && Number.isFinite(stored.cooldownUntilMs) && stored.cooldownUntilMs > nowMs) record = stored;
+  else if (memMap) {
+    const mem = memMap.get(legId);
+    if (mem && Number.isFinite(mem.cooldownUntilMs) && mem.cooldownUntilMs > nowMs) record = mem;
+    else if (mem) memMap.delete(legId);
+  }
+  const probeDue = !!record && record.class === "daily" &&
+    (record.source === "quota_id" || record.source === "quota_metric" || record.source === "legacy") &&
+    Number.isFinite(record.nextProbeMs) && nowMs >= record.nextProbeMs && nowMs < record.cooldownUntilMs;
+  return { record, probeDue };
+}
+
+// W1-F1 §4.4: in-invocation Gemini pacer. Spacing: 15 RPM = one
+// call per 4 s, with margin -> 4.5 s between Gemini calls per leg.
+// Cap 2 waits / 9 s total per invocation; past that, proceed and
+// accept a possible 429 (now cheap). newGeminiPacer() is created
+// once per slot (slotLadder shares it across its callLLM + repair
+// + retry calls) and once per callLLM/callLLMChat invocation
+// otherwise. lastCallMap is the module-level GEMINI_LAST_CALL_MS,
+// so spacing also holds across walkers in the same isolate.
+function newGeminiPacer() { return { calls: 0, waits: 0, waitedMs: 0, escalatedLegs: new Set() }; }
+function geminiSpacingWait(lastCallMap, legId, pacer, nowMs) {
+  const last = lastCallMap[legId];
+  if (!Number.isFinite(last)) return 0;
+  const gap = nowMs - last;
+  if (gap >= 4500) return 0;
+  if (pacer.waits >= 2 || pacer.waitedMs >= 9000) return 0;
+  const waitMs = Math.min(4500 - gap, 9000 - pacer.waitedMs);
+  pacer.waits++;
+  pacer.waitedMs += waitMs;
+  return waitMs;
+}
+
+// W1-F1 §4.3: quota-record KV helpers (separate key, alongside the
+// breaker map). loadQuotaRecords also migrates legacy breaker
+// entries (dailyExhausted:true + future resetAt -> class daily,
+// source legacy, nextProbeMs now+5min); malformed records drop to
+// "no cooldown". The migration is persisted through the walker's
+// normal quota save, never by the read itself.
+let QUOTA_LOAD_OK = true;
+async function loadQuotaRecords(env, breakers) {
+  QUOTA_LOAD_OK = true;
+  let map = {};
+  const migrated = [];
+  if (env.KAHWA_STATE) {
+    try {
+      const raw = await env.KAHWA_STATE.get(LLM_QUOTA_KEY);
+      if (raw) { const parsed = JSON.parse(raw); if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) map = parsed; }
+    } catch { QUOTA_LOAD_OK = false; return { map: {}, migrated }; }
+  }
+  const nowMs = Date.now();
+  if (breakers) {
+    for (const [legId, entry] of Object.entries(breakers)) {
+      if (map[legId]) continue;
+      const rec = migrateLegacyQuotaEntry(entry, legId, nowMs);
+      if (rec) { map[legId] = rec; migrated.push(legId); }
+    }
+  }
+  return { map, migrated };
+}
+async function saveQuotaRecords(env, map) {
+  if (!env.KAHWA_STATE) return;
+  if (!QUOTA_LOAD_OK) { log("llm_quota_save_skip", { reason: "load failed, refusing to overwrite" }); return; }
+  try { await env.KAHWA_STATE.put(LLM_QUOTA_KEY, JSON.stringify(map)); } catch { /* quota state is best-effort */ }
+}
+function migrateLegacyQuotaEntry(entry, legId, nowMs) {
+  if (!entry || typeof entry !== "object" || entry.dailyExhausted !== true) return null;
+  const resetAt = Number(entry.resetAt);
+  if (!Number.isFinite(resetAt) || resetAt <= nowMs) return null;
+  return { class: "daily", source: "legacy", cooldownUntilMs: Math.min(resetAt, nowMs + LLM_BREAKER_MAX_OPEN_MS), nextProbeMs: nowMs + 300000, consecutive429: 1, lastSeen429Ms: nowMs, quotaIdSeen: "", keyGroup: legId, probeCount: 0 };
+}
+
+// W1-F1 §4.3 + W1-F7 §4.2/§4.3: ONE failure-application path shared
+// by callLLM and callLLMChat (the two walkers must not drift again).
+// Consumes one leg result and updates the breaker map, the quota
+// map and the in-memory quota state in place. Returns
+// { failures, openUntil, wroteBreaker, quotaDirty }.
+// `st` = { breakers, quotaMap, leg, res, nowMs, pacer, probeDue,
+// prevQRaw }. Rules: Gemini 429s go through the classifier result
+// carried on res (rateKind/quotaSource/retryAfterMs); minute/daily
+// never touch the reliability counter; unknown counts once per
+// invocation; every openUntil/resetAt comes out of
+// clampBreakerOpen.
+function applyLlmFailure(st) {
+  const { breakers, quotaMap, leg, res, nowMs } = st;
+  // isProbe: this call was a probe of a daily record — either an
+  // early probe (probeDue, inside the cooldown) or the first call
+  // after the cooldown expired. Falls back to probeDue for callers
+  // that do not distinguish.
+  const isProbe = st.isProbe !== undefined ? st.isProbe : st.probeDue;
+  const prev = breakers[leg.id] || { failures: 0, openUntil: 0 };
+  let failures = prev.failures;
+  let openUntil = 0;
+  let entry = null; // clamp diagnostics, when a breaker entry is (re)opened
+  let quotaDirty = false;
+  let wroteBreaker = false;
+  if (leg.kind === "gemini" && res.status === 429 && res.rateKind) {
+    const prevQ = quotaMap[leg.id] || GEMINI_QUOTA_MEM.get(leg.id) || null;
+    const alreadyEscalated = st.pacer.escalatedLegs.has(leg.id);
+    const q = geminiQuotaOpen(
+      { kind: res.rateKind, source: res.quotaSource, quotaIds: res.quotaIds || [], retryAfterMs: res.retryAfterMs },
+      prevQ, nowMs,
+      { legId: leg.id, jitterMs: Math.floor(Math.random() * 60000), alreadyEscalated, isProbe });
+    st.pacer.escalatedLegs.add(leg.id);
+    log("llm.429", { leg: leg.id, model: leg.model, class: q.class, source: q.source, quota_id: q.quotaIdSeen || null, retry_after_ms: Number.isFinite(res.retryAfterMs) ? res.retryAfterMs : null, retry_after_raw: res.retryAfterRaw || null, cooldown_ms: q.openMs, cooldown_until: q.cooldownUntilMs, consecutive: q.consecutive429 });
+    if (q.class === "unknown" || q.source === "body_regex") {
+      log("llm.429.body", { leg: leg.id, body: String(res.bodyPreview || "").slice(0, 500) });
+    }
+    log("llm.quota.open", { leg: leg.id, class: q.class, source: q.source, cooldown_until: q.cooldownUntilMs, next_probe: q.nextProbeMs || null, persisted: q.persist });
+    if (isProbe) log("llm.quota.probe", { leg: leg.id, probe_n: q.probeCount, result: "429" });
+    // Store the quota record: persisted for daily / long unknown,
+    // in-isolate memory for minute / short unknown. A superseding
+    // record clears the other store (a minute 429 after a daily
+    // record replaces it — the daily cooldown is over).
+    const rec = { class: q.class, source: q.source, cooldownUntilMs: q.cooldownUntilMs, nextProbeMs: q.nextProbeMs, consecutive429: q.consecutive429, lastSeen429Ms: q.lastSeen429Ms, quotaIdSeen: q.quotaIdSeen, keyGroup: q.keyGroup, probeCount: q.probeCount };
+    if (q.persist) { quotaMap[leg.id] = rec; GEMINI_QUOTA_MEM.delete(leg.id); quotaDirty = true; }
+    else { GEMINI_QUOTA_MEM.set(leg.id, rec); if (quotaMap[leg.id]) { delete quotaMap[leg.id]; quotaDirty = true; } }
+    if (q.countFailure && !alreadyEscalated) failures = prev.failures + 1;
+    if (q.class === "minute") {
+      // Minute opens are in-memory only: no breaker entry, no KV
+      // write, no reliability count. The leg is skipped by the
+      // quota check, not by the breaker.
+    } else {
+      const clamped = clampBreakerOpen({ nowMs, isGemini: true, requestedMs: q.openMs, kind: q.class, src: q.source, rawWait: res.retryAfterRaw || "", postBoundaryMs: q.class === "daily" ? 60000 + (q.jitterMs || 0) : 0 });
+      openUntil = clamped.openUntil;
+      entry = clamped;
+      log("breaker_open", { leg: leg.id, kind: clamped.kind, src: clamped.src, raw: clamped.rawWait, wait_ms: clamped.requestedMs, capped: clamped.capped, until: clamped.openUntil });
+    }
+  } else {
+    failures = prev.failures + 1;
+    if (isProbe) log("llm.quota.probe", { leg: leg.id, probe_n: (st.prevQRaw?.probeCount || 0) + 1, result: "error" });
+    if (leg.dead) {
+      const c = clampBreakerOpen({ nowMs, isGemini: leg.kind === "gemini", requestedMs: 0, kind: "dead", src: "dead" });
+      openUntil = c.openUntil; entry = c;
+    } else if (res.dailyExhausted) {
+      const reqMs = res.resetAt ? Math.max(0, res.resetAt - nowMs) : 0;
+      const c = clampBreakerOpen({ nowMs, isGemini: leg.kind === "gemini", requestedMs: reqMs, kind: "daily", src: res.resetSrc || (reqMs > 0 ? "reset-requests" : "midnight"), rawWait: res.resetRaw || "" });
+      openUntil = c.openUntil; entry = c;
+    } else if (failures >= 3) {
+      const waitMs = Number.isFinite(res.retryAfterMs) ? res.retryAfterMs : (res.retryAfter ? res.retryAfter * 1000 : 0);
+      const c = clampBreakerOpen({ nowMs, isGemini: leg.kind === "gemini", requestedMs: waitMs, kind: "transient", src: res.retryAfterSrc || (waitMs > 0 ? "retry-after" : "floor"), rawWait: res.retryAfterRaw || "" });
+      openUntil = c.openUntil; entry = c;
+    }
+    if (entry) log("breaker_open", { leg: leg.id, kind: entry.kind, src: entry.src, raw: entry.rawWait, wait_ms: entry.requestedMs, capped: entry.capped, until: entry.openUntil });
+  }
+  if (entry) {
+    breakers[leg.id] = { failures, openUntil, openedAt: new Date(nowMs).toISOString(), kind: entry.kind, src: entry.src, rawWait: entry.rawWait, requestedMs: entry.requestedMs, capped: entry.capped };
+    wroteBreaker = true;
+  } else if (failures !== prev.failures) {
+    breakers[leg.id] = { failures, openUntil: prev.openUntil || 0 };
+    wroteBreaker = true;
+  }
+  return { failures, openUntil, wroteBreaker, quotaDirty };
+}
+
 // Model overrides (auto-updater, 2026-11-16): KV key "kahwa:llm-models"
 // maps leg id -> model id. Written ONLY by the kahwa-model-checker
 // worker after a newer FREE model in the same family appears AND
@@ -1670,7 +2128,22 @@ async function loadBreakers(env) {
   try {
     raw = await env.KAHWA_STATE.get(LLM_BREAKERS_KEY);
   } catch { BREAKERS_LOAD_OK = false; return {}; }
-  try { return raw ? JSON.parse(raw) : {}; } catch { BREAKERS_LOAD_OK = false; return {}; } // a corrupt value is not an empty breaker set
+  try {
+    const parsed = raw ? JSON.parse(raw) : {};
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    // W1-F7 §4.5 read-side guard (no KV write from the guard).
+    const nowMs = Date.now();
+    for (const [legId, entry] of Object.entries(parsed)) {
+      const g = effectiveBreakerEntry(entry, nowMs);
+      if (!g.keep) {
+        delete parsed[legId];
+        if (g.overcap) log("breaker_overcap_on_read", { leg: legId, stored_openUntil: entry && entry.openUntil });
+      } else if (g.entry !== entry) {
+        parsed[legId] = g.entry;
+      }
+    }
+    return parsed;
+  } catch { BREAKERS_LOAD_OK = false; return {}; } // a corrupt value is not an empty breaker set
 }
 
 async function saveBreakers(env, map) {
@@ -1738,6 +2211,11 @@ async function callLLM(env, item, opts = {}) {
   if (Object.keys(overrides).length) log("llm_model_override", { overrides });
   const legs = llmLegs(env, overrides);
   const breakers = await loadBreakers(env);
+  const { map: quotaMap, migrated: quotaMigrated } = await loadQuotaRecords(env, breakers);
+  let quotaDirty = quotaMigrated.length > 0;
+  // W1-F1 §4.4: one pacer per invocation (slotLadder shares one
+  // across its callLLM + repair + retry calls via opts.geminiPacer).
+  const geminiPacer = opts.geminiPacer || newGeminiPacer();
   const t0 = Date.now();
   let dirty = false;
   const startId = (env.LLM_START_LEG || "").toLowerCase();
@@ -1785,9 +2263,42 @@ async function callLLM(env, item, opts = {}) {
       }
     }
     const br = breakers[leg.id];
-    if (br && br.openUntil > Date.now()) {
-      log("llm_skip", { leg: leg.id, reason: "breaker OPEN", openUntil: br.openUntil });
-      continue;
+    // W1-F1 §4.3: the quota cooldown (minute in-memory, daily /
+    // unknown persisted) skips the leg without touching the
+    // reliability breaker — unless a daily probe is due, in which
+    // case exactly this one call goes through as the probe.
+    const qState = quotaStateForLeg(GEMINI_QUOTA_MEM, quotaMap, leg.id, Date.now());
+    const prevQRaw = quotaMap[leg.id] || GEMINI_QUOTA_MEM.get(leg.id) || null;
+    const probeDue = qState.probeDue;
+    // A call is also a probe when it is the first one after a daily
+    // record's cooldown expired (message-daily: the 60-min open IS
+    // the probe window). Only an early probe can prove a
+    // misclassification; an expiry probe succeeding is expected.
+    const isDailyProbe = probeDue || (!!prevQRaw && prevQRaw.class === "daily" && Number.isFinite(prevQRaw.cooldownUntilMs) && prevQRaw.cooldownUntilMs <= Date.now());
+    if (!probeDue) {
+      if (qState.record) {
+        log("llm.quota.skip", { leg: leg.id, class: qState.record.class, source: qState.record.source, cooldown_until: qState.record.cooldownUntilMs });
+        continue;
+      }
+      if (br && br.openUntil > Date.now()) {
+        log("llm_skip", { leg: leg.id, reason: "breaker OPEN", openUntil: br.openUntil });
+        continue;
+      }
+    }
+
+    // W1-F1 §4.4: space Gemini calls 4.5 s apart; hard-cap 3 Gemini
+    // calls per slot invocation — the 4th skips to the next leg
+    // without an HTTP call.
+    if (leg.kind === "gemini") {
+      if (geminiPacer.calls >= 3) {
+        log("llm_skip", { leg: leg.id, reason: "gemini call cap (3 per invocation)" });
+        continue;
+      }
+      const waitMs = geminiSpacingWait(GEMINI_LAST_CALL_MS, leg.id, geminiPacer, Date.now());
+      if (waitMs > 0) {
+        await sleepMs(waitMs);
+        log("llm.ratelimit.spaced", { leg: leg.id, waited_ms: waitMs });
+      }
     }
 
     let res;
@@ -1799,9 +2310,35 @@ async function callLLM(env, item, opts = {}) {
       res = { ok: false, status: 0 };
       log("llm_error", { leg: leg.id, reason: String(e?.name || e).slice(0, 80) });
     }
+    if (leg.kind === "gemini") { geminiPacer.calls++; GEMINI_LAST_CALL_MS[leg.id] = Date.now(); }
+    // W1-F1 §4.3: a probe call settles the daily verdict. Success
+    // closes immediately (breaker and quota alike); any other
+    // outcome consumes the probe (next probe an hour later — a 500
+    // is not a quota signal, so it must not leave the leg
+    // probe-eligible on every later invocation).
+    if (isDailyProbe) {
+      if (res.ok) {
+        if (breakers[leg.id]) { delete breakers[leg.id]; dirty = true; }
+        if (quotaMap[leg.id]) { delete quotaMap[leg.id]; quotaDirty = true; }
+        GEMINI_QUOTA_MEM.delete(leg.id);
+        log("llm.quota.probe", { leg: leg.id, probe_n: (prevQRaw?.probeCount || 0) + 1, result: "ok" });
+        log("llm.quota.close", { leg: leg.id, reason: "probe_ok" });
+        if (probeDue && (prevQRaw?.source === "quota_id" || prevQRaw?.source === "quota_metric") && Date.now() < prevQRaw.cooldownUntilMs - 15 * 60 * 1000) {
+          log("llm.quota.misclassify_suspect", { leg: leg.id, original_source: prevQRaw.source, quota_id: prevQRaw.quotaIdSeen || null, minutes_lost: Math.round((prevQRaw.cooldownUntilMs - Date.now()) / 60000) });
+        }
+      } else if (probeDue && quotaMap[leg.id]) {
+        quotaMap[leg.id] = { ...quotaMap[leg.id], nextProbeMs: Date.now() + 3600000, probeCount: (quotaMap[leg.id].probeCount || 0) + 1 };
+        quotaDirty = true;
+      }
+    }
     if (res.ok && validLlmText(res.text, opts.bannedCheck) && (!opts.arabicOnly || arabicRatio(res.text) >= 0.7)) {
       if (breakers[leg.id]) { delete breakers[leg.id]; dirty = true; }
+      // W1-F1 §4.3: any HTTP 200 on the leg resets consecutive429
+      // (the quota record goes away with it).
+      if (quotaMap[leg.id]) { delete quotaMap[leg.id]; quotaDirty = true; }
+      GEMINI_QUOTA_MEM.delete(leg.id);
       if (dirty) await saveBreakers(env, breakers);
+      if (quotaDirty) await saveQuotaRecords(env, quotaMap);
       log("llm_ok", { leg: leg.id });
       return res.text;
     }
@@ -1819,23 +2356,17 @@ async function callLLM(env, item, opts = {}) {
       continue;
     }
     // Failure: record it, open the breaker per the rule, move on.
+    // W1-F1 §4.3 + W1-F7 §4.2: one shared failure path (see
+    // applyLlmFailure) — Gemini 429s by kind, everything else by
+    // the clamped generic rules. A minute 429 writes nothing.
     if (res.invalidText) { log("llm_fail", { leg: leg.id, status: res.status, reason: "invalid text", counted: false }); continue; } // F2: only transport/HTTP/5xx failures count — a 200 with unusable text is a quality failure, and three of them used to open a 15-min breaker
-    const prev = breakers[leg.id] || { failures: 0, openUntil: 0 };
-    const failures = prev.failures + 1;
-    let openUntil = 0;
-    if (leg.dead) {
-      openUntil = nextMidnightUtcMs(Date.now()); // known-dead: ONE failure opens it
-    } else if (res.dailyExhausted) {
-      openUntil = res.resetAt || nextMidnightUtcMs(Date.now());
-    } else if (failures >= 3) {
-      const waitMs = res.retryAfter ? res.retryAfter * 1000 : 0;
-      openUntil = Date.now() + Math.max(LLM_BREAKER_OPEN_MS, waitMs);
-    }
-    breakers[leg.id] = { failures, openUntil };
-    dirty = true;
-    log("llm_fail", { leg: leg.id, status: res.status || 0, failures, openUntil });
+    const applied = applyLlmFailure({ breakers, quotaMap, leg, res, nowMs: Date.now(), pacer: geminiPacer, probeDue, isProbe: isDailyProbe, prevQRaw });
+    if (applied.quotaDirty) quotaDirty = true;
+    if (applied.wroteBreaker) dirty = true;
+    log("llm_fail", { leg: leg.id, status: res.status || 0, failures: applied.failures, openUntil: applied.openUntil });
   }
   if (dirty) await saveBreakers(env, breakers);
+  if (quotaDirty) await saveQuotaRecords(env, quotaMap);
   // F2: the ladder repairs the best failed draft instead of re-walking
   // the chain (which would return the same weak result). Only when the
   // caller asked for it — the ladder grades the draft itself and posts
@@ -1894,15 +2425,18 @@ async function callOpenAIChat(env, endpoint, apiKey, model, item, reasoning, sys
       }),
     });
     if (!res.ok) {
-      const retryAfter = parseRetryAfter(res.headers.get("retry-after"));
+      const retryInfo = parseRetryAfterInfo(res.headers.get("retry-after"), Date.now());
       const remainingReq = res.headers.get("x-ratelimit-remaining-requests");
       const dailyExhausted = res.status === 429 && remainingReq !== null && remainingReq.trim() === "0";
       const resetMs = parseGoDurationMs(res.headers.get("x-ratelimit-reset-requests"));
+      // W1-F7 V7: resetAt through the shared clamp (daily -> the
+      // provider reset or the UTC boundary, whichever is earlier;
+      // 24 h ceiling final). retryAfterMs is the single ms field.
       const resetAt = dailyExhausted
-        ? (resetMs > 0 ? Date.now() + resetMs : nextMidnightUtcMs(Date.now()))
+        ? clampBreakerOpen({ nowMs: Date.now(), isGemini: false, requestedMs: resetMs, kind: "daily", src: resetMs > 0 ? "reset-requests" : "midnight", rawWait: res.headers.get("x-ratelimit-reset-requests") || "" }).openUntil
         : 0;
       log("llm_error", { status: res.status, dailyExhausted });
-      return { ok: false, status: res.status, retryAfter, dailyExhausted, resetAt };
+      return { ok: false, status: res.status, retryAfter: retryInfo.ms / 1000, retryAfterMs: retryInfo.ms, retryAfterRaw: retryInfo.raw, retryAfterSrc: retryInfo.form, dailyExhausted, resetAt, resetSrc: dailyExhausted ? (resetMs > 0 ? "reset-requests" : "midnight") : null, resetRaw: res.headers.get("x-ratelimit-reset-requests") || "", rateKind: dailyExhausted ? "daily" : "transient" };
     }
     const j = await res.json();
     const text = (j?.choices?.[0]?.message?.content || "").trim();
@@ -1957,8 +2491,11 @@ async function callOpenAIChain(env, leg, item, systemPrompt, bannedCheck) {
 // x-goog-api-key header; model ids are vars (verify at deploy —
 // Google renames models; a 404 moves to the next leg, it never
 // breaks the chain). Returns the same result shape as
-// callOpenAIChat. 429 RESOURCE_EXHAUSTED = daily exhaustion,
-// reset at midnight Pacific. Gemma uses DIRECT AI Studio only —
+// callOpenAIChat. 429 RESOURCE_EXHAUSTED is classified by the
+// shared classifyGemini429 (W1-F1 §4.1): only a per-day quota
+// signal is daily exhaustion, reset at midnight Pacific (+60 s
+// cushion); a per-minute hit or an unreadable body is a
+// minutes-scale open, never midnight. Gemma uses DIRECT AI Studio only —
 // Gemma via OpenRouter is DEAD (0/20 in a 10-day test).
 async function callGemini(env, apiKey, model, item, systemPrompt, bannedCheck) {
   const ctrl = new AbortController();
@@ -1976,9 +2513,17 @@ async function callGemini(env, apiKey, model, item, systemPrompt, bannedCheck) {
       }),
     });
     if (!res.ok) {
-      const dailyExhausted = res.status === 429;
-      log("llm_error", { leg: "gemini", status: res.status, dailyExhausted });
-      return { ok: false, status: res.status, retryAfter: 0, dailyExhausted, resetAt: dailyExhausted ? nextMidnightPacificMs(Date.now()) : 0 };
+      // W1-F1 §4.1: a 429 is NOT always daily exhaustion — the
+      // shared classifier reads the QuotaFailure signal (quotaId
+      // first); without positive day proof the 429 is a
+      // minutes-scale minute/unknown open, never midnight.
+      if (res.status === 429) {
+        const r = await gemini429Result(res);
+        log("llm_error", { leg: "gemini", status: res.status, dailyExhausted: r.dailyExhausted });
+        return r;
+      }
+      log("llm_error", { leg: "gemini", status: res.status, dailyExhausted: false });
+      return { ok: false, status: res.status, retryAfter: 0, dailyExhausted: false, resetAt: 0 };
     }
     const j = await res.json();
     const text = (j?.candidates?.[0]?.content?.parts?.map((p) => p.text || "").join("") || "").trim();
@@ -2055,7 +2600,7 @@ async function callWorkersAI(env, model, item, fallbacks, systemPrompt, bannedCh
       // daily-quota phrase.
       const dailyExhausted = /3036|\b429\b/i.test(msg) ||
         /daily[^.]{0,60}(limit|quota|exceed)|quota[^.]{0,40}(exceed|exhaust)/i.test(msg);
-      last = { ok: false, status: dailyExhausted ? 429 : 0, dailyExhausted, resetAt: dailyExhausted ? nextMidnightUtcMs(Date.now()) : 0 };
+      last = { ok: false, status: dailyExhausted ? 429 : 0, dailyExhausted, resetAt: dailyExhausted ? clampBreakerOpen({ nowMs: Date.now(), isGemini: false, requestedMs: 0, kind: "daily", src: "midnight" }).openUntil : 0, rateKind: dailyExhausted ? "daily" : "transient" };
       if (dailyExhausted) break;
     } finally {
       clearTimeout(timer);
@@ -2201,16 +2746,17 @@ async function callOpenAIChatRaw(env, endpoint, apiKey, model, messages, maxToke
         });
         if (!res.ok) {
           // Failure handling mirrors callOpenAIChat exactly (same headers,
-          // same daily-exhaustion rule, same reset computation).
-          const retryAfter = parseRetryAfter(res.headers.get("retry-after"));
+          // same daily-exhaustion rule, same reset computation through
+          // the shared clamp, W1-F7 V7).
+          const retryInfo = parseRetryAfterInfo(res.headers.get("retry-after"), Date.now());
           const remainingReq = res.headers.get("x-ratelimit-remaining-requests");
           const dailyExhausted = res.status === 429 && remainingReq !== null && remainingReq.trim() === "0";
           const resetMs = parseGoDurationMs(res.headers.get("x-ratelimit-reset-requests"));
           const resetAt = dailyExhausted
-            ? (resetMs > 0 ? Date.now() + resetMs : nextMidnightUtcMs(Date.now()))
+            ? clampBreakerOpen({ nowMs: Date.now(), isGemini: false, requestedMs: resetMs, kind: "daily", src: resetMs > 0 ? "reset-requests" : "midnight", rawWait: res.headers.get("x-ratelimit-reset-requests") || "" }).openUntil
             : 0;
           log("llm_chat_error", { status: res.status, dailyExhausted });
-          return { ok: false, status: res.status, retryAfter, dailyExhausted, resetAt };
+          return { ok: false, status: res.status, retryAfter: retryInfo.ms / 1000, retryAfterMs: retryInfo.ms, retryAfterRaw: retryInfo.raw, retryAfterSrc: retryInfo.form, dailyExhausted, resetAt, resetSrc: dailyExhausted ? (resetMs > 0 ? "reset-requests" : "midnight") : null, resetRaw: res.headers.get("x-ratelimit-reset-requests") || "", rateKind: dailyExhausted ? "daily" : "transient" };
         }
         const data = await res.json();
         const parsed = extractChatText(data);
@@ -2286,17 +2832,19 @@ async function callGeminiRaw(env, apiKey, model, messages, maxTokens, temperatur
       }
     );
     if (!res.ok) {
-      // A 429 is NOT always daily exhaustion (w15-F02): a per-minute
-      // RPM/TPM limit says so in the error body (quotaId
-      // "...PerMinute..." or "...requests per minute"), and knocking
-      // the leg out until Pacific midnight for a 60 s limit is wrong.
-      // Only a 429 whose body does NOT name a per-minute limit counts
-      // as daily exhaustion; an unreadable body keeps the old daily
-      // reading (fail-closed toward the previous behavior).
-      const errText = res.status === 429 ? await res.text().catch(() => "") : "";
-      const dailyExhausted = res.status === 429 && !/perminute|per minute/i.test(errText);
-      log("llm_chat_error", { leg: "gemini", status: res.status, dailyExhausted });
-      return { ok: false, status: res.status, retryAfter: 0, dailyExhausted, resetAt: dailyExhausted ? nextMidnightPacificMs(Date.now()) : 0 };
+      // W1-F1 §4.1: the old w15-F02 polarity is inverted — its
+      // default (no "per minute" text -> daily) was the bug. The
+      // shared classifier needs POSITIVE day proof for a daily
+      // open; an unreadable body is unknown (minutes-scale), never
+      // midnight. Both Gemini paths share one classifier now, so
+      // they cannot drift again.
+      if (res.status === 429) {
+        const r = await gemini429Result(res);
+        log("llm_chat_error", { leg: "gemini", status: res.status, dailyExhausted: r.dailyExhausted });
+        return r;
+      }
+      log("llm_chat_error", { leg: "gemini", status: res.status, dailyExhausted: false });
+      return { ok: false, status: res.status, retryAfter: 0, dailyExhausted: false, resetAt: 0 };
     }
     const data = await res.json();
     const text = data?.candidates?.[0]?.content?.parts?.map((p) => p.text || "").join("");
@@ -2388,9 +2936,10 @@ async function callWorkersAIRaw(env, model, messages, maxTokens, temperature, fa
 // caller-supplied messages, and return the first usable text as
 // { text, leg } or null when every leg failed. Mirrors callLLM exactly:
 // same skip rules (test-first flag, kind "none", no key, no
-// endpoint/model, breaker OPEN), same breaker recording rules (dead leg
-// -> open till midnight UTC; dailyExhausted -> resetAt/midnight; 3+
-// failures -> open 15 min + Retry-After), same LLM_START_LEG support
+// endpoint/model, breaker OPEN), same breaker recording rules (W1-F1
+// §4.3 + W1-F7 §4.3: Gemini 429s by kind via the shared classifier,
+// dead leg -> now+24h, dailyExhausted -> clamped reset/boundary, 3+
+// failures -> clamped transient open), same LLM_START_LEG support
 // (testing only). Differences from callLLM: per-leg timeout 30 s (not
 // 8 s), chain budget 80 s (not 25 s), validChatText instead of
 // validLlmText (a brain JSON reply is thousands of chars), NO system
@@ -2412,6 +2961,11 @@ async function callLLMChat(env, messages, opts) {
   if (Object.keys(overrides).length) log("llm_model_override", { overrides });
   const legs = llmLegs(env, overrides);
   const breakers = await loadBreakers(env);
+  const { map: quotaMap, migrated: quotaMigrated } = await loadQuotaRecords(env, breakers);
+  let quotaDirty = quotaMigrated.length > 0;
+  // W1-F1 §4.4: one pacer per invocation (callLLM's slotLadder-shared
+  // pacer does not apply here — /chat invocations are separate).
+  const geminiPacer = opts?.geminiPacer || newGeminiPacer();
   const t0 = Date.now();
   let dirty = false;
   const startId = (env.LLM_START_LEG || "").toLowerCase();
@@ -2462,15 +3016,50 @@ async function callLLMChat(env, messages, opts) {
       }
     }
     const br = breakers[leg.id];
-    if (br && br.openUntil > Date.now()) {
-      log("llm_chat_skip", { leg: leg.id, reason: "breaker OPEN", openUntil: br.openUntil });
-      attempts.push({ id: leg.id, outcome: "skip", reason: why("breaker OPEN until " + new Date(br.openUntil).toISOString()) });
-      continue;
+    // W1-F1 §4.3: the quota cooldown (minute in-memory, daily /
+    // unknown persisted) skips the leg without touching the
+    // reliability breaker — unless a daily probe is due, in which
+    // case exactly this one call goes through as the probe.
+    const qState = quotaStateForLeg(GEMINI_QUOTA_MEM, quotaMap, leg.id, Date.now());
+    const prevQRaw = quotaMap[leg.id] || GEMINI_QUOTA_MEM.get(leg.id) || null;
+    const probeDue = qState.probeDue;
+    // A call is also a probe when it is the first one after a daily
+    // record's cooldown expired (message-daily: the 60-min open IS
+    // the probe window). Only an early probe can prove a
+    // misclassification; an expiry probe succeeding is expected.
+    const isDailyProbe = probeDue || (!!prevQRaw && prevQRaw.class === "daily" && Number.isFinite(prevQRaw.cooldownUntilMs) && prevQRaw.cooldownUntilMs <= Date.now());
+    if (!probeDue) {
+      if (qState.record) {
+        log("llm.quota.skip", { leg: leg.id, class: qState.record.class, source: qState.record.source, cooldown_until: qState.record.cooldownUntilMs });
+        attempts.push({ id: leg.id, outcome: "skip", reason: why("quota cooldown until " + new Date(qState.record.cooldownUntilMs).toISOString()) });
+        continue;
+      }
+      if (br && br.openUntil > Date.now()) {
+        log("llm_chat_skip", { leg: leg.id, reason: "breaker OPEN", openUntil: br.openUntil });
+        attempts.push({ id: leg.id, outcome: "skip", reason: why("breaker OPEN until " + new Date(br.openUntil).toISOString()) });
+        continue;
+      }
     }
     if (leg.maxPromptChars && promptChars > leg.maxPromptChars) {
       log("llm_chat_skip", { leg: leg.id, reason: "prompt too large", promptChars, maxPromptChars: leg.maxPromptChars });
       attempts.push({ id: leg.id, outcome: "skip", reason: why(`prompt too large for ${leg.id} (${promptChars} chars > ${leg.maxPromptChars})`) });
       continue;
+    }
+
+    // W1-F1 §4.4: space Gemini calls 4.5 s apart; hard-cap 3 Gemini
+    // calls per invocation — the 4th skips to the next leg without
+    // an HTTP call.
+    if (leg.kind === "gemini") {
+      if (geminiPacer.calls >= 3) {
+        log("llm_chat_skip", { leg: leg.id, reason: "gemini call cap (3 per invocation)" });
+        attempts.push({ id: leg.id, outcome: "skip", reason: "gemini call cap (3 per invocation)" });
+        continue;
+      }
+      const waitMs = geminiSpacingWait(GEMINI_LAST_CALL_MS, leg.id, geminiPacer, Date.now());
+      if (waitMs > 0) {
+        await sleepMs(waitMs);
+        log("llm.ratelimit.spaced", { leg: leg.id, waited_ms: waitMs });
+      }
     }
 
     let res;
@@ -2482,9 +3071,33 @@ async function callLLMChat(env, messages, opts) {
       res = { ok: false, status: 0 };
       log("llm_chat_error", { leg: leg.id, reason: String(e?.name || e).slice(0, 80) });
     }
+    if (leg.kind === "gemini") { geminiPacer.calls++; GEMINI_LAST_CALL_MS[leg.id] = Date.now(); }
+    // W1-F1 §4.3: a probe call settles the daily verdict. Success
+    // closes immediately (breaker and quota alike); any other
+    // outcome consumes the probe (next probe an hour later).
+    if (isDailyProbe) {
+      if (res.ok) {
+        if (breakers[leg.id]) { delete breakers[leg.id]; dirty = true; }
+        if (quotaMap[leg.id]) { delete quotaMap[leg.id]; quotaDirty = true; }
+        GEMINI_QUOTA_MEM.delete(leg.id);
+        log("llm.quota.probe", { leg: leg.id, probe_n: (prevQRaw?.probeCount || 0) + 1, result: "ok" });
+        log("llm.quota.close", { leg: leg.id, reason: "probe_ok" });
+        if (probeDue && (prevQRaw?.source === "quota_id" || prevQRaw?.source === "quota_metric") && Date.now() < prevQRaw.cooldownUntilMs - 15 * 60 * 1000) {
+          log("llm.quota.misclassify_suspect", { leg: leg.id, original_source: prevQRaw.source, quota_id: prevQRaw.quotaIdSeen || null, minutes_lost: Math.round((prevQRaw.cooldownUntilMs - Date.now()) / 60000) });
+        }
+      } else if (probeDue && quotaMap[leg.id]) {
+        quotaMap[leg.id] = { ...quotaMap[leg.id], nextProbeMs: Date.now() + 3600000, probeCount: (quotaMap[leg.id].probeCount || 0) + 1 };
+        quotaDirty = true;
+      }
+    }
     if (res.ok && validChatText(res.text)) {
       if (breakers[leg.id]) { delete breakers[leg.id]; dirty = true; }
+      // W1-F1 §4.3: any HTTP 200 on the leg resets consecutive429
+      // (the quota record goes away with it).
+      if (quotaMap[leg.id]) { delete quotaMap[leg.id]; quotaDirty = true; }
+      GEMINI_QUOTA_MEM.delete(leg.id);
       if (dirty) await saveBreakers(env, breakers);
+      if (quotaDirty) await saveQuotaRecords(env, quotaMap);
       log("llm_chat_ok", { leg: leg.id });
       return { text: res.text, leg: leg.id };
     }
@@ -2500,19 +3113,14 @@ async function callLLMChat(env, messages, opts) {
       continue;
     }
     // Failure: record it, open the breaker per the rule, move on.
-    const prev = breakers[leg.id] || { failures: 0, openUntil: 0 };
-    const failures = prev.failures + 1;
-    let openUntil = 0;
-    if (leg.dead) {
-      openUntil = nextMidnightUtcMs(Date.now()); // known-dead: ONE failure opens it
-    } else if (res.dailyExhausted) {
-      openUntil = res.resetAt || nextMidnightUtcMs(Date.now());
-    } else if (failures >= 3) {
-      const waitMs = res.retryAfter ? res.retryAfter * 1000 : 0;
-      openUntil = Date.now() + Math.max(LLM_BREAKER_OPEN_MS, waitMs);
-    }
-    breakers[leg.id] = { failures, openUntil };
-    dirty = true;
+    // W1-F1 §4.3 + W1-F7 §4.2: one shared failure path (see
+    // applyLlmFailure) — Gemini 429s by kind, everything else by
+    // the clamped generic rules. A minute 429 writes nothing.
+    const applied = applyLlmFailure({ breakers, quotaMap, leg, res, nowMs: Date.now(), pacer: geminiPacer, probeDue, isProbe: isDailyProbe, prevQRaw });
+    if (applied.quotaDirty) quotaDirty = true;
+    if (applied.wroteBreaker) dirty = true;
+    const failures = applied.failures;
+    const openUntil = applied.openUntil;
     if (res.status === 200 && res.badShape) {
       // DIAGNOSABILITY (2026-11-13, Fanar Path A probe): the old code
       // logged only status 200 here, so a short reply, an empty body,
@@ -2540,6 +3148,7 @@ async function callLLMChat(env, messages, opts) {
     attempts.push({ id: leg.id, outcome: "fail", status: res.status || 0, reason: why(reason) });
   }
   if (dirty) await saveBreakers(env, breakers);
+  if (quotaDirty) await saveQuotaRecords(env, quotaMap);
   return { attempts };
 }
 
@@ -6171,8 +6780,13 @@ function repairLegs(env, overrides) {
 // application/json — wrong for a plain-text headline+body repair — so
 // the plain-text callers are used instead. Breakers are NOT touched
 // here: the main walk already records quality failures (§2e(i)); a
-// repair miss just falls through to re-pick.
-async function repairSlotLlm(env, picked, draftText, deadlineMs) {
+// repair miss just falls through to re-pick. (W1-F1 §4.3/§4.4: the
+// repair DOES honour a live quota cooldown — a minute-429 in the
+// main walk must not be re-tried by the repair a second later —
+// and shares the slot's Gemini pacer when slotLadder passes it, so
+// the 3-calls-per-slot cap spans main + repair + retry. It still
+// never writes breaker/quota state.)
+async function repairSlotLlm(env, picked, draftText, deadlineMs, geminiPacer) {
   // Round-9 RV-020: an omitted deadline used to mean "walk unbounded".
   // The sole production caller (slotLadder, main 6411) always passes
   // one (deadline = Date.now() + SLOT_LADDER_DEADLINE_MS), so the
@@ -6181,8 +6795,10 @@ async function repairSlotLlm(env, picked, draftText, deadlineMs) {
   // budget measured from call start instead of leaving the walk
   // open-ended. An explicit deadline (including 0) is honoured as-is.
   const effectiveDeadlineMs = deadlineMs ?? Date.now() + SLOT_LADDER_DEADLINE_MS;
+  const pacer = geminiPacer || newGeminiPacer();
   const overrides = await loadModelOverrides(env);
   const breakers = await loadBreakers(env);
+  const { map: quotaMap } = await loadQuotaRecords(env, breakers);
   const legs = repairLegs(env, overrides);
   const item = { title: picked.title, description: draftText, sourceName: picked.sourceName };
   for (const leg of legs) {
@@ -6200,6 +6816,19 @@ async function repairSlotLlm(env, picked, draftText, deadlineMs) {
     } else if (!leg.key) { log("llm_repair_skip", { leg: leg.id, reason: "no key secret configured" }); continue; }
     const br = breakers[leg.id];
     if (br && br.openUntil > Date.now()) { log("llm_repair_skip", { leg: leg.id, reason: "breaker OPEN" }); continue; }
+    // W1-F1 §4.3: honour a live quota cooldown (no probe here —
+    // probes belong to the main walkers).
+    const qState = quotaStateForLeg(GEMINI_QUOTA_MEM, quotaMap, leg.id, Date.now());
+    if (qState.record) { log("llm_repair_skip", { leg: leg.id, reason: "quota cooldown" }); continue; }
+    // W1-F1 §4.4: spacing + the shared per-slot Gemini call cap.
+    if (leg.kind === "gemini") {
+      if (pacer.calls >= 3) { log("llm_repair_skip", { leg: leg.id, reason: "gemini call cap (3 per invocation)" }); continue; }
+      const waitMs = geminiSpacingWait(GEMINI_LAST_CALL_MS, leg.id, pacer, Date.now());
+      if (waitMs > 0) {
+        await sleepMs(waitMs);
+        log("llm.ratelimit.spaced", { leg: leg.id, waited_ms: waitMs });
+      }
+    }
     let res;
     try {
       if (leg.kind === "openai") res = await callOpenAIChat(env, leg.endpoint, leg.key, leg.model, item, leg.reasoning, LLM_REPAIR_PROMPT);
@@ -6207,6 +6836,7 @@ async function repairSlotLlm(env, picked, draftText, deadlineMs) {
       else if (leg.kind === "workers-ai") res = await callWorkersAI(env, leg.model, item, leg.models, LLM_REPAIR_PROMPT);
       else continue;
     } catch { res = { ok: false, status: 0 }; }
+    if (leg.kind === "gemini") { pacer.calls++; GEMINI_LAST_CALL_MS[leg.id] = Date.now(); }
     if (res.ok) { log("llm_repair_ok", { leg: leg.id }); return { text: res.text, leg: leg.id }; }
     log("llm_repair_fail", { leg: leg.id, status: res.status || 0 });
   }
@@ -6494,6 +7124,11 @@ function repairFailState(g, base, pickNo) {
 
 async function slotLadder(env, page, date, picked, seen, base, attempt, extraMatches = new Set(), newerItems = []) {
   const deadline = Date.now() + SLOT_LADDER_DEADLINE_MS;
+  // W1-F1 §4.4: ONE Gemini pacer for the whole slot — the 3-call
+  // cap and the one-escalation rule span the main walk, the repair
+  // and the result retry (the finding's scenario: slot + repair +
+  // retry), not one callLLM invocation each.
+  const geminiPacer = newGeminiPacer();
   let cur = picked, curSeen = seen;
   const excluded = new Set();
   let repairs = 0;
@@ -6527,7 +7162,7 @@ async function slotLadder(env, page, date, picked, seen, base, attempt, extraMat
     if (Date.now() > deadline) { log("slot_failed", { ...base, reason: "slot deadline (60s), ladder stopped", picks: p, repairs }); tailReason = "deadline"; break; }
     // returnBest: the ladder grades the best failed draft itself (Grade B
     // -> repair, Grade C -> re-pick) instead of receiving a bare null.
-    let llmText = await callLLM(env, cur, { systemPrompt: LLM_SLOT_PROMPT, arabicOnly: true, returnBest: true });
+    let llmText = await callLLM(env, cur, { systemPrompt: LLM_SLOT_PROMPT, arabicOnly: true, returnBest: true, geminiPacer });
     let g = await runSlotPickChain(env, cur, base, p + 1, llmText, false, { matchKeySet, rejectedMatchKeys });
     if (g.ok) {
       return { ok: true, picked: cur, seen: curSeen, message: buildMessage("sports", g.headline, g.body, cur.sourceName), llmText, matchKey: g.matchKey || cur.matchKey || null, newerItems: ladNewer };
@@ -6545,7 +7180,7 @@ async function slotLadder(env, page, date, picked, seen, base, attempt, extraMat
     if (g.failedAt === "rc" && resultRetryEligible(g.rc) && !resultRetryUsed && Date.now() < deadline) {
       resultRetryUsed = true;
       log("slot_result_retry", { ...base, pick: p + 1, reason: g.rc.reason, source: g.rc.facts.source, leg: "main" });
-      const retryText = await callLLM(env, cur, { systemPrompt: LLM_SLOT_PROMPT + "\n\n" + resultFactsBlock(g.rc.facts), arabicOnly: true, returnBest: true });
+      const retryText = await callLLM(env, cur, { systemPrompt: LLM_SLOT_PROMPT + "\n\n" + resultFactsBlock(g.rc.facts), arabicOnly: true, returnBest: true, geminiPacer });
       if (retryText) {
         llmText = retryText;
         const g2 = await runSlotPickChain(env, cur, base, p + 1, retryText, false, { matchKeySet, rejectedMatchKeys });
@@ -6568,7 +7203,7 @@ async function slotLadder(env, page, date, picked, seen, base, attempt, extraMat
     log("slot_grade", { ...base, pick: p + 1, grade, reason: diag.reason, ratio: +ratio.toFixed(2) });
     if (grade === "B" && llmText && repairs < SLOT_LADDER_MAX_REPAIRS && Date.now() < deadline && !retryFailedThisPick) {
       repairs++;
-      const rep = await repairSlotLlm(env, cur, llmText, deadline);
+      const rep = await repairSlotLlm(env, cur, llmText, deadline, geminiPacer);
       if (rep && rep.text) {
         // Man City gate v2 (TQ4/TQ5): the repaired draft runs the
         // same full chain as a fresh pick (repaired log tag), and
@@ -6588,7 +7223,7 @@ async function slotLadder(env, page, date, picked, seen, base, attempt, extraMat
         if (rg.failedAt === "rc" && resultRetryEligible(rg.rc) && !resultRetryUsed && Date.now() < deadline) {
           resultRetryUsed = true;
           log("slot_result_retry", { ...base, pick: p + 1, reason: rg.rc.reason, source: rg.rc.facts.source, leg: "repair" });
-          const retryText2 = await callLLM(env, cur, { systemPrompt: LLM_SLOT_PROMPT + "\n\n" + resultFactsBlock(rg.rc.facts), arabicOnly: true, returnBest: true });
+          const retryText2 = await callLLM(env, cur, { systemPrompt: LLM_SLOT_PROMPT + "\n\n" + resultFactsBlock(rg.rc.facts), arabicOnly: true, returnBest: true, geminiPacer });
           if (retryText2) {
             const rg2 = await runSlotPickChain(env, cur, base, p + 1, retryText2, true, { matchKeySet, rejectedMatchKeys });
             if (rg2.ok) {

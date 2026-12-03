@@ -53,6 +53,15 @@ const goDurSrc = extractFn(SRC, "function parseGoDurationMs(v)");
 const pacificSrc = extractFn(SRC, "function nextMidnightPacificMs(nowMs)");
 const utcMidSrc = extractFn(SRC, "function nextMidnightUtcMs(nowMs)");
 const callLLMSrc = extractFn(SRC, "async function callLLM(env, item, opts = {})");
+// W1-F1/W1-F7 (3 Dec 2026): the shared classifier + clamp + quota
+// block sits between the breaker consts and the model overrides.
+// Factories below must include it — loadBreakers (read guard),
+// callLLM (quota records, pacer, shared failure path) and the
+// helpers themselves all live there.
+const w1BlockStart = SRC.indexOf("// Wave 6 W1-F1 + W1-F7");
+const w1BlockEnd = SRC.indexOf("// Model overrides", w1BlockStart);
+if (w1BlockStart < 0 || w1BlockEnd < 0) throw new Error("W1-F1/W1-F7 block not found in worker.js");
+const w1BlockSrc = SRC.slice(w1BlockStart, w1BlockEnd);
 if (!SRC.includes("let BREAKERS_LOAD_OK = true;")) throw new Error("BREAKERS_LOAD_OK guard missing from worker.js");
 const breakerSpan = extractSpan(SRC, "let BREAKERS_LOAD_OK = true;", "async function saveBreakers(env, map)");
 const keyM = SRC.match(/const LLM_BREAKERS_KEY = "([^"]+)";/);
@@ -132,13 +141,13 @@ for (const [now, want] of spot) {
 function makeBreakers() {
   const logs = [];
   const log = (name, obj) => logs.push({ name, obj });
-  const f = new Function("log", `${CONSTS}\n${breakerSpan}\nreturn { loadBreakers, saveBreakers };`);
+  const f = new Function("log", `${CONSTS}\n${w1BlockSrc}\n${breakerSpan}\n${utcMidSrc}\n${pacificSrc}\n${goDurSrc}\nreturn { loadBreakers, saveBreakers };`);
   return { ...f(log), logs };
 }
 function kvEnv(store, throwing) {
   return {
     KAHWA_STATE: {
-      get: async () => { if (throwing) throw new Error("kv down"); return store.has("kahwa:llm-breakers") ? store.get("kahwa:llm-breakers") : null; },
+      get: async (k) => { if (throwing) throw new Error("kv down"); return store.has(k) ? store.get(k) : null; },
       put: async (k, v) => { store.set(k, v); },
     },
   };
@@ -156,7 +165,12 @@ function kvEnv(store, throwing) {
 }
 {
   const { loadBreakers, saveBreakers, logs } = makeBreakers();
-  const store = new Map([["kahwa:llm-breakers", JSON.stringify({ "leg-a": { failures: 2, openUntil: 9999999999999 } })]]);
+  // W1-F7 §4.5: a far-future openUntil (the old fixture used year
+  // 2286) is now dropped by the read guard as an overcap legacy
+  // entry, so the healthy-load fixture must be near-future. The
+  // overcap drop itself is covered by
+  // test-wave6-w1-f1-f7-breakers.mjs.
+  const store = new Map([["kahwa:llm-breakers", JSON.stringify({ "leg-a": { failures: 2, openUntil: Date.now() + 3600000 } })]]);
   const before = store.get("kahwa:llm-breakers");
   const loaded = await loadBreakers(kvEnv(store, true)); // KV get throws
   check("breakers failed load -> {}", Object.keys(loaded).length === 0);
@@ -192,7 +206,7 @@ function makeCallLLM(legStubs) {
   const logs = [];
   const log = (name, obj) => logs.push({ name, obj });
   const f = new Function("log", "llmLegs", "loadModelOverrides", "callOpenAIChain", "callGemini", "callWorkersAI", "validLlmText", "arabicRatio",
-    `${CONSTS}\n${breakerSpan}\n${utcMidSrc}\n${callLLMSrc}\nreturn { callLLM };`);
+    `${CONSTS}\n${w1BlockSrc}\n${breakerSpan}\n${utcMidSrc}\n${pacificSrc}\n${goDurSrc}\n${callLLMSrc}\nreturn { callLLM };`);
   const callLLM = f(log,
     () => legStubs.legs,
     async () => ({}),
