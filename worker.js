@@ -5744,7 +5744,25 @@ function sameDevelopingStory(a, b) {
   const entB = storyEntity((b.title || "") + " " + (b.description || ""), b.title || "");
   if (!entA || entA !== entB) return false;
   const entToks = new Set(String(entA).toLowerCase().split(/[^a-z0-9\u0600-\u06FF]+/).filter(Boolean));
-  const toks = (t) => new Set(normTokens(t).filter((w) => !DEV_STORY_EN_STOP.has(w) && !entToks.has(w)));
+  // Wave 6 W4-F2 follow-on (w33-F03 1b): the entity id is Latin
+  // ("laliga") but the title's org words are Arabic ("الإسباني") — the
+  // exclusion above never covered them, so two different LaLiga stories
+  // shared {الإسباني, برشلونة} = 2 tokens and matched as the same
+  // developing story. Add the matched org's own alias tokens (raw and
+  // normArKey-folded spellings) to the exclusion set, so the competition
+  // words never count as distinctive — exactly as the Latin entity
+  // tokens already don't. (Non-org entities match no table entry, so
+  // nothing is added for them.)
+  for (const org of [...STORY_ORGS_AR, ...STORY_ORGS_EN]) {
+    if (org.id !== entA) continue;
+    for (const alias of org.aliases) {
+      for (const w of alias.toLowerCase().split(/[^a-z0-9\u0600-\u06FF]+/).filter(Boolean)) {
+        entToks.add(w);
+        entToks.add(normArKey(w));
+      }
+    }
+  }
+  const toks = (t) => new Set(normTokens(t).filter((w) => !DEV_STORY_EN_STOP.has(w) && !entToks.has(w) && !entToks.has(normArKey(w))));
   const ta = toks(a.title || ""), tb = toks(b.title || "");
   let shared = 0;
   for (const w of ta) if (tb.has(w)) shared++;
@@ -11215,6 +11233,9 @@ const STORY_ORGS_AR = [
   { id: "cas", aliases: ["محكمة التحكيم الرياضية"] },
   { id: "ioc", aliases: ["اللجنة الأولمبية"] },
 ];
+// All org ids (both tables), for the identity team-preference in
+// extractStoryIdentity (Wave 6 W4-F2 follow-on).
+const STORY_ORG_IDS = new Set([...STORY_ORGS_AR, ...STORY_ORGS_EN].map((o) => o.id));
 
 // Subject stopwords: capitalised words that are not person names
 // (months, weekdays, countries, cities, generic football nouns).
@@ -11243,7 +11264,14 @@ function firstOrgId(view, padded, orgs) {
   for (const org of orgs) {
     for (const alias of org.aliases) {
       if (!padded) {
-        const idx = view.indexOf(alias);
+        // Wave 6 W4-F2: the Arabic view is normArKey-folded (أ/إ/آ→ا،
+        // ة→ه، ى→ي، ز/ذ/ث/ص/ظ→س) but the STORY_ORGS_AR aliases were
+        // compared RAW, so any alias containing one of those letters
+        // could never occur in the view (14 of 19 aliases dead) and
+        // Arabic org-level stories got entity=null. Normalise the
+        // alias the same way — the same fix storyClasses already
+        // applies to its patterns (arView.includes(normArKey(pat))).
+        const idx = view.indexOf(normArKey(alias));
         if (idx >= 0 && (best === null || idx < best.idx)) best = { id: org.id, idx };
         continue;
       }
@@ -11379,8 +11407,36 @@ function extractStoryIdentity(title, description) {
   if (!text.trim()) return null;
   const classes = storyClasses(text);
   if (!classes.length) return null;
-  const entity = storyEntity(text, title);
+  let entity = storyEntity(text, title);
   if (!entity) return null;
+  // Wave 6 W4-F2 follow-on (h1-5c): an org mention must not hijack the
+  // identity of a team story — "ريال مدريد يعلن التعاقد مع مبابي قبل
+  // كأس العالم" is a Real Madrid transfer, not a World Cup story; the
+  // incidental "كأس العالم" made the identity "worldcup|transfer" and
+  // the legacy "ريال مدريد|transfer" record stopped blocking its
+  // rewording. When teams are named, they are the entity; the org is
+  // the identity only for org-level stories (no team named) — which is
+  // exactly the blind case W4-F2 fixes.
+  if (STORY_ORG_IDS.has(entity)) {
+    // A team token that sits INSIDE a longer org alias occurring in
+    // this text is the org's own word, not a team mention — "الاتحاد"
+    // in "الاتحاد الدولي لكرة القدم" is FIFA, not Al-Ittihad club
+    // (the FIFA cyberattack texts use bare "الاتحاد" for the
+    // federation throughout). Such tokens must not flip the identity
+    // from the org to the team. A genuine club mention ("الاتحاد يفوز
+    // على الهلال", no org alias in the text) is unaffected: the filter
+    // only excludes a team when an org alias containing it occurs here.
+    const folded = normArKey(text).toLowerCase();
+    const orgAliasesInText = [...STORY_ORGS_AR, ...STORY_ORGS_EN]
+      .flatMap((o) => o.aliases)
+      .filter((a) => folded.includes(normArKey(a).toLowerCase()));
+    const teams = extractStoryTeams(text).filter((team) => {
+      const ft = normArKey(team).toLowerCase();
+      return !orgAliasesInText.some((a) => normArKey(a).toLowerCase().includes(ft));
+    });
+    if (teams.length === 1) entity = teams[0];
+    else if (teams.length >= 2) entity = teams[0] + "|" + teams[1];
+  }
   let id = entity + "|" + classes.join("+");
   if (classes.some((c) => STORY_PERSON_CLASSES.has(c))) {
     const subj = storySubject(title, entity);
