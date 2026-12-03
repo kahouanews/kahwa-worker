@@ -113,7 +113,7 @@ const N1_B = "انضم المهاجم النرويجي يورغن ستراند �
     const got = ESPN_TEAM_IDS[espnTeamKey(m.get(ar))];
     check(`runtime lookup ${ar} -> ${want}`, JSON.stringify(got) === JSON.stringify(want), JSON.stringify(got));
   }
-  for (const r of ["result_inverted", "result_score_mismatch", "result_month_mismatch", "form_count_mismatch", "manager_unverified", "result_unresolved", "result_nodata", "unparsed_result_claim"]) {
+  for (const r of ["result_inverted", "result_score_mismatch", "result_month_mismatch", "form_count_mismatch", "manager_unverified", "result_unresolved", "result_nodata", "unparsed_result_claim", "form_window_partial", "form_scope_narrowed", "form_claim_stripped"]) {
     check(`gradeSlotDiag ${r} -> C`, gradeSlotDiag({ ok: false, reason: r }) === "C");
   }
   check("stripResultClaims headline claim -> null", stripResultClaims("فاز سيتي على ليفربول 3-0", "نص عادي.", ["فاز سيتي على ليفربول 3-0"]) === null);
@@ -132,13 +132,18 @@ const N1_B = "انضم المهاجم النرويجي يورغن ستراند �
   // clause remains for the ladder's re-run, which then fails on it.
   check("T1 full caption strips the R1 clause (form clause remains)", r.stripped !== null && !r.stripped.body.includes("ليفربول") && r.stripped.body.includes("سبع مباريات"), JSON.stringify(r.stripped));
   const r1b = await gate(CITY_H, r.stripped.body);
-  check("T1 stripped text then fails on the form claim", r1b.ok === false && r1b.reason === "form_count_mismatch", JSON.stringify(r1b));
+  // W5-F6 Phase 1: the remaining form claim is generic (scope "all"),
+  // so it strips with form_window_partial — the count is never run.
+  check("T1 stripped text then fails on the form claim (generic -> partial strip)", r1b.ok === false && r1b.reason === "form_window_partial", JSON.stringify(r1b));
   const r2 = await gate(CITY_H, "حقق فريق مانشستر سيتي فوزاً واحداً فقط في سبع مباريات، وفاز بثلاثة أهداف دون رد على ليفربول في نوفمبر الجاري.");
   check("T1b direction fixed, month wrong -> result_month_mismatch", r2.ok === false && r2.reason === "result_month_mismatch", JSON.stringify(r2));
   const r3 = await gate(CITY_H, "حقق فريق مانشستر سيتي فوزاً واحداً فقط في سبع مباريات، وفاز بثلاثة أهداف دون رد على ليفربول في أكتوبر الماضي.");
-  check("T1c direction+month fixed, form wrong -> form_count_mismatch", r3.ok === false && r3.reason === "form_count_mismatch", JSON.stringify(r3));
-  const r4 = await gate(CITY_H, "حقق فريق مانشستر سيتي ثلاثة انتصارات في آخر سبع مباريات، وفاز بثلاثة أهداف دون رد على ليفربول في أكتوبر الماضي.");
-  check("T2 fully corrected caption passes", r4.ok === true && r4.checked === true, JSON.stringify(r4));
+  check("T1c direction+month fixed, generic form wrong -> form_window_partial", r3.ok === false && r3.reason === "form_window_partial", JSON.stringify(r3));
+  // W5-F6 Phase 1: the corrected caption must NAME its scope — "three
+  // wins in 7" is true in league scope only (league-only last 7 =
+  // 3W/1D/3L; merged = 2W/2D/3L), so the wording carries "في الدوري".
+  const r4 = await gate(CITY_H, "حقق فريق مانشستر سيتي ثلاثة انتصارات في آخر سبع مباريات في الدوري، وفاز بثلاثة أهداف دون رد على ليفربول في أكتوبر الماضي.");
+  check("T2 fully corrected caption passes (league-scoped form)", r4.ok === true && r4.checked === true, JSON.stringify(r4));
 }
 
 // ---------- 2. correct claims pass (Opus 2, GPT-6.2 1, T2) ----------
@@ -202,22 +207,37 @@ const N1_B = "انضم المهاجم النرويجي يورغن ستراند �
   check("Opus7 future fixture ignored, Oct 3-0 verified", a.ok === true, JSON.stringify(a));
 }
 
-// ---------- 8. form windows, either/or (Opus 8, T10, GPT-6.2 5) ----------
-// League-only last 7 = 3W/1D/3L; all-comp last 7 = 2W/2D/3L.
-// League-only last 5 = 1W/1D/3L; all-comp last 5 = 1W/2D/2L.
-// League-only last 10 = 6W/1D/3L; all-comp last 10 = 4W/2D/4L.
+// ---------- 8. form windows, one-window-per-scope (W5-F6 Phase 1) ----------
+// The old either/or rule is DEAD: a generic claim no longer passes
+// when EITHER window matches. Each scope maps to exactly ONE window:
+// league_only -> league-only, league_euro -> merged domestic+UCL+UEL
+// +UECL, and a generic ("all") claim strips with form_window_partial
+// before any count runs. Windows (real fixtures above):
+// League-only last 7 = 3W/1D/3L; merged last 7 = 2W/2D/3L.
+// League-only last 5 = 1W/1D/3L; merged last 5 = 1W/2D/2L.
+// League-only last 10 = 6W/1D/3L; merged last 10 = 4W/2D/4L.
 {
   resetCfg();
   const form = async (body) => gate("أزمات مانشستر سيتي", body);
-  check("T10 2 wins/7 passes via all-comp", (await form("حقق مانشستر سيتي فوزين في آخر سبع مباريات.")).ok === true);
-  check("T10 3 wins/7 passes via league", (await form("حقق مانشستر سيتي ثلاثة انتصارات في آخر سبع مباريات.")).ok === true);
-  check("T10 2 draws/5 passes via all-comp", (await form("تعادل مانشستر سيتي مرتين في آخر خمس مباريات.")).ok === true);
-  check("T10 4 wins/10 passes via all-comp", (await form("حقق مانشستر سيتي أربعة انتصارات في آخر عشر مباريات.")).ok === true);
-  check("T10 6 wins/10 passes via league", (await form("حقق مانشستر سيتي ستة انتصارات في آخر عشر مباريات.")).ok === true);
-  const bad5 = await form("حقق مانشستر سيتي خمسة انتصارات في آخر عشر مباريات.");
-  check("T10 5 wins/10 fails both windows", bad5.ok === false && bad5.reason === "form_count_mismatch", JSON.stringify(bad5));
-  const badD = await form("تعادل مانشستر سيتي ثلاث مرات في آخر خمس مباريات.");
-  check("GPT6.2-5 3 draws/5 fails both windows", badD.ok === false && badD.reason === "form_count_mismatch", JSON.stringify(badD));
+  check("T10 3 wins/7 in the league passes (league_only)", (await form("حقق مانشستر سيتي ثلاثة انتصارات في آخر سبع مباريات في الدوري.")).ok === true);
+  check("T10 6 wins/10 in the league passes (league_only)", (await form("حقق مانشستر سيتي ستة انتصارات في آخر عشر مباريات في الدوري.")).ok === true);
+  check("T10 1 draw/5 in the league passes (league_only)", (await form("تعادل مانشستر سيتي مرة واحدة في آخر خمس مباريات في الدوري.")).ok === true);
+  const bad5 = await form("حقق مانشستر سيتي خمسة انتصارات في آخر عشر مباريات في الدوري.");
+  check("T10 5 wins/10 in the league fails (league 6W) -> form_count_mismatch", bad5.ok === false && bad5.reason === "form_count_mismatch", JSON.stringify(bad5));
+  // League-only last 10 (newest first): D,L,L,L,W,W,W,W,W,W -> 6W/1D/3L.
+  check("T10 league mismatch facts are the TRUE league form", bad5.facts && bad5.facts.kind === "form" && bad5.facts.window === 10 && bad5.facts.wins === 6 && bad5.facts.draws === 1 && bad5.facts.losses === 3 && bad5.facts.sequence === "DLLLWWWWWW" && bad5.facts.as_of === "2026-11-21" && bad5.facts.source === "espn", JSON.stringify(bad5.facts));
+  check("T10 league mismatch is retry-eligible", resultRetryEligible(bad5) === true, JSON.stringify(bad5));
+  const badD = await form("تعادل مانشستر سيتي ثلاث مرات في آخر خمس مباريات في الدوري.");
+  check("GPT6.2-5 3 draws/5 in the league fails (league 1D) -> form_count_mismatch", badD.ok === false && badD.reason === "form_count_mismatch", JSON.stringify(badD));
+  // Generic claims strip even when TRUE in the merged window — the
+  // merged window is not "all competitions" (no cup leg is fetched),
+  // so a generic sentence certifies more than the fetch covers.
+  const genTrue = await form("حقق مانشستر سيتي فوزين في آخر سبع مباريات.");
+  check("T10 generic 2 wins/7 (true in merged) strips, count never runs", genTrue.ok === false && genTrue.reason === "form_window_partial" && genTrue.facts === null, JSON.stringify(genTrue));
+  const genTrue10 = await form("حقق مانشستر سيتي أربعة انتصارات في آخر عشر مباريات.");
+  check("T10 generic 4 wins/10 (true in merged) strips", genTrue10.ok === false && genTrue10.reason === "form_window_partial", JSON.stringify(genTrue10));
+  const genFalse = await form("حقق مانشستر سيتي خمسة انتصارات في آخر عشر مباريات.");
+  check("T10 generic 5 wins/10 (false in both windows) strips, not mismatch", genFalse.ok === false && genFalse.reason === "form_window_partial", JSON.stringify(genFalse));
 }
 
 // ---------- 9. ESPN down, FotMob up (Opus 9) ----------
@@ -281,10 +301,16 @@ const N1_B = "انضم المهاجم النرويجي يورغن ستراند �
 }
 
 // ---------- 15. incomplete form window (GPT-6.2 6) ----------
+// W5-F6 Phase 1: the scope gate fires before any window is computed,
+// so a GENERIC claim with an impossible window still strips
+// (form_window_partial); only a SCOPED claim fails closed with
+// result_unresolved when its window does not exist.
 {
   resetCfg();
   const r = await gate("أزمات مانشستر سيتي", "حقق مانشستر سيتي خمسة انتصارات في آخر 20 مباراة.");
-  check("GPT6.2-6 window 20 > 16 FT matches -> result_unresolved", r.ok === false && r.reason === "result_unresolved", JSON.stringify(r));
+  check("GPT6.2-6 generic window 20 > 16 FT matches strips (scope gate first)", r.ok === false && r.reason === "form_window_partial", JSON.stringify(r));
+  const s = await gate("أزمات مانشستر سيتي", "حقق مانشستر سيتي خمسة انتصارات في آخر 20 مباراة في الدوري.");
+  check("GPT6.2-6 league-scoped window 20 > 11 PL matches -> result_unresolved", s.ok === false && s.reason === "result_unresolved", JSON.stringify(s));
 }
 
 // ---------- 16. postponed / live fixture (GPT-6.2 7) ----------
@@ -360,12 +386,16 @@ const N1_B = "انضم المهاجم النرويجي يورغن ستراند �
 }
 
 // ---------- 23. Opus-2 (d) without a win in N ----------
+// W5-F6 Phase 1: the claims must name their scope — "no win in 3"
+// is true in league scope (D,L,L) and the 7-game claim is false in
+// league scope (3 wins), so both carry "في الدوري"; a generic
+// wording would strip with form_window_partial instead.
 {
   resetCfg();
-  const a = await gate("أزمات مانشستر سيتي", "لم يحقق مانشستر سيتي أي فوز في آخر ثلاث مباريات.");
-  check("(d) no win in 3 (true: D,L,L) passes", a.ok === true, JSON.stringify(a));
-  const b = await gate("أزمات مانشستر سيتي", "لم يحقق مانشستر سيتي أي فوز في آخر سبع مباريات.");
-  check("(d) no win in 7 (false: 3 wins) fails", b.ok === false && b.reason === "form_count_mismatch", JSON.stringify(b));
+  const a = await gate("أزمات مانشستر سيتي", "لم يحقق مانشستر سيتي أي فوز في آخر ثلاث مباريات في الدوري.");
+  check("(d) no win in 3 in the league (true: D,L,L) passes", a.ok === true, JSON.stringify(a));
+  const b = await gate("أزمات مانشستر سيتي", "لم يحقق مانشستر سيتي أي فوز في آخر سبع مباريات في الدوري.");
+  check("(d) no win in 7 in the league (false: 3 wins) fails", b.ok === false && b.reason === "form_count_mismatch", JSON.stringify(b));
 }
 
 // ---------- 24. Opus-2 (e) unknown team alias ----------
@@ -387,7 +417,7 @@ const N1_B = "انضم المهاجم النرويجي يورغن ستراند �
 // ---------- 26. extractors, direct ----------
 {
   const f = extractFormClaims(CITY_H, CITY_B);
-  check("extractFormClaims ManCity caption: wins=1/7", f.length === 1 && f[0].outcome === "wins" && f[0].count === 1 && f[0].window === 7, JSON.stringify(f));
+  check("extractFormClaims ManCity caption: wins=1/7 scope=all", f.length === 1 && f[0].outcome === "wins" && f[0].count === 1 && f[0].window === 7 && f[0].scope === "all", JSON.stringify(f));
   const m = extractManagerClaims(CITY_H, CITY_B);
   check("extractManagerClaims ManCity caption: Maresca+City", m.length === 1 && m[0].manager === "إنزو ماريسكا" && m[0].teamId === "مانشستر سيتي", JSON.stringify(m));
 }
@@ -412,13 +442,18 @@ const N1_B = "انضم المهاجم النرويجي يورغن ستراند �
   resetCfg();
   // Form-only draft: the full CITY_B caption also carries an inverted
   // score clause, which the gate rejects (with score facts) before it
-  // ever reaches the form loop.
+  // ever reaches the form loop. W5-F6 Phase 1: the form claim is
+  // generic ("1 win in 7", scope "all"), so the gate strips it with
+  // form_window_partial — the count is never run, no facts are
+  // produced, and the claim is NOT retry-eligible. The strip is
+  // impossible here (the single-clause body would empty), so
+  // stripped is null and the slot ladder re-picks — that is the
+  // existing stripResultClaims rule, not a re-pick of the claim.
   const r = await gate(CITY_H, "حقق فريق مانشستر سيتي فوزاً واحداً فقط في سبع مباريات.");
-  check("v2 form mismatch carries facts", r.ok === false && r.reason === "form_count_mismatch" && r.facts && r.facts.kind === "form", JSON.stringify(r));
-  check("v2 form facts values", r.facts && r.facts.team === "مانشستر سيتي" && r.facts.window === 7 && r.facts.wins === 2 && r.facts.draws === 2 && r.facts.losses === 3 && r.facts.sequence === "DDLWLLW" && r.facts.as_of === "2026-11-24" && r.facts.source === "espn", JSON.stringify(r.facts));
-  check("v2 form mismatch is retry-eligible", resultRetryEligible(r) === true, JSON.stringify(r));
-  const block = resultFactsBlock(r.facts);
-  check("v2 form facts block text", typeof block === "string" && block.includes("في آخر 7 مباريات") && block.includes("انتصاران") && block.includes("استخدم هذه الحقائق لتصحيح الخبر"), block);
+  check("v2 generic form claim strips (form_window_partial)", r.ok === false && r.reason === "form_window_partial", JSON.stringify(r));
+  check("v2 stripped form claim carries no facts", r.facts === null, JSON.stringify(r.facts));
+  check("v2 stripped form claim is not retry-eligible", resultRetryEligible(r) === false, JSON.stringify(r));
+  check("v2 single-clause strip is impossible (stripped null)", r.stripped === null, JSON.stringify(r.stripped));
 }
 {
   resetCfg();

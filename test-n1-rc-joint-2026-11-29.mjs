@@ -108,16 +108,18 @@ const delta = (a, b) => ({ fail: b.fail - a.fail, repaired: b.repaired - a.repai
   const d = delta(before, snap());
   check("1f FACT_DATE_COUNTERS unchanged by case 1", d.fail === 0 && d.repaired === 0, JSON.stringify(d));
   // RC strip-and-rerun (ladder behaviour): the Liverpool clause comes
-  // out; the (also false) form clause remains, so the re-run RC fails
-  // on form_count_mismatch — the draft stays rejected, never ships.
-  // (Same behaviour pinned by RC test T1.)
+  // out; the (generic) form clause remains, so the re-run RC strips it
+  // with form_window_partial — the count is never run. The strip is
+  // impossible here (the single-clause body would empty), so the
+  // ladder re-picks; the draft still never ships with the false form
+  // claim. (Same behaviour pinned by RC test T1.)
   const rcStripped = rc.stripped;
   check("1g RC strip removes the Liverpool clause, keeps the form clause",
     !!rcStripped && !rcStripped.body.includes("ليفربول") && rcStripped.body.includes("سبع مباريات"), JSON.stringify(rcStripped));
   const wm2 = checkWriterMeaning(rcStripped.headline, rcStripped.body, CITY_ITEM);
   check("1h wm re-run on RC-stripped text ok (no N1 marker left to flag)", wm2.ok === true, JSON.stringify(wm2));
   const rc2 = await checkResultClaims({}, rcStripped.headline, rcStripped.body, CITY_ITEM, PUB, BASE);
-  check("1i RC re-run fails on the remaining form claim", rc2.ok === false && rc2.reason === "form_count_mismatch", JSON.stringify(rc2));
+  check("1i RC re-run strips the remaining generic form claim", rc2.ok === false && rc2.reason === "form_window_partial" && rc2.facts === null && rc2.stripped === null, JSON.stringify(rc2));
   const d2 = delta(before, snap());
   check("1j counters still unchanged after the RC re-run", d2.fail === 0 && d2.repaired === 0, JSON.stringify(d2));
 }

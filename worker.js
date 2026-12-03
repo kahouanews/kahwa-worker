@@ -15327,17 +15327,24 @@ function espnParseEvent(e) {
 // leagues (ksa.1/arg.1/bra.1) fetch domestic only — their continental
 // competitions have no site.api schedule under the domestic team id.
 const ESPN_EURO_LEAGUES = new Set(["eng.1", "esp.1", "ita.1", "ger.1", "fra.1", "ned.1", "por.1", "sco.1", "tur.1"]);
-// -> {mapped, id, events, domesticEvents, down}: events merged
-// across the domestic league + UCL + UEL (deduped by event id),
-// newest first; domesticEvents is the domestic league alone.
-// mapped=false when the Latin name has no ESPN entry (unmapped team);
-// down=true when every schedule fetch failed.
+// -> {mapped, id, league, comps, coveredEvents, domesticEvents, down}:
+// coveredEvents merged across the domestic league + UCL + UEL + UECL
+// (deduped by event id), newest first; domesticEvents is the domestic
+// league alone. mapped=false when the Latin name has no ESPN entry
+// (unmapped team); down=true when every schedule fetch failed.
+// Wave 6 W5-F6 Phase 1 (4 Dec 2026): the UECL leg ("uefa.europa.conf",
+// confirmed live 3 Dec 2026 — probe table W5-F6-PROBE-TABLE.md) is
+// now fetched too. There is still NO "all competitions" window in this
+// codebase: the fetch covers the domestic league + UCL + UEL + UECL
+// only (leagueUEFAComp), and no cup league is fetched — a claim that
+// certifies "last N matches" in every competition is unprovable here
+// and is stripped by the gate, never count-checked.
 async function espnTeamSchedules(env, latin) {
   const ent = ESPN_TEAM_IDS[espnTeamKey(latin)];
-  if (!ent) return { mapped: false, id: null, events: [], domesticEvents: [], down: false };
+  if (!ent) return { mapped: false, id: null, league: null, comps: [], coveredEvents: [], domesticEvents: [], down: false };
   const [league, id] = ent;
   const leagues = [league];
-  if (ESPN_EURO_LEAGUES.has(league)) leagues.push("uefa.champions", "uefa.europa");
+  if (ESPN_EURO_LEAGUES.has(league)) leagues.push("uefa.champions", "uefa.europa", "uefa.europa.conf");
   const seen = new Set(), events = [], domesticEvents = [];
   let down = true;
   for (const lg of leagues) {
@@ -15353,7 +15360,7 @@ async function espnTeamSchedules(env, latin) {
   }
   events.sort((a, b) => b.dateMs - a.dateMs);
   domesticEvents.sort((a, b) => b.dateMs - a.dateMs);
-  return { mapped: true, id: String(id), events, domesticEvents, down: down && events.length === 0 };
+  return { mapped: true, id: String(id), league, comps: leagues, coveredEvents: events, domesticEvents, down: down && events.length === 0 };
 }
 // All FT fixtures vs the opponent within 90 days before pubTs,
 // newest first. The opponent is matched by normalized display name
@@ -15594,7 +15601,7 @@ async function verifyScoreClaim(env, c, pubTs) {
     if (!sched.mapped) continue;
     espnMapped = true;
     if (sched.down) { espnDown = true; continue; }
-    const fixtures = espnFixturesVs(sched.events, sched.id, espnTeamKey(oppLatin), pubTs);
+    const fixtures = espnFixturesVs(sched.coveredEvents, sched.id, espnTeamKey(oppLatin), pubTs);
     if (!fixtures.length) continue;
     const oriented = fixtures.map((f) => {
       const subjIsFirst = subjId === firstId;
@@ -15645,10 +15652,14 @@ function unparsedNumberIn(clause) {
 // Form/streak claims (R3/R4): "فوزاً واحداً فقط في سبع مباريات",
 // "ثلاثة انتصارات في آخر سبع مباريات", "دون فوز في آخر N مباريات",
 // "بلا هزيمة في N مباريات متتالية", "فاز في N مباريات متتالية".
-// Returns [{clause, teamId, outcome, count, window, location}].
+// Returns [{clause, teamId, outcome, count, window, scope, location}].
 // outcome: "wins" | "losses" | "draws"; count null = unparseable
 // (the gate fails it closed). A window + scoring words but no
 // outcome noun ("سجل في آخر سبع مباريات") is NOT a form claim.
+// scope (W5-F6 Phase 1, 4 Dec 2026): "league_only" | "league_euro" |
+// "all", resolved from the clause wording by formScopeFromWording —
+// the struct field is primary; verifyFormClaim falls back to wording
+// inspection for legacy claims without it.
 const FORM_OUTCOME_NOUNS = [
   { re: /فوزين|انتصارين|فوز|انتصار/, outcome: "wins" },
   // w72-F02: broken plurals هزائم/خسائر added — هزيمة/خسارة are not
@@ -15657,6 +15668,26 @@ const FORM_OUTCOME_NOUNS = [
   { re: /هزيمتين|خسارتين|هزائم|خسائر|هزيمة|خسارة/, outcome: "losses" },
   { re: /تعادلين|تعادل/, outcome: "draws" },
 ];
+// W5-F6 Phase 1 (4 Dec 2026): the scope of a form claim, from its
+// wording. The scope field on the claim struct is primary (set by
+// extractFormClaims); verifyFormClaim falls back to this helper for
+// legacy claims without a scope field. An unrecognised wording
+// defaults to "all" — the fallback can only strip, never pass.
+// Only BROAD Europe wording resolves to "league_euro" ("في المسابقات
+// الأوروبية" / "في أوروبا"): a single UEFA competition named alone
+// ("دوري أبطال أوروبا", "الدوري الأوروبي", "دوري المؤتمر") has no
+// window in this codebase, so it falls through to "all" and strips.
+// Mixed markers (league + Europe in one clause) also resolve to
+// "all" — no single verifiable scope.
+function formScopeFromWording(clause) {
+  const c = String(clause || "");
+  const euro = /المسابقات الأوروبية|على الصعيد الأوروبي|في أوروبا|أوروبياً|European competitions|in Europe/i.test(c);
+  const league = /في الدوري|league matches/i.test(c);
+  if (euro && league) return "all";
+  if (euro) return "league_euro";
+  if (league) return "league_only";
+  return "all";
+}
 function extractFormClaims(headline, body) {
   const out = [];
   const text = (headline || "") + "\n" + (body || "");
@@ -15676,20 +15707,21 @@ function extractFormClaims(headline, body) {
       const noWindow = cl.replace(wm[0], " ");
       const teams = arTeamPositions(cl);
       const teamId = teams.length ? teams[0].id : draftFirst;
+      const scope = formScopeFromWording(cl);
       if (/متتالية/.test(cl)) {
-        if (/فاز|فازت|انتصر|انتصرت/.test(noWindow)) { out.push({ clause: cl, teamId, outcome: "wins", count: window, window, location: name }); continue; }
-        if (/لم\s+يخسر|لم\s+تخسر|لم\s+يخسروا/.test(noWindow)) { out.push({ clause: cl, teamId, outcome: "losses", count: 0, window, location: name }); continue; }
+        if (/فاز|فازت|انتصر|انتصرت/.test(noWindow)) { out.push({ clause: cl, teamId, outcome: "wins", count: window, window, scope, location: name }); continue; }
+        if (/لم\s+يخسر|لم\s+تخسر|لم\s+يخسروا/.test(noWindow)) { out.push({ clause: cl, teamId, outcome: "losses", count: 0, window, scope, location: name }); continue; }
       }
       // w72-F03: a number-less window (آخر مباراتين / آخر مباراة) with a
       // win verb alone asserts the streak (wins 2/2 or 1/1), mirroring
       // the متتالية branch above — without it the clause yields no
       // claim at all. The \s+ before مباراة keeps "آخر المباراة"
       // (late in the match, not a window) out.
-      if ((wm[1] || wm[2]) && /فاز|فازت|انتصر|انتصرت/.test(noWindow)) { out.push({ clause: cl, teamId, outcome: "wins", count: window, window, location: name }); continue; }
+      if ((wm[1] || wm[2]) && /فاز|فازت|انتصر|انتصرت/.test(noWindow)) { out.push({ clause: cl, teamId, outcome: "wins", count: window, window, scope, location: name }); continue; }
       const zm = noWindow.match(/(?:دون|بلا|بدون|من دون)\s+(فوز|انتصار|هزيمة|خسارة|تعادل)/) || noWindow.match(/لم\s+يحقق\s+(?:\S+\s+){0,3}أي\s+(فوز|انتصار)/);
       if (zm) {
         const outcome = /فوز|انتصار/.test(zm[1]) ? "wins" : /هزيمة|خسارة/.test(zm[1]) ? "losses" : "draws";
-        out.push({ clause: cl, teamId, outcome, count: 0, window, location: name });
+        out.push({ clause: cl, teamId, outcome, count: 0, window, scope, location: name });
         continue;
       }
       // w72-F02: collect every outcome noun first, then bound each
@@ -15744,7 +15776,7 @@ function extractFormClaims(headline, body) {
           else if (/(?:^|\s)مرة(?:\s|[،.!؟\n]|$)/.test(after) || /(?:^|\s)مرة(?:\s|[،.!؟\n]|$)/.test(before)) count = 1;
           else if (/(?:^|\s)(واحداً|واحدا|واحد|واحدة|وحيداً|وحيدا|وحيد|وحيدة)(?:\s|[،.!؟\n]|$)/.test(after) || /(?:^|\s)(واحداً|واحدا|واحد|واحدة|وحيداً|وحيدا|وحيد|وحيدة)(?:\s|[،.!؟\n]|$)/.test(before)) count = 1;
         }
-        out.push({ clause: cl, teamId, outcome, count, window, location: name });
+        out.push({ clause: cl, teamId, outcome, count, window, scope, location: name });
       }
     }
   }
@@ -15772,26 +15804,89 @@ function formFactsFor(f, matches, espnTeamId, got) {
 }
 // Verify ONE form claim against the ESPN schedules (FotMob has no
 // schedule endpoint, so an unmapped team's form is unverifiable).
-// Pass when EITHER the all-competitions window OR the league-only
-// window matches exactly (Opus's either/or). Returns null (pass) or
-// {reason, bad, source, facts} — facts is the TRUE form (TQ1) on a
-// count mismatch, null when nothing was resolved.
+// Wave 6 W5-F6 Phase 1 (4 Dec 2026): there is NO "all competitions"
+// window in this codebase — the fetch covers the domestic league +
+// UCL + UEL + UECL only (leagueUEFAComp), or the domestic league
+// alone (leagueOnly). Each scope maps to exactly ONE window:
+// league_only -> leagueOnly, league_euro -> leagueUEFAComp, and a
+// generic ("all") claim is never count-checked: a struct-scoped
+// generic claim strips outright with form_window_partial (the gate
+// fires before any count runs); a legacy unmarked claim narrows to
+// league scope when the league-only count matches
+// (form_scope_narrowed) and otherwise strips with
+// form_claim_stripped. The old EITHER rule (pass when either window
+// matched) is DEAD — it let a false claim coincide with either of
+// two shifted windows. Non-Euro teams fetch domestic only: a
+// league_euro claim strips with form_window_partial (a CAF/AFC
+// continental tie is invisible exactly like a domestic cup). Every
+// verification emits one structured form_window log line. Returns
+// {ok:true, source} on pass, or {reason, bad, source, facts} —
+// facts is the TRUE form (TQ1) on a count mismatch, null when
+// nothing was resolved. form_window_impossible is NOT emitted in
+// Phase 1: an unprovable window cannot be distinguished from a
+// cup-missing window without Phase 2's N+1 boundary event, so both
+// keep failing closed via result_unresolved (re-pick).
 async function verifyFormClaim(env, f, pubTs) {
   if (f.count === null || f.count === undefined) return { reason: "result_unresolved", bad: ["unparsed-form:" + f.outcome + "/" + f.window], facts: null };
   if (!f.teamId) return { reason: "result_unresolved", bad: ["form-no-team"], facts: null };
   const latin = arToLatinTeamMap().get(f.teamId);
   if (!latin) return { reason: "result_unresolved", bad: ["unmapped-team:" + f.teamId], facts: null };
+  // Scope gate: the scope field on the claim struct is primary (set
+  // by extractFormClaims from the clause wording); a claim without
+  // it falls back to wording inspection and logs form_scope_unset so
+  // the generator can be updated. An unrecognised wording defaults
+  // to "all" and strips — the fallback can only strip, never pass.
+  const scopeSet = typeof f.scope === "string" && (f.scope === "league_euro" || f.scope === "league_only" || f.scope === "all");
+  const scope = scopeSet ? f.scope : formScopeFromWording(f.clause || "");
+  const scopeUnset = !scopeSet;
   const sched = await espnTeamSchedules(env, latin);
   if (!sched.mapped) return { reason: "result_unresolved", bad: ["form-unmapped:" + f.teamId], facts: null };
   if (sched.down) return { reason: "result_nodata", bad: ["both-down"], facts: null };
-  const allComp = espnLastN(sched.events, pubTs, f.window);
+  const isEuro = ESPN_EURO_LEAGUES.has(sched.league);
+  const comps = sched.comps.join(",");
+  const extraFetch = Math.max(0, sched.comps.length - 1);
+  const claimTag = f.outcome + "=" + f.count + "/" + f.window;
+  const logForm = (result, proven, counted, reason) => log("form_window", { team: f.teamId, claim: claimTag, scope, comps, extra_fetch: extraFetch, proven, counted: counted ? counted.wins + "-" + counted.draws + "-" + counted.losses : null, result, ...(reason ? { reason } : {}), ...(scopeUnset ? { form_scope_unset: true } : {}) });
+  // Non-Euro teams fetch the domestic league only: a league_euro
+  // claim certifies a window the fetch does not cover, so it strips
+  // — never verifies against leagueOnly (Fable's carve-out rejected).
+  if (!isEuro && scope === "league_euro") {
+    logForm("stripped", false, null, "continental_data_unavailable");
+    return { reason: "form_window_partial", bad: ["form-window-partial:" + f.teamId + " " + claimTag + " scope:" + scope + " non-euro"], facts: null };
+  }
+  const leagueUEFAComp = espnLastN(sched.coveredEvents, pubTs, f.window);
   const leagueOnly = espnLastN(sched.domesticEvents, pubTs, f.window);
-  if (!allComp && !leagueOnly) return { reason: "result_unresolved", bad: ["incomplete-window:" + f.window], facts: null };
-  const match = (matches) => matches && espnFormOf(matches, sched.id)[f.outcome] === f.count;
-  if (match(allComp) || match(leagueOnly)) return { ok: true, source: "espn" };
-  const used = allComp || leagueOnly;
-  const got = espnFormOf(used, sched.id);
-  return { reason: "form_count_mismatch", bad: ["form:" + f.teamId + " " + f.outcome + "=" + f.count + "/" + f.window + " got " + JSON.stringify(got)], facts: formFactsFor(f, used, sched.id, got) };
+  // Generic claims are never count-checked. A struct-scoped generic
+  // claim strips outright (no count runs, no re-pick); a legacy
+  // unmarked claim narrows to league scope when the league-only
+  // count matches (logged, clause stripped by the caller — the
+  // codebase has no clause-rewrite path, so narrowing ships as a
+  // strip with the narrow log, never as a pass on a generic
+  // sentence), and otherwise strips outright. No re-pick either way.
+  if (scope === "all") {
+    if (scopeSet) {
+      logForm("stripped", false, null, "cup_data_unavailable");
+      return { reason: "form_window_partial", bad: ["form-window-partial:" + f.teamId + " " + claimTag + " scope:all"], facts: null };
+    }
+    if (leagueOnly && espnFormOf(leagueOnly, sched.id)[f.outcome] === f.count) {
+      logForm("narrowed", false, espnFormOf(leagueOnly, sched.id), "cup_data_unavailable");
+      return { reason: "form_scope_narrowed", bad: ["form-scope-narrowed:" + f.teamId + " " + claimTag + " league-only matches"], facts: null };
+    }
+    logForm("stripped", false, null, "cup_data_unavailable");
+    return { reason: "form_claim_stripped", bad: ["form-claim-stripped:" + f.teamId + " " + claimTag + " scope:all legacy"], facts: null };
+  }
+  const window = scope === "league_euro" ? leagueUEFAComp : leagueOnly;
+  if (!window) {
+    logForm("unresolved", false, null);
+    return { reason: "result_unresolved", bad: ["incomplete-window:" + f.window], facts: null };
+  }
+  const got = espnFormOf(window, sched.id);
+  if (got[f.outcome] === f.count) {
+    logForm("pass", true, got);
+    return { ok: true, source: "espn" };
+  }
+  logForm("mismatch", true, got);
+  return { reason: "form_count_mismatch", bad: ["form:" + f.teamId + " " + f.outcome + "=" + f.count + "/" + f.window + " got " + JSON.stringify(got)], facts: formFactsFor(f, window, sched.id, got) };
 }
 // R5 manager+club pairs (v1): only managers VERIFIED live are
 // checkable. Enzo Maresca = Manchester City manager since 29 Jun
@@ -16895,7 +16990,7 @@ export {
 
 // Man City result-claims gate (2026-11-29): test-only named exports
 // for test-result-claims-2026-11-29.mjs. No runtime behaviour.
-export { checkResultClaims, extractFormClaims, extractManagerClaims, stripResultClaims, stripManagerName, espnTeamKey, espnParseEvent, espnFixturesVs, espnLastN, espnFormOf, checkClaimVsFixtures, claimWinner, claimMonthIn, unparsedNumberIn, ESPN_TEAM_IDS, MANAGER_CLUB_VERIFIED, resultFactsBlock, resultRetryEligible };
+export { checkResultClaims, extractFormClaims, extractManagerClaims, stripResultClaims, stripManagerName, espnTeamKey, espnParseEvent, espnFixturesVs, espnLastN, espnFormOf, verifyFormClaim, formScopeFromWording, checkClaimVsFixtures, claimWinner, claimMonthIn, unparsedNumberIn, ESPN_TEAM_IDS, MANAGER_CLUB_VERIFIED, resultFactsBlock, resultRetryEligible };
 
 // Wave 6 w6w34 (2026-12-01): test-only exports for the template/scheduler
 // regression test (test-w6w34-template-sched-2026-12-01.mjs). No runtime behaviour.
