@@ -7713,6 +7713,18 @@ async function saveSchedBreakers(env, map) {
   try { await env.KAHWA_STATE.put(SCHED_BREAKERS_KEY, JSON.stringify(map)); } catch { /* breaker state is best-effort; the chain works without it */ }
 }
 
+// W3-F04: normalise a caller-supplied mediaUrl once, at the
+// publishViaScheduler entry. Trimmed; empty, "undefined" and "null"
+// count as absent (Fable). Returns the trimmed URL string, or null
+// when absent. The https: validity check lives with the dispatcher
+// (a malformed URL is photo_media_invalid, never a text post).
+function normalisePhotoMediaUrl(value) {
+  if (typeof value !== "string") return null;
+  const v = value.trim();
+  if (v === "" || v === "undefined" || v === "null") return null;
+  return v;
+}
+
 // Walk the ordered scheduler legs top→bottom and return the first
 // successful publish, or { ok: false }. Rules (research report §5.2):
 // - 401/403 → key expired/revoked: OPEN immediately (probe hourly),
@@ -7742,6 +7754,17 @@ async function publishViaScheduler(env, page, category, message, storyHash, medi
   // and — while TEXT_ONLY is on — every slot too (postPickedItem
   // drops the photo there; slots refuse text-only before reaching
   // here unless TEXT_ONLY bypasses that gate).
+  // W3-F04 tripwire (GPT, ship-first, observability-only): a photo
+  // post arriving while TEXT_ONLY is on is the latent hole — today
+  // postPickedItem strips mediaUrl under TEXT_ONLY, so hasMedia can
+  // only be true here if a caller passes mediaUrl directly. Log it
+  // loudly; no behaviour change, no gate touched. The partition
+  // (W3-F04 commit 2) turns this into a terminal hold.
+  const photoMedia = normalisePhotoMediaUrl(mediaUrl);
+  const hasMedia = photoMedia !== null;
+  if (hasMedia && isTextOnly(env)) {
+    log("PHOTO_TEXT_ONLY_TRIPWIRE", { page, category, storyHash, hasMedia: true, textOnly: true });
+  }
   const legs = schedulerLegs(env);
   const PHOTO_LEGS = new Set(["voholabs", "shapeless", "hermoso", "brightbean"]);
   // BrightBean is a photo leg (media upload proven) but rank 17 is never
