@@ -1,7 +1,9 @@
 // test-w09-w56-F02-2026-12-01.mjs — w56-F02: the sweep downgrade of a
-// done-but-unverified record must (1) advance `attempts`, so the
-// "failed twice" guard in runSlot budgets the sweep's own decision,
-// and (2) log a failed downgrade write instead of swallowing it.
+// done-but-unverified record must (1) leave `attempts` UNCHANGED, so the
+// "failed twice" guard in runSlot does not refuse the backup the
+// downgrade exists to enable (Wave 6 W4-F1, 3 Dec 2026: the old +1
+// advanced a normal attempts=1 record to 2 and the backup was refused
+// outright), and (2) log a failed downgrade write instead of swallowing it.
 //   node test-w09-w56-F02-2026-12-01.mjs   (exit 0 = all pass)
 import { sweepRecover } from "./worker.js";
 
@@ -61,7 +63,7 @@ async function stubGraphMiss() {
   globalThis.fetch = realFetch;
   const downgrade = env.puts.find((p) => p.key === SLOT_KEY && JSON.parse(p.value).status === "failed");
   const attempts = downgrade ? JSON.parse(downgrade.value).attempts : undefined;
-  check("downgrade advances attempts 0 -> 1", attempts === 1, JSON.stringify(downgrade && downgrade.value));
+  check("downgrade keeps attempts 0 (W4-F1: no budget consumed)", attempts === 0, JSON.stringify(downgrade && downgrade.value));
 }
 {
   const env = mockEnv();
@@ -74,7 +76,7 @@ async function stubGraphMiss() {
   globalThis.fetch = realFetch;
   const downgrade = env.puts.find((p) => p.key === SLOT_KEY && JSON.parse(p.value).status === "failed");
   const attempts = downgrade ? JSON.parse(downgrade.value).attempts : undefined;
-  check("downgrade advances attempts 1 -> 2", attempts === 2, JSON.stringify(downgrade && downgrade.value));
+  check("downgrade keeps attempts 1 (W4-F1: backup stays runnable)", attempts === 1, JSON.stringify(downgrade && downgrade.value));
 }
 {
   // A failed downgrade write must be logged, not swallowed.
