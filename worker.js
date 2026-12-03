@@ -2520,7 +2520,14 @@ function validLlmText(t, bannedCheck) {
   if (!t || t.length < 40 || t.length > 600) return false;
   if ((bannedCheck || containsBanned)(t)) return false;
   if (/https?:\/\//i.test(t)) return false;
-  if (/ما رأيكم|شارك|تفاعل|اضغط|اشترك/i.test(t)) return false;
+  // W1-F2 (Wave 6, 3 Dec 2026): the old bare-verb alternation rejected
+  // legitimate drafts — "شارك محمد صلاح في المباراة" (took part),
+  // "تفاعل الجمهور مع المباراة", "اشترك في التدريبات" — and burned
+  // every LLM leg on a clean draft, so the slot fell back to the
+  // template. Only imperative CTA phrases are rejected now: share THIS
+  // post / give your opinion, press the link, subscribe to the channel.
+  // The verbs on their own are ordinary reporting vocabulary.
+  if (/ما رأيكم|ما رايكم|شارك(?:وا|ونا)?\s+(?:هذا\s+|هذه\s+)?(?:المنشور|المقال|الخبر|الفيديو|برأيك|برأيكم|برايك|برايكم|مع\s+أصدقائك)|تفاعل(?:وا)?\s+مع\s+(?:المنشور|المقال|الخبر|الفيديو|هذا)|اضغط(?:وا)?\s+(?:على|هنا)|اشترك(?:وا)?\s+(?:في\s+(?:القناة|قناتنا)|الآن|الان|ليصلك|معنا)/i.test(t)) return false;
   // 2026-11-25 (Sports post 122114067741518080): a draft with a
   // foreign-script letter is rejected outright — the chain tries the
   // next leg instead of posting garbled text (see foreignScriptLetters).
