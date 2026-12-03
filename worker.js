@@ -14174,14 +14174,30 @@ async function checkResultClaims(env, headline, body, item, pubTs, base = {}) {
     const digits = scorePairsIn(cl);
     const worded = wordedScoreIn(cl);
     if (!digits.length && !worded) continue;
-    if (draftIds.length === 2) {
-      const other = draftIds.find((id) => id !== pos[0].id);
+    // Wave 6 W5-F1: the old code verified this clause ONLY when the
+    // draft named exactly 2 teams, so a 3+ team roundup failed the
+    // whole gate WITHOUT any verification attempt. Try every other
+    // named team as the opponent — verification, not guessing,
+    // decides: the first pairing verifyScoreClaim confirms wins, and
+    // if none confirms the clause still fails closed. A draft naming
+    // only ONE team keeps the old fail-closed result_unresolved: the
+    // single-team fail-open question is a trio design decision (the
+    // finding flags it), and test-result-claims §9 (e) pins
+    // fail-closed for it — so this fix does not touch that case.
+    const others = draftIds.filter((id) => id !== pos[0].id);
+    if (others.length > 0) {
       const score = digits.length ? { a: digits[0].a, b: digits[0].b } : worded;
-      const c1 = { clause: cl, framing: "score", pair: [pos[0].id, other].sort(), firstId: pos[0].id, score, teamGoals: null, goalsId: null, oriented: false };
-      const r = await verifyScoreClaim(env, c1, pubTs);
-      if (r.source) sources.add(r.source);
-      if (r.ok) { checked++; if (r.shootout) shootoutUnverified = true; continue; }
-      return fail(r.reason, r.bad, cl, undefined, r.facts || null);
+      let verified = false;
+      let lastFail = null;
+      for (const other of others) {
+        const c1 = { clause: cl, framing: "score", pair: [pos[0].id, other].sort(), firstId: pos[0].id, score, teamGoals: null, goalsId: null, oriented: false };
+        const r = await verifyScoreClaim(env, c1, pubTs);
+        if (r.source) sources.add(r.source);
+        if (r.ok) { checked++; if (r.shootout) shootoutUnverified = true; verified = true; break; }
+        lastFail = r;
+      }
+      if (!verified) return fail(lastFail.reason, lastFail.bad, cl, undefined, lastFail.facts || null);
+      continue;
     }
     return fail("result_unresolved", ["unknown-team:" + pos[0].id], cl);
   }
