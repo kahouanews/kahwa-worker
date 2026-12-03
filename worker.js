@@ -5716,12 +5716,18 @@ function checkDevelopingStoryFreshness(picked, candidates, nowMs, maxAgeMin = 24
   const now = nowMs === undefined ? Date.now() : nowMs;
   // w49-F03 (1 Dec 2026): the pool holds the pick's ORIGINAL while
   // `picked` is a spread copy, so `c === picked` never fires for the
-  // pick's own cross-leg twin. Same normalised URL = same article:
-  // a twin (later crawl time, same story) is not a newer update.
+  // pick's own cross-leg twin. Same normalised dedup key = same
+  // article: a twin (later crawl time, same story) is not a newer
+  // update. Round-9 RV-018: the skip used to require a `u:` URL key,
+  // so a title-only pick (`t:` key from dedupKeyFor — no guid/link)
+  // was blocked by its own twin. Any equal key skips now; a dedup
+  // false-positive here only drops a candidate from this re-check,
+  // never a publish — and dedupCandidatePool already dedups
+  // title-only twins the same way.
   const pickKey = dedupKeyFor(picked);
   for (const c of candidates || []) {
     if (c === picked) continue;
-    if (pickKey && pickKey.startsWith("u:") && dedupKeyFor(c) === pickKey) continue;
+    if (pickKey && dedupKeyFor(c) === pickKey) continue;
     const cp = Date.parse(c?.pubDate || "");
     if (Number.isNaN(cp)) continue;
     if (cp <= pub + 5 * 60000) continue; // not newer (5-min grace for same-wire re-posts)
