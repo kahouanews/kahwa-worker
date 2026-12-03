@@ -12889,7 +12889,9 @@ function sourceWinnerForScore(src, pair, score) {
   const p1 = a1.lat, p2 = a2.lat, q1 = a1.ar, q2 = a2.ar;
   if ((!p1 || !p2) && (!q1 || !q2)) return null;
   const AR_WIN = normArKey("فاز|فازت|تغلب|تغلبت|انتصر|انتصرت|اكتسح|اكتسحت");
-  const AR_LOSE = normArKey("خسر|خسرت");
+  const AR_LOSE = normArKey("خسر|خسرت|سقط|سقطت");
+  const AR_TOOK_DEFEAT = normArKey("تلقى");
+  const AR_DEFEAT = normArKey("هزيمة");
   const AR_ON = normArKey("على|علي");
   const AR_AGAINST = normArKey("أمام|امام|من");
   const votes = new Set();
@@ -12914,9 +12916,16 @@ function sourceWinnerForScore(src, pair, score) {
       if (m) votes.add(+m[1] > +m[2] ? t2 : +m[2] > +m[1] ? t1 : null);
     }
     if (q1 && q2) {
-      m = sn.match(new RegExp(q1 + "\\W{0,16}(\\d+)\\s*[-–:]\\s*(\\d+)\\W{0,16}" + q2, "u"));
+      // Arabic listing gap is punctuation/space only. \W counts Arabic
+      // letters as NON-word chars, so the gap could swallow the
+      // losing team's whole name AND the preposition ("على"/"أمام") —
+      // "خسر ليفربول 3-0 أمام مانشستر سيتي" then listed as Liverpool
+      // 3, City 0 and voted the loser. Use an explicit letter/number
+      // class instead (Latin listings keep \W, which is correct
+      // there: Latin letters are word chars).
+      m = sn.match(new RegExp(q1 + "[^\\p{L}\\p{N}]{0,16}(\\d+)\\s*[-–:]\\s*(\\d+)[^\\p{L}\\p{N}]{0,16}" + q2, "u"));
       if (m) votes.add(+m[1] > +m[2] ? t1 : +m[2] > +m[1] ? t2 : null);
-      m = sn.match(new RegExp(q2 + "\\W{0,16}(\\d+)\\s*[-–:]\\s*(\\d+)\\W{0,16}" + q1, "u"));
+      m = sn.match(new RegExp(q2 + "[^\\p{L}\\p{N}]{0,16}(\\d+)\\s*[-–:]\\s*(\\d+)[^\\p{L}\\p{N}]{0,16}" + q1, "u"));
       if (m) votes.add(+m[1] > +m[2] ? t2 : +m[2] > +m[1] ? t1 : null);
     }
     if (p1 && p2) {
@@ -12938,14 +12947,25 @@ function sourceWinnerForScore(src, pair, score) {
     }
     if (q1 && q2) {
       // Arabic is verb-first: "فاز مانشستر سيتي على ليفربول" /
-      // "خسر ليفربول أمام مانشستر سيتي".
-      m = sn.match(new RegExp(`(?:${AR_WIN})\\s+${q1}\\s+(?:${AR_ON})\\s+${q2}`, "u"));
+      // "خسر ليفربول أمام مانشستر سيتي". The score may sit between
+      // the subject team and the preposition ("فاز مانشستر سيتي 3-0
+      // على ليفربول", "خسر ليفربول 3-0 أمام مانشستر سيتي"), so the
+      // verb patterns carry an optional score slot there — mirroring
+      // the Latin "lost 3-0 to" slot. Without it the verb patterns
+      // missed the sentence and the listing pattern misread it.
+      m = sn.match(new RegExp(`(?:${AR_WIN})\\s+${q1}(?:\\s+\\d+\\s*[-–:]\\s*\\d+)?\\s+(?:${AR_ON})\\s+${q2}`, "u"));
       if (m) votes.add(t1);
-      m = sn.match(new RegExp(`(?:${AR_WIN})\\s+${q2}\\s+(?:${AR_ON})\\s+${q1}`, "u"));
+      m = sn.match(new RegExp(`(?:${AR_WIN})\\s+${q2}(?:\\s+\\d+\\s*[-–:]\\s*\\d+)?\\s+(?:${AR_ON})\\s+${q1}`, "u"));
       if (m) votes.add(t2);
-      m = sn.match(new RegExp(`(?:${AR_LOSE})\\s+${q1}\\s+(?:${AR_AGAINST})\\s+${q2}`, "u"));
+      m = sn.match(new RegExp(`(?:${AR_LOSE})\\s+${q1}(?:\\s+\\d+\\s*[-–:]\\s*\\d+)?\\s+(?:${AR_AGAINST})\\s+${q2}`, "u"));
       if (m) votes.add(t2);
-      m = sn.match(new RegExp(`(?:${AR_LOSE})\\s+${q2}\\s+(?:${AR_AGAINST})\\s+${q1}`, "u"));
+      m = sn.match(new RegExp(`(?:${AR_LOSE})\\s+${q2}(?:\\s+\\d+\\s*[-–:]\\s*\\d+)?\\s+(?:${AR_AGAINST})\\s+${q1}`, "u"));
+      if (m) votes.add(t1);
+      // "تلقى ليفربول هزيمة 3-0 أمام مانشستر سيتي" — the defeat noun
+      // sits after the subject team, score optional after it.
+      m = sn.match(new RegExp(`(?:${AR_TOOK_DEFEAT})\\s+${q1}\\s+(?:${AR_DEFEAT})(?:\\s+\\d+\\s*[-–:]\\s*\\d+)?\\s+(?:${AR_AGAINST})\\s+${q2}`, "u"));
+      if (m) votes.add(t2);
+      m = sn.match(new RegExp(`(?:${AR_TOOK_DEFEAT})\\s+${q2}\\s+(?:${AR_DEFEAT})(?:\\s+\\d+\\s*[-–:]\\s*\\d+)?\\s+(?:${AR_AGAINST})\\s+${q1}`, "u"));
       if (m) votes.add(t1);
     }
   }
