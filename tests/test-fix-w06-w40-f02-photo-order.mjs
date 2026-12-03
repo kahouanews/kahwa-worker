@@ -1,10 +1,18 @@
 // Regression test: kahwa-worker w40-F02 — the photo-first reorder must
 // respect rank order inside the photo group (round-3 w06, 1 Dec 2026).
-// Only the photo legs ranked ahead of the best non-photo leg
-// (Activepieces, rank 4) are hoisted: Voholabs (3) still beats the
-// text-only graph leg, but Shapeless (5) stays after Activepieces and
-// Hermoso (9, 5 posts/month spare) fires only after the legs ranked
-// ahead of it fail or skip.
+// SUPERSEDED by W3-F04 (3 Dec 2026): the w40-F02 hoist (photo legs
+// ranked ahead of the best non-photo leg walked first, the rest after)
+// is replaced by a strict partition — a photo post walks ONLY the
+// photo legs in rank order, a text post walks the full table. This
+// test now asserts the partition: Voholabs (3) -> Shapeless (5) ->
+// Hermoso (9) -> BrightBean (17), graph-api and Activepieces never
+// attempted on a photo post. The text control is unchanged.
+// Loads the real worker.js, appends a named export for
+// publishViaScheduler (same pattern as tests/test-w6w35-sched-chain.mjs),
+// drives it with a stubbed global fetch + Map-backed KV. All legs are
+// stubbed to fail, so the chain walks the whole order and the fetch
+// order IS the leg order.
+// Run: node --test tests/test-fix-w06-w40-f02-photo-order.mjs
 // Loads the real worker.js, appends a named export for
 // publishViaScheduler (same pattern as tests/test-w6w35-sched-chain.mjs),
 // drives it with a stubbed global fetch + Map-backed KV. All legs are
@@ -91,7 +99,7 @@ function firstIndex(calls, needle) {
   return calls.findIndex((u) => u.includes(needle));
 }
 
-test("w40-F02: photo post tries Activepieces before Shapeless and Hermoso (was photo legs first)", async () => {
+test("w40-F02 (W3-F04 partition): photo post walks photo legs only, in rank order; graph/Activepieces never attempted", async () => {
   const kv = makeKv({});
   const calls = installFetch();
   const saved = console.log;
@@ -102,19 +110,24 @@ test("w40-F02: photo post tries Activepieces before Shapeless and Hermoso (was p
   } finally {
     console.log = saved;
   }
-  assert.equal(r.ok, false, "all stubbed legs fail, so the chain must fail: " + JSON.stringify(r));
+  assert.equal(r.ok, false, "all stubbed photo legs fail, so the slot must hold: " + JSON.stringify(r));
+  assert.equal(r.photoOutcome.state, "held_photo_pending", "transient photo failures hold, they never downgrade to text");
+  assert.equal(r.photoOutcome.decision, null);
   const voho = firstIndex(calls, "studio.voholabs.com");
   const graph = firstIndex(calls, "graph.facebook.com");
   const activepieces = firstIndex(calls, "hook.example/activepieces");
   const shapeless = firstIndex(calls, PHOTO);
   const hermoso = firstIndex(calls, "app.hermoso.ai");
-  for (const [name, idx] of [["voholabs", voho], ["graph", graph], ["activepieces", activepieces], ["shapeless", shapeless], ["hermoso", hermoso]]) {
+  for (const [name, idx] of [["voholabs", voho], ["shapeless", shapeless], ["hermoso", hermoso]]) {
     assert.ok(idx >= 0, name + " was never attempted; calls=" + JSON.stringify(calls));
   }
-  assert.ok(voho < graph, "Voholabs (best photo leg) must still beat the text-only graph leg: " + JSON.stringify(calls));
-  assert.ok(activepieces < shapeless, "Shapeless must stay after Activepieces (rank 5 after rank 4): " + JSON.stringify(calls));
-  assert.ok(activepieces < hermoso, "Hermoso must not jump ahead of Activepieces: " + JSON.stringify(calls));
-  assert.ok(shapeless < hermoso, "Hermoso (rank 9) must come after Shapeless (rank 5): " + JSON.stringify(calls));
+  assert.equal(graph, -1, "graph-api (text-only) must never be attempted on a photo post: " + JSON.stringify(calls));
+  assert.equal(activepieces, -1, "Activepieces (text-only) must never be attempted on a photo post: " + JSON.stringify(calls));
+  assert.ok(voho < shapeless, "Voholabs (rank 3) must come before Shapeless (rank 5): " + JSON.stringify(calls));
+  assert.ok(shapeless < hermoso, "Shapeless (rank 5) must come before Hermoso (rank 9): " + JSON.stringify(calls));
+  assert.deepEqual(r.photoOutcome.legsTried.map((l) => l.leg),
+    ["voholabs", "shapeless", "hermoso", "brightbean"],
+    "the verdict map must cover all four photo legs in rank order");
 });
 
 test("w40-F02 control: text-only post keeps rank order (graph first)", async () => {
