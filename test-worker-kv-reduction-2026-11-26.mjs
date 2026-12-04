@@ -124,9 +124,14 @@ installStub();
   // (2 posts -> 2 story puts, before the batched seen write). Total
   // 4 puts. Budget: burst is at most 2 posts/call, so +2 puts/call
   // worst case — inside the 1,000/day KV write budget.
-  check("a burst: writes seen + counter + 2 story records (4 puts)",
-    keys.length === 4 && keys[0] === "story:events:haya:2026-11-26" && keys[1] === "story:events:haya:2026-11-26"
-    && keys[2] === "kahwa:seen:2026-11-26" && keys[3] === "kahwa:count:haya:2026-11-26",
+  // W3-F07-TOKENFREE (4 Dec 2026): +1 backstop dispatch-evidence
+  // record per successful dispatch (backstop:<page>:<date>:<key>),
+  // written inside publishViaScheduler before the story-event
+  // record — 2 posts -> 2 backstop puts, total 6 puts.
+  check("a burst: writes seen + counter + 2 story records + 2 backstop records (6 puts)",
+    keys.length === 6 && keys[0].startsWith("backstop:haya:2026-11-26:") && keys[1] === "story:events:haya:2026-11-26"
+    && keys[2].startsWith("backstop:haya:2026-11-26:") && keys[3] === "story:events:haya:2026-11-26"
+    && keys[4] === "kahwa:seen:2026-11-26" && keys[5] === "kahwa:count:haya:2026-11-26",
     JSON.stringify(keys));
   check("a burst: zero puts to any burst: key", keys.filter((k) => k.startsWith("burst:")).length === 0, JSON.stringify(keys));
   check("a burst: counter counts both posts", env.KAHWA_STATE.store.get("kahwa:count:haya:2026-11-26") === "2",
@@ -170,8 +175,11 @@ installStub();
   // SHARED STORY-EVENT DEDUPE (fix 2026-11-26): +1 put for the
   // story-event record (after seen.add, before the seen KV write).
   // Total 4 puts. Budget: 12 slots/day/page -> +12 puts/day/page.
-  check("c slot success: exactly 4 puts (claim + story-record + seen + done)",
-    keys.length === 4 && keys[0] === "slot:haya:2026-11-26:9" && keys[1] === "story:events:haya:2026-11-26" && keys[2] === "kahwa:seen:2026-11-26" && keys[3] === "slot:haya:2026-11-26:9",
+  // W3-F07-TOKENFREE (4 Dec 2026): +1 backstop dispatch-evidence
+  // record (backstop:<page>:<date>:<key>), written inside
+  // publishViaScheduler before the story-event record — total 5 puts.
+  check("c slot success: exactly 5 puts (claim + backstop + story-record + seen + done)",
+    keys.length === 5 && keys[0] === "slot:haya:2026-11-26:9" && keys[1].startsWith("backstop:haya:2026-11-26:") && keys[2] === "story:events:haya:2026-11-26" && keys[3] === "kahwa:seen:2026-11-26" && keys[4] === "slot:haya:2026-11-26:9",
     JSON.stringify(keys));
   check("c slot success: slot record goes claimed -> done",
     JSON.stringify(putStatuses(env.KAHWA_STATE, "slot:haya:2026-11-26:9")) === JSON.stringify(["claimed", "done"]),
@@ -202,7 +210,9 @@ installStub();
   // record legacy. recordBreakingEvent's shared mirror is a no-op
   // here (postPickedItem already recorded it — deduped, no 9th put).
   // Budget: breaking posts stay <= 13/day -> +26 puts/day worst case.
-  check("d breaking: exactly 8 puts", keys.length === 8, JSON.stringify(keys));
+  // W3-F07-TOKENFREE (4 Dec 2026): +1 backstop dispatch-evidence
+  // record — total 9 puts.
+  check("d breaking: exactly 9 puts", keys.length === 9, JSON.stringify(keys));
   check("d breaking: shared story key written (claim + record)", keys.filter((k) => k === "story:events:sports:2026-11-26").length === 2, JSON.stringify(keys));
   check("d breaking: record key written claim -> done",
     !!recKey && JSON.stringify(putStatuses(env.KAHWA_STATE, recKey)) === JSON.stringify(["claimed", "done"]),
