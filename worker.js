@@ -7035,7 +7035,7 @@ async function repairSlotLlm(env, picked, draftText, deadlineMs, geminiPacer) {
 // be a mismatch/manager/unparsed claim AND facts must be non-null;
 // facts:null is the single check — unresolved/nodata never retry
 // because there is nothing true to inject.
-const RESULT_RETRY_REASONS = new Set(["result_inverted", "result_score_mismatch", "result_month_mismatch", "form_count_mismatch", "manager_unverified", "unparsed_result_claim"]);
+const RESULT_RETRY_REASONS = new Set(["result_inverted", "result_score_mismatch", "result_month_mismatch", "form_count_mismatch", "manager_unverified", "unparsed_result_claim", "form_window_impossible"]);
 function resultRetryEligible(rc) {
   return !!rc && rc.facts != null && RESULT_RETRY_REASONS.has(rc.reason);
 }
@@ -15311,7 +15311,15 @@ function espnParseEvent(e) {
   const comp = (e.competitions || [])[0];
   if (!comp) return null;
   const status = comp.status?.type?.name || "";
-  const finished = status === "STATUS_FULL_TIME";
+  // Live-probed (W5-F6 Phase 2, 4 Dec 2026; probe-threshold.md):
+  // ESPN reports shootout ties as status.type.name
+  // "STATUS_FINAL_PEN", detail "FT-Pens", description "Final Score -
+  // After Penalties", with the REGULATION goals in
+  // competitors[].score.value (e.g. 2-2, shootout winner flagged in
+  // score.winner). A shootout tie is finished, and its regulation
+  // score is a draw — treating it as unfinished dropped it from
+  // every form window and score claim.
+  const finished = status === "STATUS_FULL_TIME" || status === "STATUS_FINAL_PEN";
   let home = null, away = null;
   for (const c of (comp.competitors || [])) {
     const id = String(c?.team?.id || "");
@@ -15327,6 +15335,142 @@ function espnParseEvent(e) {
 // leagues (ksa.1/arg.1/bra.1) fetch domestic only — their continental
 // competitions have no site.api schedule under the domestic team id.
 const ESPN_EURO_LEAGUES = new Set(["eng.1", "esp.1", "ita.1", "ger.1", "fra.1", "ned.1", "por.1", "sco.1", "tur.1"]);
+// Wave 6 W5-F6 Phase 2 (4 Dec 2026): per-team coverage map + no-room
+// test. Confirmed domestic-cup ESPN slugs per country (probe table
+// W5-F6-PROBE-TABLE.md — only ids confirmed live with a known club's
+// tie are listed; ned/por/sco/tur have NO confirmed cup id yet).
+const FORM_COVERAGE_CUPS = {
+  "eng.1": ["eng.fa", "eng.league_cup"],
+  "esp.1": ["esp.copa_del_rey"],
+  "ita.1": ["ita.coppa_italia"],
+  "ger.1": ["ger.dfb_pokal"],
+  "fra.1": ["fra.coupe_de_france"],
+};
+// Hard cap: at most 6 schedule fetches per team per verification
+// (Opus). England hits exactly 6 (league + 2 cups + 3 UEFA legs);
+// every other country is under the cap, so the priority order below
+// never drops a league on current data.
+const FORM_FETCH_MAX = 6;
+// No-room test, pinned from REAL ESPN calendars (probe-threshold.py,
+// 4 Dec 2026; record: apply-wave3/w5-f6-phase2/probe-threshold.md):
+// minimum merged turnaround observed 2.67 days (Celtic,
+// 2026-09-17 -> 2026-09-20; global min across 9 teams x 2 seasons,
+// 680 merged gaps: 2.67-3.00 days, incl. Christmas 2025). A hidden
+// fixture needs the minimum turnaround after the previous known
+// fixture AND before the next, so a gap can hide one iff it is
+// >= 2 x T. The safe floor T = 2.5 days (0.17d below the tightest
+// observed gap) gives threshold = 5.0 days exactly. A gap >= 5 days
+// is suspicious (escalate); a gap < 5 days proves no fixture fits
+// there. Opus's 5-day value is vindicated by the data — his "~2 days
+// each side" was loose (trio's F-5), the real floor is ~2.5-2.67d.
+const FORM_NO_ROOM_GAP_DAYS = 5;
+const FORM_NO_ROOM_GAP_MS = FORM_NO_ROOM_GAP_DAYS * 86400000;
+// A gap longer than this is a season/winter break (Opus): it does
+// not block proof. International breaks (~14d) stay suspicious.
+const FORM_BREAK_GAP_DAYS = 21;
+const FORM_BREAK_GAP_MS = FORM_BREAK_GAP_DAYS * 86400000;
+// Coverage-map KV TTL: 7 days (Opus).
+const FORM_MAP_TTL_S = 7 * 24 * 3600;
+const FORM_MAP_KEY_PREFIX = "espn:comps:";
+// Season year for the coverage-map key: the season starting in
+// August of that year (ESPN season param semantics, live-probed:
+// ?season=2026 is the 2026-27 season-to-date).
+function formSeasonYear(pubTs) {
+  const d = new Date(pubTs);
+  return d.getUTCMonth() >= 7 ? d.getUTCFullYear() : d.getUTCFullYear() - 1;
+}
+// Candidate schedule leagues for a form verification, in fetch
+// priority order: domestic league first, then the three UEFA legs,
+// then the country's confirmed domestic cups (cups last — the
+// 6-fetch cap only ever binds there, and it never binds on current
+// data: England is exactly 6). A team that never played a UEFA leg
+// or cup simply has no events in that league; the cold fetch learns
+// that and the map drops it.
+function formCandidateComps(league) {
+  const out = [league];
+  if (ESPN_EURO_LEAGUES.has(league)) out.push("uefa.champions", "uefa.europa", "uefa.europa.conf");
+  for (const cup of FORM_COVERAGE_CUPS[league] || []) out.push(cup);
+  return out.slice(0, FORM_FETCH_MAX);
+}
+// Coverage map: the comps where this team actually has events this
+// season, learned by a cold fetch and kept in KV for 7 days. The
+// domestic league is always included (a warm map without it would
+// break the league-only window). A stale map can never produce a
+// false proof: any fixture that entered a dropped comp creates a
+// >= 5-day gap in the merged list, and the no-room test escalates
+// to a cold fetch on exactly that signal.
+async function formCoverageMapRead(env, teamId, seasonYear, league) {
+  if (!env || !env.KAHWA_STATE) return null;
+  try {
+    const raw = await env.KAHWA_STATE.get(FORM_MAP_KEY_PREFIX + teamId + ":" + seasonYear);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    const comps = Array.isArray(parsed.comps) ? parsed.comps.filter((c) => typeof c === "string" && c.length > 0) : [];
+    if (!comps.includes(league)) return null;
+    return comps;
+  } catch { return null; }
+}
+async function formCoverageMapWrite(env, teamId, seasonYear, comps) {
+  if (!env || !env.KAHWA_STATE) return;
+  try {
+    await env.KAHWA_STATE.put(
+      FORM_MAP_KEY_PREFIX + teamId + ":" + seasonYear,
+      JSON.stringify({ comps, season: seasonYear, at: Date.now() }),
+      { expirationTtl: FORM_MAP_TTL_S },
+    );
+  } catch { /* best-effort: a failed map write only costs a future cold fetch */ }
+}
+// Is the fetched set complete for this scope? league_only is
+// complete whenever the domestic fetch succeeded — the domestic
+// endpoint returns the whole season-to-date, so no fixture can hide
+// in another comp IN SCOPE. league_euro is complete only when the
+// full candidate set was fetched with no failures AND the country's
+// cups are all confirmed (ned/por/sco/tur have no confirmed cup id,
+// so their league_euro window is never complete).
+function formCoverageComplete(scope, sched) {
+  if (!sched || !sched.mapped) return false;
+  if (scope === "league_only") return !sched.failedComps.includes(sched.league);
+  const cand = sched.candidateComps || [];
+  if (sched.failedComps.length > 0) return false;
+  if (!cand.every((c) => (sched.comps || []).includes(c))) return false;
+  return Array.isArray(FORM_COVERAGE_CUPS[sched.league]);
+}
+// The no-room test (Phase 2): given the N-event window (newest
+// first) and the (N+1)th boundary event (or null), prove no fixture
+// can hide between the window's edges. Gaps checked: pubTs -> e1,
+// e1 -> e2, ..., eN -> boundary. A gap > 21 days is a break
+// (skipped). Any other gap >= 5 days is suspicious. A null boundary
+// is unproven UNLESS coverage is complete — the window is then the
+// whole season so far in every covered comp, so no older fixture
+// exists. When coverage IS complete the fetched set is the whole
+// scope by construction (the domestic endpoint returns the entire
+// season-to-date; a cold league_euro fetch covers every candidate
+// comp), so gaps are empty by definition and the window is proven
+// without running the gap test — the test only guards an
+// INCOMPLETE fetch (warm map, or a country with no confirmed cup
+// id). Returns { proven, reason, maxGapDays }.
+function formNoRoom(window, boundary, pubTs, coverageComplete) {
+  const edges = [pubTs];
+  for (const ev of window) edges.push(ev.dateMs);
+  if (boundary) edges.push(boundary.dateMs);
+  let maxGapDays = 0;
+  for (let i = 0; i + 1 < edges.length; i++) {
+    const gapDays = (edges[i] - edges[i + 1]) / 86400000;
+    if (gapDays > maxGapDays) maxGapDays = gapDays;
+  }
+  if (coverageComplete) return { proven: true, reason: null, maxGapDays };
+  for (let i = 0; i + 1 < edges.length; i++) {
+    const gapDays = (edges[i] - edges[i + 1]) / 86400000;
+    if (gapDays > FORM_BREAK_GAP_DAYS) continue;
+    if (gapDays >= FORM_NO_ROOM_GAP_DAYS) {
+      return { proven: false, reason: i === 0 ? "pubTs-gap" : i === edges.length - 2 ? "boundary-gap" : "interior-gap", maxGapDays };
+    }
+  }
+  if (!boundary) {
+    return { proven: false, reason: "no_boundary_event", maxGapDays };
+  }
+  return { proven: true, reason: null, maxGapDays };
+}
 // -> {mapped, id, league, comps, coveredEvents, domesticEvents, down}:
 // coveredEvents merged across the domestic league + UCL + UEL + UECL
 // (deduped by event id), newest first; domesticEvents is the domestic
@@ -15339,28 +15483,65 @@ const ESPN_EURO_LEAGUES = new Set(["eng.1", "esp.1", "ita.1", "ger.1", "fra.1", 
 // only (leagueUEFAComp), and no cup league is fetched — a claim that
 // certifies "last N matches" in every competition is unprovable here
 // and is stripped by the gate, never count-checked.
-async function espnTeamSchedules(env, latin) {
+// Phase 1 fetch: domestic + all three UEFA legs (Euro leagues).
+// Phase 2 (opts.coverageMap, form path only): the coverage map
+// decides which leagues to fetch — a warm map fetch reads only the
+// comps where the team has events this season; a cold fetch reads
+// the full candidate set (domestic + UEFA legs + confirmed cups,
+// capped at 6) in one parallel batch and writes the learned map to
+// KV. opts.forceCold bypasses the map (escalation). The score-claim
+// path NEVER passes coverageMap: a warm map could hide a cup fixture
+// for verifyScoreClaim, so scores keep the Phase 1 fetch.
+async function espnTeamSchedules(env, latin, opts = {}) {
   const ent = ESPN_TEAM_IDS[espnTeamKey(latin)];
-  if (!ent) return { mapped: false, id: null, league: null, comps: [], coveredEvents: [], domesticEvents: [], down: false };
+  if (!ent) return { mapped: false, id: null, league: null, comps: [], coveredEvents: [], domesticEvents: [], down: false, mapSource: "none", failedComps: [], candidateComps: [] };
   const [league, id] = ent;
-  const leagues = [league];
-  if (ESPN_EURO_LEAGUES.has(league)) leagues.push("uefa.champions", "uefa.europa", "uefa.europa.conf");
+  const formPath = !!opts.coverageMap;
+  const candidateComps = formPath ? formCandidateComps(league) : null;
+  let leagues, mapSource = "none";
+  if (formPath && opts.pubTs) {
+    const seasonYear = formSeasonYear(opts.pubTs);
+    const map = opts.forceCold ? null : await formCoverageMapRead(env, String(id), seasonYear, league);
+    if (map) { leagues = map; mapSource = "warm"; }
+    else { leagues = candidateComps; mapSource = "cold"; }
+  } else {
+    leagues = [league];
+    if (ESPN_EURO_LEAGUES.has(league)) leagues.push("uefa.champions", "uefa.europa", "uefa.europa.conf");
+  }
   const seen = new Set(), events = [], domesticEvents = [];
+  const hadEvents = new Set();
+  const failedComps = [];
   let down = true;
-  for (const lg of leagues) {
+  const fetchOne = async (lg) => {
     const evs = await espnSchedule(env, lg, id);
-    if (!evs) continue;
+    if (!evs) { failedComps.push(lg); return; }
     down = false;
+    let any = false;
     for (const e of evs) {
       const p = espnParseEvent(e);
-      if (!p || seen.has(p.id)) continue;
+      if (!p) continue;
+      any = true;
+      if (seen.has(p.id)) continue;
       seen.add(p.id); events.push(p);
       if (lg === league) domesticEvents.push(p);
     }
-  }
+    if (any) hadEvents.add(lg);
+  };
+  // Cold fetch in one parallel batch (Opus); warm fetch stays
+  // sequential — it reads at most the map's leagues.
+  if (mapSource === "cold") await Promise.allSettled(leagues.map(fetchOne));
+  else for (const lg of leagues) await fetchOne(lg);
   events.sort((a, b) => b.dateMs - a.dateMs);
   domesticEvents.sort((a, b) => b.dateMs - a.dateMs);
-  return { mapped: true, id: String(id), league, comps: leagues, coveredEvents: events, domesticEvents, down: down && events.length === 0 };
+  // A cold fetch with no failures learns the map: the domestic
+  // league (always — the league-only window needs it) plus every
+  // other comp where the team actually has events this season.
+  if (formPath && mapSource === "cold" && failedComps.length === 0 && opts.pubTs) {
+    const mapComps = [league];
+    for (const lg of leagues) if (lg !== league && hadEvents.has(lg)) mapComps.push(lg);
+    await formCoverageMapWrite(env, String(id), formSeasonYear(opts.pubTs), mapComps);
+  }
+  return { mapped: true, id: String(id), league, comps: leagues, coveredEvents: events, domesticEvents, down: down && events.length === 0, mapSource, failedComps, candidateComps: candidateComps || leagues };
 }
 // All FT fixtures vs the opponent within 90 days before pubTs,
 // newest first. The opponent is matched by normalized display name
@@ -15396,14 +15577,24 @@ function espnFixturesVs(events, subjectId, oppKey, pubTs) {
 }
 // Last N FT matches before pubTs (most recent first). Returns null
 // when fewer than N exist (incomplete window — GPT-6.2's test).
-function espnLastN(events, pubTs, n) {
-  const out = [];
-  for (const e of events) {
-    if (!e.finished || e.dateMs > pubTs) continue;
-    out.push(e);
-    if (out.length >= n) break;
+// Phase 2: espnLastNPlus also returns the (N+1)th boundary event
+// and a structured reason, so the caller can tell "fewer than N
+// matches exist" from "N matches exist but no older fixture is
+// visible"; espnLastN keeps the original contract (N events or null).
+function espnLastNPlus(events, pubTs, n) {
+  const fin = [];
+  if (events && Array.isArray(events)) {
+    for (const e of events) {
+      if (!e || !e.finished || e.dateMs > pubTs) continue;
+      fin.push(e);
+      if (fin.length > n) break;
+    }
   }
-  return out.length >= n ? out : null;
+  if (fin.length < n) return { window: null, boundary: null, available: fin.length, reason: "fewer_than_n" };
+  return { window: fin.slice(0, n), boundary: fin[n] || null, available: fin.length, reason: fin[n] ? "ok" : "no_boundary_event" };
+}
+function espnLastN(events, pubTs, n) {
+  return espnLastNPlus(events, pubTs, n).window;
 }
 function espnFormOf(matches, teamId) {
   let w = 0, d = 0, l = 0;
@@ -15787,7 +15978,11 @@ function extractFormClaims(headline, body) {
 // array espnFormOf counted, most recent first. sequence is e.g.
 // "WWDLW" (W/D/L per fixture, most recent first); as_of is the ISO
 // date of the latest fixture counted.
-function formFactsFor(f, matches, espnTeamId, got) {
+// windowOverride (Phase 2): the facts block renders "في آخر
+// <window> مباريات" from facts.window, so the impossible path passes
+// the AVAILABLE count (the team played fewer matches than claimed);
+// the mismatch path leaves it at the claimed window.
+function formFactsFor(f, matches, espnTeamId, got, windowOverride) {
   if (!matches || !matches.length) return null;
   const seq = matches.map((e) => {
     const g = e.homeId === espnTeamId ? e.homeGoals : e.awayGoals;
@@ -15795,7 +15990,7 @@ function formFactsFor(f, matches, espnTeamId, got) {
     return g > o ? "W" : g === o ? "D" : "L";
   }).join("");
   return {
-    kind: "form", team: f.teamId, window: f.window,
+    kind: "form", team: f.teamId, window: windowOverride != null ? windowOverride : f.window,
     wins: got.wins, draws: got.draws, losses: got.losses,
     sequence: seq, as_of: new Date(matches[0].dateMs).toISOString().slice(0, 10),
     claimed_raw: f.clause || "", source: "espn",
@@ -15839,14 +16034,17 @@ async function verifyFormClaim(env, f, pubTs) {
   const scopeSet = typeof f.scope === "string" && (f.scope === "league_euro" || f.scope === "league_only" || f.scope === "all");
   const scope = scopeSet ? f.scope : formScopeFromWording(f.clause || "");
   const scopeUnset = !scopeSet;
-  const sched = await espnTeamSchedules(env, latin);
+  // Phase 2: the form fetch is map-aware (coverageMap) — the
+  // score-claim path keeps the Phase 1 fetch (see espnTeamSchedules).
+  let sched = await espnTeamSchedules(env, latin, { pubTs, coverageMap: true });
   if (!sched.mapped) return { reason: "result_unresolved", bad: ["form-unmapped:" + f.teamId], facts: null };
   if (sched.down) return { reason: "result_nodata", bad: ["both-down"], facts: null };
   const isEuro = ESPN_EURO_LEAGUES.has(sched.league);
-  const comps = sched.comps.join(",");
-  const extraFetch = Math.max(0, sched.comps.length - 1);
   const claimTag = f.outcome + "=" + f.count + "/" + f.window;
-  const logForm = (result, proven, counted, reason) => log("form_window", { team: f.teamId, claim: claimTag, scope, comps, extra_fetch: extraFetch, proven, counted: counted ? counted.wins + "-" + counted.draws + "-" + counted.losses : null, result, ...(reason ? { reason } : {}), ...(scopeUnset ? { form_scope_unset: true } : {}) });
+  // comps / extra_fetch are read from the CURRENT sched at log time:
+  // an escalation replaces sched with the cold set, and the log must
+  // describe the set the verdict was actually taken on.
+  const logForm = (result, proven, counted, reason, extra) => log("form_window", { team: f.teamId, claim: claimTag, scope, comps: sched.comps.join(","), extra_fetch: Math.max(0, sched.comps.length - 1), proven, counted: counted ? counted.wins + "-" + counted.draws + "-" + counted.losses : null, result, ...(reason ? { reason } : {}), ...(sched.mapSource !== "none" ? { source: sched.mapSource } : {}), ...(extra && extra.maxGapDays != null ? { max_gap_days: +extra.maxGapDays.toFixed(2) } : {}), ...(scopeUnset ? { form_scope_unset: true } : {}) });
   // Non-Euro teams fetch the domestic league only: a league_euro
   // claim certifies a window the fetch does not cover, so it strips
   // — never verifies against leagueOnly (Fable's carve-out rejected).
@@ -15854,8 +16052,23 @@ async function verifyFormClaim(env, f, pubTs) {
     logForm("stripped", false, null, "continental_data_unavailable");
     return { reason: "form_window_partial", bad: ["form-window-partial:" + f.teamId + " " + claimTag + " scope:" + scope + " non-euro"], facts: null };
   }
-  const leagueUEFAComp = espnLastN(sched.coveredEvents, pubTs, f.window);
-  const leagueOnly = espnLastN(sched.domesticEvents, pubTs, f.window);
+  // ---- Phase 2 window proof ----
+  // The scope's events, plus the (N+1)th boundary event. A suspicious
+  // gap escalates ONCE to a cold fetch (full candidate set); the
+  // proof and the count are then re-run on the cold set. A cold fetch
+  // can only ADD events, so the window never shrinks under us.
+  const scopeEvents = () => scope === "league_euro" ? sched.coveredEvents : sched.domesticEvents;
+  let plus = espnLastNPlus(scopeEvents(), pubTs, f.window);
+  let escalated = false;
+  const escalate = async () => {
+    if (escalated || sched.mapSource !== "warm") return false;
+    escalated = true;
+    const cold = await espnTeamSchedules(env, latin, { pubTs, coverageMap: true, forceCold: true });
+    if (!cold.mapped || cold.down) return false; // keep the warm set
+    sched = cold;
+    plus = espnLastNPlus(scopeEvents(), pubTs, f.window);
+    return true;
+  };
   // Generic claims are never count-checked. A struct-scoped generic
   // claim strips outright (no count runs, no re-pick); a legacy
   // unmarked claim narrows to league scope when the league-only
@@ -15863,30 +16076,71 @@ async function verifyFormClaim(env, f, pubTs) {
   // codebase has no clause-rewrite path, so narrowing ships as a
   // strip with the narrow log, never as a pass on a generic
   // sentence), and otherwise strips outright. No re-pick either way.
+  // The domestic window needs no no-room test here: the domestic
+  // fetch is the whole season-to-date by construction, so the count
+  // is over a complete set.
   if (scope === "all") {
     if (scopeSet) {
       logForm("stripped", false, null, "cup_data_unavailable");
       return { reason: "form_window_partial", bad: ["form-window-partial:" + f.teamId + " " + claimTag + " scope:all"], facts: null };
     }
-    if (leagueOnly && espnFormOf(leagueOnly, sched.id)[f.outcome] === f.count) {
-      logForm("narrowed", false, espnFormOf(leagueOnly, sched.id), "cup_data_unavailable");
+    const leagueOnlyPlus = espnLastNPlus(sched.domesticEvents, pubTs, f.window);
+    if (leagueOnlyPlus.window && espnFormOf(leagueOnlyPlus.window, sched.id)[f.outcome] === f.count) {
+      logForm("narrowed", false, espnFormOf(leagueOnlyPlus.window, sched.id), "cup_data_unavailable");
       return { reason: "form_scope_narrowed", bad: ["form-scope-narrowed:" + f.teamId + " " + claimTag + " league-only matches"], facts: null };
     }
     logForm("stripped", false, null, "cup_data_unavailable");
     return { reason: "form_claim_stripped", bad: ["form-claim-stripped:" + f.teamId + " " + claimTag + " scope:all legacy"], facts: null };
   }
-  const window = scope === "league_euro" ? leagueUEFAComp : leagueOnly;
-  if (!window) {
-    logForm("unresolved", false, null);
-    return { reason: "result_unresolved", bad: ["incomplete-window:" + f.window], facts: null };
+  // Step 1: the window must exist. fewer_than_n means the team
+  // played fewer than N matches in the fetched set — escalate once
+  // (a cold fetch can only add events) before deciding.
+  if (plus.reason === "fewer_than_n") {
+    await escalate();
+    if (plus.reason === "fewer_than_n") {
+      if (formCoverageComplete(scope, sched)) {
+        // Genuine: the window is impossible as claimed — re-pick
+        // with the TRUE form over the matches that exist (facts
+        // window = available count; form_window_impossible is in
+        // RESULT_RETRY_REASONS).
+        const avail = scopeEvents().filter((e) => e && e.finished && e.dateMs <= pubTs);
+        const gotAvail = espnFormOf(avail, sched.id);
+        logForm("impossible", false, gotAvail, "fewer_than_n");
+        return { reason: "form_window_impossible", bad: ["form-window-impossible:" + f.teamId + " " + claimTag + " played " + avail.length], facts: avail.length ? formFactsFor(f, avail, sched.id, gotAvail, avail.length) : null };
+      }
+      // Incomplete coverage: the window may exist in an unfetched
+      // comp — unprovable, Phase 1 behaviour.
+      logForm("unresolved", false, null);
+      return { reason: "result_unresolved", bad: ["incomplete-window:" + f.window], facts: null };
+    }
   }
-  const got = espnFormOf(window, sched.id);
+  // Step 2: prove no fixture hides in the window's gaps. A
+  // suspicious gap escalates once to the cold set; the proof is
+  // re-run there.
+  let proof = formNoRoom(plus.window, plus.boundary, pubTs, formCoverageComplete(scope, sched));
+  if (!proof.proven && (await escalate())) {
+    proof = formNoRoom(plus.window, plus.boundary, pubTs, formCoverageComplete(scope, sched));
+  }
+  if (!proof.proven) {
+    if (proof.reason === "no_boundary_event") {
+      // N matches exist but no older fixture is visible and coverage
+      // is incomplete — the window may extend into an unfetched comp.
+      logForm("unresolved", false, null, "no_boundary_event", proof);
+      return { reason: "result_unresolved", bad: ["incomplete-window:" + f.window], facts: null };
+    }
+    // A suspicious gap survived the cold fetch and coverage is
+    // incomplete — degrade: the clause goes, no re-pick.
+    logForm("stripped", false, null, proof.reason, proof);
+    return { reason: "form_window_partial", bad: ["form-window-partial:" + f.teamId + " " + claimTag + " scope:" + scope + " " + proof.reason], facts: null };
+  }
+  // Step 3: proven — count and pass/mismatch as Phase 1.
+  const got = espnFormOf(plus.window, sched.id);
   if (got[f.outcome] === f.count) {
-    logForm("pass", true, got);
+    logForm("pass", true, got, null, proof);
     return { ok: true, source: "espn" };
   }
-  logForm("mismatch", true, got);
-  return { reason: "form_count_mismatch", bad: ["form:" + f.teamId + " " + f.outcome + "=" + f.count + "/" + f.window + " got " + JSON.stringify(got)], facts: formFactsFor(f, window, sched.id, got) };
+  logForm("mismatch", true, got, null, proof);
+  return { reason: "form_count_mismatch", bad: ["form:" + f.teamId + " " + f.outcome + "=" + f.count + "/" + f.window + " got " + JSON.stringify(got)], facts: formFactsFor(f, plus.window, sched.id, got) };
 }
 // R5 manager+club pairs (v1): only managers VERIFIED live are
 // checkable. Enzo Maresca = Manchester City manager since 29 Jun
@@ -16990,7 +17244,7 @@ export {
 
 // Man City result-claims gate (2026-11-29): test-only named exports
 // for test-result-claims-2026-11-29.mjs. No runtime behaviour.
-export { checkResultClaims, extractFormClaims, extractManagerClaims, stripResultClaims, stripManagerName, espnTeamKey, espnParseEvent, espnFixturesVs, espnLastN, espnFormOf, verifyFormClaim, formScopeFromWording, checkClaimVsFixtures, claimWinner, claimMonthIn, unparsedNumberIn, ESPN_TEAM_IDS, MANAGER_CLUB_VERIFIED, resultFactsBlock, resultRetryEligible };
+export { checkResultClaims, extractFormClaims, extractManagerClaims, stripResultClaims, stripManagerName, espnTeamKey, espnParseEvent, espnFixturesVs, espnLastN, espnLastNPlus, espnFormOf, verifyFormClaim, formScopeFromWording, checkClaimVsFixtures, claimWinner, claimMonthIn, unparsedNumberIn, ESPN_TEAM_IDS, MANAGER_CLUB_VERIFIED, resultFactsBlock, resultRetryEligible, formNoRoom, formSeasonYear, formCandidateComps, formCoverageComplete, FORM_NO_ROOM_GAP_DAYS, FORM_BREAK_GAP_DAYS, FORM_COVERAGE_CUPS };
 
 // Wave 6 w6w34 (2026-12-01): test-only exports for the template/scheduler
 // regression test (test-w6w34-template-sched-2026-12-01.mjs). No runtime behaviour.
