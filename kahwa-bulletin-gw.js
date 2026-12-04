@@ -67,9 +67,15 @@ async function claimGet(env, k) { if (env.CLAIM) try { const r = await cdo(env, 
 const recent = (iso) => { const t = Date.parse(iso || ""); return isNaN(t) || Date.now() - t < 900e3; }; // unparsable date -> rely on the text match
 const same = (a, b) => String(a || "").trim() === String(b || "").trim();
 
+// Live-verified Sports channel (Buffer, 2026-12-04). The previous fallback
+// was a dead id (Buffer: NOT_FOUND) and broke the Buffer leg on every
+// bulletin post. Gateway serves Sports only, so the Sports channel is the
+// correct fallback; env.BUFFER_CHANNEL still overrides when set.
+const BUFFER_CHANNEL_FALLBACK = "6b083dab8541f09ecbb01000";
+
 // Buffer: was this text created on the channel in the last 15 min? -> {ok, why}; list unreachable -> assumed published
 async function bufferFind(env, text, why) {
-  const q = `query { posts(first: 10, input:{organizationId:"6adf23d9fdbdc81be0f3a049", filter:{channelIds:[${JSON.stringify(env.BUFFER_CHANNEL || "6adf24302f1f5ed648d6e3a0")}]}, sort:[{field: dueAt, direction: desc}]}) { edges { node { id status text createdAt } } } }`;
+  const q = `query { posts(first: 10, input:{organizationId:"6adf23d9fdbdc81be0f3a049", filter:{channelIds:[${JSON.stringify(env.BUFFER_CHANNEL || BUFFER_CHANNEL_FALLBACK)}]}, sort:[{field: dueAt, direction: desc}]}) { edges { node { id status text createdAt } } } }`;
   for (let i = 0; i < 2; i++) {
     try {
       const r = await fetch("https://api.buffer.com", { method: "POST", signal: T(12000), headers: { "content-type": "application/json", authorization: "Bearer " + env.BUFFER_KEY.trim() }, body: JSON.stringify({ query: q }) });
@@ -122,7 +128,7 @@ async function bufferPost(env, text, image, video, fbType) {
   const assets = video ? [{ video: { url: video } }] : image ? [{ image: { url: image } }] : [];
   const H = { "content-type": "application/json", authorization: "Bearer " + env.BUFFER_KEY.trim() };
   const query = `mutation P($i: CreatePostInput!) { createPost(input: $i) { ... on PostActionSuccess { post { id status } } ... on MutationError { message } } }`;
-  const input = { text, channelId: env.BUFFER_CHANNEL || "6adf24302f1f5ed648d6e3a0", schedulingType: "automatic", mode: "shareNow", metadata: { facebook: { type: fbType } }, assets };
+  const input = { text, channelId: env.BUFFER_CHANNEL || BUFFER_CHANNEL_FALLBACK, schedulingType: "automatic", mode: "shareNow", metadata: { facebook: { type: fbType } }, assets };
   let ok = false, why = "", pid = null, resp = false;
   try {
     const r = await fetch("https://api.buffer.com", { method: "POST", signal: T(40000), headers: H, body: JSON.stringify({ query, variables: { i: input } }) });
@@ -558,7 +564,7 @@ export default {
     }
     if (p === "/ptest") { // read-only publisher probes (nothing posted)
       const o = {};
-      try { const r = await fetch("https://api.buffer.com", { method: "POST", signal: T(10000), headers: { "content-type": "application/json", authorization: "Bearer " + (env.BUFFER_KEY || "").trim() }, body: JSON.stringify({ query: `query { channel(input:{id:"6adf24302f1f5ed648d6e3a0"}) { id isDisconnected isLocked } }` }) }); o.buffer = { http: r.status, body: (await r.text()).slice(0, 200) }; } catch (e) { o.buffer = String(e); }
+      try { const r = await fetch("https://api.buffer.com", { method: "POST", signal: T(10000), headers: { "content-type": "application/json", authorization: "Bearer " + (env.BUFFER_KEY || "").trim() }, body: JSON.stringify({ query: `query { channel(input:{id:"${BUFFER_CHANNEL_FALLBACK}"}) { id isDisconnected isLocked } }` }) }); o.buffer = { http: r.status, body: (await r.text()).slice(0, 200) }; } catch (e) { o.buffer = String(e); }
       try { const r = await fetch("https://zernio.com/api/v1/accounts", { signal: T(10000), headers: { authorization: "Bearer " + (env.ZERNIO_KEY || "").trim(), "user-agent": "kahwa-bulletin-gw" } }); const j = await r.json().catch(() => ({})); o.zernio = { http: r.status, n: (j.accounts || []).length, fb: (j.accounts || []).filter((a) => a.platform === "facebook").map((a) => ({ id: a._id, active: a.isActive, st: a.platformStatus })) }; } catch (e) { o.zernio = String(e); }
       try { const r = await fetch(`https://api.woopsocial.com/v1/social-accounts?projectId=188444136934735872`, { signal: T(10000), headers: { authorization: "Bearer " + (env.WOOP_KEY || "").trim(), "user-agent": "kahwa-bulletin-gw" } }); o.woop = { http: r.status, body: (await r.text()).slice(0, 160) }; } catch (e) { o.woop = String(e); }
       try { o.quota = await goal(env, "/quota"); } catch (e) { o.quota = String(e); }
