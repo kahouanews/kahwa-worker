@@ -13,6 +13,9 @@
 // the request was sent -> that publisher's recent-posts list is checked for the same text before the next publisher; list unreachable -> assumed
 // published (stop). WoopSocial POST sent without answer / 5xx = assumed published. After any provider accepted, no other provider is called.
 // Claim kept when something (maybe) went out; deleted only when every provider definitely failed. POST /claim = same store for sandbox scripts.
+// Layer 2 Sports stop (2026-12-04, follows Layer 1 #473): postItem() and SchedDO.run() both require
+// goalbot /ping "enabled":true (sportsGateOpen, fail closed); a held /post answers 200 via "sports_stopped"
+// with no claim taken, a held scheduled job is re-placed inside its window.
 const J = (o, s = 200) => Response.json(o, { status: s });
 const today = () => new Date(Date.now() + 3600000).toISOString().slice(0, 10); // Africa/Algiers (UTC+1, no DST)
 const KEY_RE = /^\d{4}-\d{2}-\d{2}(-[a-z0-9]+){0,6}$/; // v5: album/spotlight keys like 2026-11-02-album-ucl-md5
@@ -117,6 +120,18 @@ async function release(env, kind, ts) {
   try {
     await goal(env, `/quota?kind=${kind}&op=release&ts=${ts}`, { method: "POST" });
   } catch {}
+}
+
+// Layer 2 — Sports stop (2026-12-04, bulletin structural fix, follows Layer 1 #473):
+// Sports publishing is ON only while the goalbot live gate is ON (goalbot /ping "enabled":true).
+// Fail CLOSED: any fetch failure, timeout (10 s), HTTP error, unparsable body, or enabled !== true
+// (strict JSON boolean — the string "true" fails) -> false (HOLD, never post). Uses the existing
+// GOAL service binding via goal() — the same signal Layer 1 reads over HTTPS.
+async function sportsGateOpen(env) {
+  try {
+    const b = await goal(env, "/ping", { signal: T(10000) });
+    return !!(b && b.enabled === true);
+  } catch { return false; }
 }
 
 // ---------------------------------------------------------------- providers (success = confirmed Facebook publish)
@@ -339,6 +354,12 @@ async function postItem(env, b) { // {date:key, kind: reel|video|image|album, vi
       const prev = await env.KV.get("posted:" + d);
       if (prev && !b.dry) return R({ dup: true, via: prev, date: d });
       if (b.dry) return R({ via: "dry", date: d, kind });
+      // Layer 2 — Sports stop (2026-12-04, follows Layer 1 #473): the gateway serves Sports only, so every
+      // /post is gated on the goalbot live gate. Fail CLOSED: gate closed/unreachable -> HOLD. No claim is
+      // taken, so a later run after resume can still post. Dry runs already returned above; already-posted
+      // keys already returned dup above. 200, not an error status: kahwa_gw.call() raises on any non-2xx,
+      // and a held post is a deliberate skip, not a failure — same shape as the existing "off"/"dry" holds.
+      if (!(await sportsGateOpen(env))) return R({ via: "sports_stopped", date: d, kind });
       // atomic claim of this item BEFORE any publisher (replaces the racy KV lock). Pending/unfinished = maybe posted -> never again.
       const ck = "item:" + d, c = await claim(env, ck, 72 * 3600);
       if (!c.ok) { const v = String(c.v || ""); return v.startsWith("pending") ? R({ busy: true, date: d, since: +v.split(":")[1] || null }, 409) : R({ dup: true, via: v, date: d }); }
@@ -474,6 +495,12 @@ export class SchedDO { // #27 root fix 2026-11-06: alarm() got Cloudflare's alar
       delete S.jobs[j.key];
       const kind = j.payload.kind || "";
       if (this.env.CAL_OFF === "true" || (j.album && this.env.ALBUM_OFF === "true") || (j.spot && this.env.SPOTLIGHT_OFF === "true")) { S.log.push({ t: now, key: j.key, skip: "switched off" }); await this.save(S); continue; }
+      // Layer 2 — Sports stop (2026-12-04, follows Layer 1 #473): hold the job while the goalbot gate is
+      // closed (fail closed), BEFORE the missed/until checks so a stopped job is never dropped as stale
+      // while the stop holds. Re-place it inside its [at, latest] window like a calendar conflict; if no
+      // slot remains, drop it. postItem() re-checks the gate itself (defence in depth) — this check exists
+      // so the job is not consumed (hist-marked) by a post that never happens.
+      if (!(await sportsGateOpen(this.env))) { const pl = calPlace({ ...j, at: now + 5 * 60e3 }, S.jobs, S.hist, now); if (pl.at) { j.at = pl.at; S.jobs[j.key] = j; S.log.push({ t: now, key: j.key, held: "sports stopped", at: pl.at }); } else S.log.push({ t: now, key: j.key, dropped: "sports stopped" }); await this.save(S); continue; }
       if (now - j.at > 45 * 60e3) { S.log.push({ t: now, key: j.key, skip: "missed by >45 min" }); await this.save(S); continue; } // never stale
       if (j.until && now > j.until) { S.log.push({ t: now, key: j.key, skip: "past its until" }); await this.save(S); continue; }
       const why = calCheck(j.at, j, S.jobs, S.hist, now); // rules at its planned minute (late alarms by seconds must not shift it)
