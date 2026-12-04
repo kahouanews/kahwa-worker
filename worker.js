@@ -213,6 +213,13 @@ function isNonSoccerSports(text) {
 const CATEGORY_META = {
   news:   { emoji: "📰", hashtag: "#قهوة_نيوز", pageIdVar: "FB_PAGE_ID_NEWS",   tokenVar: "FB_PAGE_TOKEN_NEWS" },
   sports: { emoji: "⚽", hashtag: "#قهوة_سبور", pageIdVar: "FB_PAGE_ID_SPORTS", tokenVar: "FB_PAGE_TOKEN_SPORTS" },
+  // W3-F07-TOKENFREE (4 Dec 2026) — KNOWN DEFECT, documented not
+  // fixed: the tech entry reads FB_PAGE_ID_TECH / FB_PAGE_TOKEN_TECH,
+  // but the live pages are HAYA/NEWS/SPORTS — no TECH-named page
+  // exists. The Graph leg is capability-gated (graph_feed_disabled_
+  // no_token) so this never fires a call today; rename the vars the
+  // day a real token ever appears (the backstop reads the HAYA names
+  // that already exist, so no new page bindings are needed).
   tech:   { emoji: "💻", hashtag: "#هايا_تك",   pageIdVar: "FB_PAGE_ID_TECH",   tokenVar: "FB_PAGE_TOKEN_TECH" },
 };
 
@@ -8110,6 +8117,26 @@ async function publishViaScheduler(env, page, category, message, storyHash, medi
     log("failed_photo", { page, category, storyHash, decision: "photo_media_invalid", attempt: photoAttempt });
     return { ok: false, photoOutcome: { state: "failed_photo", decision: "photo_media_invalid", legsTried: [], attempts: photoAttempt, firstAttemptAt: photoFirstAttemptAt, lastError: "malformed mediaUrl", mediaUrl: photoMedia } };
   }
+  // W3-F07-TOKENFREE STEP 1 (build FIRST): v2 idempotency
+  // suppression — before ANY walk (text or photo), including any
+  // future operator-forced caller of this function. The desk-post
+  // path (runDeskPost) keeps its own caller-supplied key check.
+  // A story without a hash has no stable identity: the check is
+  // skipped for it (the photo path's own idem key still guards
+  // photo posts; text posts without a hash keep today's behaviour).
+  const backstopDate = backstopDateFor(opts.slotKey) || algiersDate(new Date());
+  if (storyHash !== undefined && storyHash !== null && String(storyHash) !== "") {
+    const backstopDup = await checkBackstopDuplicate(env, { page, date: backstopDate, storyId: storyHash });
+    if (backstopDup.error) {
+      // KV read failure fails CLOSED (photo-path precedent): refuse
+      // the dispatch as an ordinary failure; the slot retries.
+      return { ok: false, reason: "backstop idempotency check unavailable" };
+    }
+    if (backstopDup.duplicate) {
+      log("duplicate_suppressed", { page, category, storyHash, leg: backstopDup.record?.leg || null, verdict: backstopDup.record?.verdict || null });
+      return { ok: false, reason: "duplicate_suppressed" };
+    }
+  }
   const legs = schedulerLegs(env);
   // W3-F04 SUPERSEDED (wave 2, 3 Dec 2026): the w40-F02 hoist below
   // is replaced by the media partition — reordering photo legs first
@@ -8169,6 +8196,7 @@ async function publishViaScheduler(env, page, category, message, storyHash, medi
   async function runWalk(walkLegs, isPhotoWalk) {
     const legsTried = [];
     let attempted = 0; // legs that actually ran (past the missing-binding skip) — w40-F03
+    const attemptedLegs = []; // W3-F07-TOKENFREE: leg ids that genuinely ran — the backstop record needs the attempted set (VERIFIED_NOT_POSTED requires every attempted leg to have a re-readable ledger)
     function noteSkip(legId, reason) {
       if (!isPhotoWalk) return;
       legsTried.push({ leg: legId, verdict: "skipped_config", reason });
@@ -8305,7 +8333,11 @@ async function publishViaScheduler(env, page, category, message, storyHash, medi
         // a Status200 "queued_for_next_day" / "still_publishing" used to
         // log a bare sched_ok, indistinguishable from an on-time success.
         log("sched_ok", { leg: leg.id, ...(res.code ? { code: res.code } : {}), ...(res.scheduledAt ? { scheduledAt: res.scheduledAt } : {}) });
-        return { status: "success", postId: res.postId || null, leg: leg.id, attempted, legsTried };
+        // W3-F07-TOKENFREE: the winning leg ran too — `attempted`
+        // counts only failed attempts (w40-F03 semantics, kept), but
+        // attemptedLegs must include the winner for the backstop
+        // record's attempted set.
+        return { status: "success", postId: res.postId || null, leg: leg.id, attempted, attemptedLegs: [...attemptedLegs, leg.id], legsTried };
       }
       if (res.ok) {
         // W3-F04: a photo walk success without a post id seals
@@ -8321,7 +8353,7 @@ async function publishViaScheduler(env, page, category, message, storyHash, medi
       // chain (the next tick then retried legs that had just failed).
       if (res.isBlock) {
         if (dirty) await saveSchedBreakers(env, breakers);
-        return { status: "blocked", code: res.code, detail: res.detail, attempted, legsTried };
+        return { status: "blocked", code: res.code, detail: res.detail, attempted, attemptedLegs: [...attemptedLegs, leg.id], legsTried };
       }
       if (res.code === "missing_page_binding") {
         log("sched_skip", { leg: leg.id, reason: "missing page binding" });
@@ -8334,6 +8366,7 @@ async function publishViaScheduler(env, page, category, message, storyHash, medi
       // Past this point the leg genuinely ran (a missing page binding is
       // a post-dispatch skip, not an attempt — w40-F03).
       attempted++;
+      attemptedLegs.push(leg.id);
       // Queue full: skip this leg for THIS post only — do not OPEN
       // the breaker, do not count a failure (it drains as posts publish).
       if (res.queueFull) {
@@ -8371,13 +8404,19 @@ async function publishViaScheduler(env, page, category, message, storyHash, medi
     // w40-F03: tell "nothing was configured / every leg skipped" apart
     // from "every attempted leg failed" — the old single reason made a
     // misconfiguration indistinguishable from a total outage.
-    return { status: "exhausted", attempted, legsTried };
+    return { status: "exhausted", attempted, attemptedLegs, legsTried };
   }
 
   // Text post: the full table in rank order, byte-identical to today.
   if (!hasMedia) {
     const w = await runWalk(legs, false);
-    if (w.status === "success") return { ok: true, postId: w.postId, leg: w.leg };
+    if (w.status === "success") {
+      // W3-F07-TOKENFREE STEP 1: record the dispatch evidence
+      // (leg_post_id, fingerprint, attempted set). A failed record
+      // write never fails the dispatch — the post already landed.
+      try { await recordBackstopDispatch(env, { page, date: backstopDate, storyId: storyHash, message, leg: w.leg, legPostId: w.postId, legsAttempted: w.attemptedLegs, channelId: env["BUFFER_CHANNEL_ID_" + page.toUpperCase()] || null, dispatchMode: backstopDispatchMode(w.leg), dueAtMs }); } catch { log("backstop_record_fail", { page, leg: w.leg }); }
+      return { ok: true, postId: w.postId, leg: w.leg };
+    }
     if (w.status === "blocked") return { ok: false, isBlock: true, code: w.code, detail: w.detail };
     return { ok: false, reason: w.attempted === 0 ? "all scheduler legs skipped (config)" : "all scheduler legs failed" };
   }
@@ -8419,6 +8458,9 @@ async function publishViaScheduler(env, page, category, message, storyHash, medi
     if (env.KAHWA_STATE && idemKey) {
       try { await env.KAHWA_STATE.put(idemKey, JSON.stringify({ postId: w.postId, leg: w.leg, outcome: "posted_with_media", at: Date.now() }), { expirationTtl: KV_TTL_SLOT_S }); } catch { log("photo_idem_write_fail", { slot: slotId || null, category, page, leg: w.leg }); }
     }
+    // W3-F07-TOKENFREE STEP 1: dispatch evidence record (see the
+    // text path — same guarantee, same failure rule).
+    try { await recordBackstopDispatch(env, { page, date: backstopDate, storyId: storyHash, message, leg: w.leg, legPostId: w.postId, legsAttempted: w.attemptedLegs, channelId: env["BUFFER_CHANNEL_ID_" + page.toUpperCase()] || null, dispatchMode: backstopDispatchMode(w.leg), dueAtMs }); } catch { log("backstop_record_fail", { page, leg: w.leg }); }
     log("photo_published", { slot: slotId || null, category, page, leg: w.leg, postId: w.postId });
     return { ok: true, postId: w.postId, leg: w.leg, photoOutcome: { state: "done", decision: "posted_with_media", leg: w.leg, postId: w.postId, legsTried: w.legsTried } };
   }
@@ -8454,6 +8496,9 @@ async function publishViaScheduler(env, page, category, message, storyHash, medi
       if (env.KAHWA_STATE && idemKey) {
         try { await env.KAHWA_STATE.put(idemKey, JSON.stringify({ postId: tw.postId, leg: tw.leg, outcome: "done_text_downgraded", at: Date.now() }), { expirationTtl: KV_TTL_SLOT_S }); } catch { log("photo_idem_write_fail", { slot: slotId || null, category, page, leg: tw.leg }); }
       }
+      // W3-F07-TOKENFREE STEP 1: dispatch evidence record for the
+      // downgraded text post (same guarantee, same failure rule).
+      try { await recordBackstopDispatch(env, { page, date: backstopDate, storyId: storyHash, message, leg: tw.leg, legPostId: tw.postId, legsAttempted: tw.attemptedLegs, channelId: env["BUFFER_CHANNEL_ID_" + page.toUpperCase()] || null, dispatchMode: backstopDispatchMode(tw.leg), dueAtMs }); } catch { log("backstop_record_fail", { page, leg: tw.leg }); }
       log("done_text_downgraded", { slot: slotId || null, category, page, leg: tw.leg, postId: tw.postId });
       return { ok: true, postId: tw.postId, leg: tw.leg, photoOutcome: { state: "done", decision: "done_text_downgraded", droppedMediaUrl: photoMedia, photoLegsTried: legsTried, caller: downgradeRecord.caller, slotId: slotId || null, remotePostId: tw.postId, leg: tw.leg } };
     }
@@ -10058,7 +10103,12 @@ async function checkFeedForStory(env, category, storyTitle, opts = {}) {
   const meta = CATEGORY_META[category];
   const pageId = env[meta.pageIdVar];
   const token = env[meta.tokenVar];
-  if (!pageId || !token) return base({ reason: "unknown_graph_error" });
+  // W3-F07-TOKENFREE capability gate (§4.7): the worker holds no
+  // FB_PAGE_TOKEN_* bindings, so the Graph leg is DISABLED, not
+  // erroring — say so instead of unknown_graph_error. The check is
+  // kept in place behind this gate: it becomes the rank-0 evidence
+  // source the day a token exists.
+  if (!pageId || !token) return base({ reason: "graph_feed_disabled_no_token" });
   const floorMs = (typeof opts.floorMs === "number" && Number.isFinite(opts.floorMs))
     ? opts.floorMs
     : (slotStartMs !== null ? feedFloorMs(slotStartMs) : nowMs - KV_TTL_SLOT_S * 1000);
@@ -10130,6 +10180,521 @@ async function verifyFbPostId(env, category, postId) {
 // already exports them and a duplicate export would be a SyntaxError.)
 // checkKillSwitches is exported for test-w6w40-kill-switches-fail-closed.mjs
 // (same test-surface precedent, no runtime behaviour).
+// W3-F07-TOKENFREE backstop (4 Dec 2026) — Buffer-ledger +
+// receipts delivery-receipt backstop, SHADOW MODE ONLY (trio 3/3
+// unanimous, comparison W3-F07-TOKENFREE-comparison.md §4).
+//
+// The worker holds no FB_PAGE_TOKEN_* bindings, so the Graph feed
+// check (checkFeedForStory) cannot prove anything (it fails closed).
+// This backstop answers a narrower question instead: "did a delivery
+// leg we trust confirm the post was accepted, and did the leg's own
+// sent-items ledger later show the same post as sent?" — never "is
+// it visible on facebook.com this second".
+//
+// SHADOW MODE: the sweep computes + logs the v2 verdict and changes
+// NO sweep behaviour. The flip to ENFORCE is a SEPARATE decision
+// (KAHWA_BACKSTOP_MODE var); if the var is ever set to "enforce"
+// this code still behaves as shadow and logs
+// backstop_mode_enforce_ignored_shadow_only — the enforce actions
+// (one re-dispatch, expiry drop) are NOT implemented in this change.
+//
+// ADAPTATIONS vs the trio text (the brief assumed a D1 post log;
+// the worker has NO D1 binding — KV only):
+//  - Dispatch evidence records live in KV (KAHWA_STATE) under
+//    backstop:<page>:<algiers-date>:<key-hex>, TTL 48 h
+//    (KV_TTL_SLOT_S), additive alongside the slot records.
+//  - BUFFER_CHANNEL_MAP is NOT added: BUFFER_CHANNEL_ID_<PAGE>
+//    plain vars already exist in wrangler.toml. The second free
+//    var slot is spent on BUFFER_ORG_ID instead (the ledger reader
+//    needs the org id; verified live 4 Dec, see below).
+//  - HMAC key material (§5 F-10): plain SHA-256, NOT HMAC. The key
+//    is a dedup identifier, not an authenticator — a keyed hash
+//    adds no security value here, and deriving from a rotatable
+//    worker secret would orphan every in-flight key at rotation
+//    (keys live 48 h). No new secret is added.
+//  - BrightBean is LEDGER-LESS (§5 F-3, resolved live 4 Dec:
+//    GET /posts/ returns [] under every filter). Only the Buffer
+//    leg has a re-readable ledger; every other winning leg is a
+//    blind leg (unknown, blind_leg) and blocks VERIFIED_NOT_POSTED.
+//  - Buffer oracle, verified live 4 Dec (step 0): GraphQL posts()
+//    at https://api.buffer.com with the REAL org id
+//    6ae20e35308b90c0ffb63392 (from channel.organizationId). The
+//    stale hardcoded org id 6adf23d9fdbdc81be0f3a049 is WRONG
+//    (posts() FORBIDDEN, channels() []). REST is DEAD for this key
+//    (401 + "legacy REST API is deprecated and will be retired on
+//    1 February 2027"). posts() sent nodes carry the Facebook-side
+//    object id in externalLink
+//    (https://www.facebook.com/<page-id>/posts/<object-id>).
+//    Rate limits confirmed live: 150/15 min, 3000/30 d (56 used
+//    in the window at probe time); the 600/24 h figure is NOT
+//    confirmed by any header and is not relied on.
+const BACKSTOP_VERSION = 2;
+const BACKSTOP_T_EARLY_MS = 2 * 60 * 1000;        // §4.5: absence before this is too_early, never a negative
+const BACKSTOP_T_ESCALATE_MS = 60 * 60 * 1000;    // §4.5: 60 min -> needs_adjudication
+const BACKSTOP_T_EXPIRE_MS = { news: 12 * 3600e3, sports: 12 * 3600e3, haya: 48 * 3600e3 }; // §4.5
+const BACKSTOP_T_ALERT_MS = 24 * 3600e3;          // §4.5: alert again at 24 h on the worklist
+const BACKSTOP_POLL_GAP_MS = 15 * 60 * 1000;      // §4.3: two E1 polls >= 15 min apart
+const BACKSTOP_POLL_LATER_MS = 30 * 60 * 1000;    // §4.3: the later poll >= 30 min after dispatch
+const BACKSTOP_DWELL_SCHEDULED_MS = 30 * 60 * 1000; // §4.5: due_at + 30 min
+const BACKSTOP_DWELL_SHARENOW_MS = 15 * 60 * 1000;  // §4.5: dispatch_time + 15 min
+const BACKSTOP_DWELL_QUEUE_MS = 6 * 3600e3;        // §4.5: dispatch_time + 6 h (addToQueue; unused today)
+const BACKSTOP_MATCH_WINDOW_BEFORE_MS = 5 * 60 * 1000;  // §4.5: dispatch_time - 5 min
+const BACKSTOP_MATCH_WINDOW_AFTER_MS = 60 * 60 * 1000;  // §4.5: dispatch_time + 60 min
+const BACKSTOP_FINGERPRINT_WINDOW_MS = 90 * 60 * 1000;  // §4.5: due_at +/- 90 min (fingerprint)
+const BACKSTOP_RATE_HARD_CAP_DAY = 80;           // §4.6: hard cap, Buffer reads/day
+const BACKSTOP_RATE_CIRCUIT_30D = 2500;          // §4.6: circuit breaker, rolling 30 d
+const BACKSTOP_RATE_LIMIT_30D = 3000;            // live-confirmed 30 d quota
+const BACKSTOP_LEDGER_CACHE_MS = 60 * 1000;      // §4.6: 60 s per-channel cache inside a tick
+const BACKSTOP_PREFIX = "backstop:";
+const BACKSTOP_RATE_PREFIX = "backstop:rate:";
+const BACKSTOP_CIRCUIT_KEY = "backstop:circuit:30d";
+const BACKSTOP_MAX_POLLS = 12;                   // bound the polls array in the record
+// The ONLY re-readable ledger (§5 F-3: BrightBean /posts/ is [] —
+// ledger-less; WoopSocial/Voholabs/Zernio expose no sent list and
+// return no platform post id). A winning leg outside this set is a
+// blind leg, and any attempted leg outside it makes
+// VERIFIED_NOT_POSTED unreachable.
+const BACKSTOP_LEDGER_LEGS = new Set(["buffer"]);
+
+function backstopMode(env) {
+  const m = String(env.KAHWA_BACKSTOP_MODE || "shadow").toLowerCase();
+  return m === "enforce" ? "enforce" : "shadow";
+}
+
+// Normalise post text for the fingerprint (§4.4): trim, collapse
+// whitespace, lowercase, strip URLs, strip emoji, strip trailing
+// hashtags. Computed at dispatch, never recomputed.
+function backstopNormalizeText(text) {
+  let t = String(text || "");
+  t = t.replace(/https?:\/\/\S+/gi, " ");
+  t = t.replace(/[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE0F}\u{200D}]/gu, " ");
+  t = t.toLowerCase();
+  t = t.replace(/\s+/g, " ").trim();
+  t = t.replace(/(?:#\S+\s*)+$/, "").trim();
+  return t;
+}
+
+async function backstopSha256Hex(str) {
+  const data = new TextEncoder().encode(String(str || ""));
+  const hash = await crypto.subtle.digest("SHA-256", data);
+  return [...new Uint8Array(hash)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+// Fingerprint (§4.4): SHA-256 of the first 80 chars of normalised text.
+async function backstopFingerprint(text) {
+  return backstopSha256Hex(backstopNormalizeText(text).slice(0, 80));
+}
+
+// Idempotency key (§4.4, F-10 resolved: plain SHA-256, see the block
+// header). Stable per story+page within an Algiers day.
+async function backstopIdempotencyKey(storyId, page, dateStr) {
+  return backstopSha256Hex(`${String(storyId)}|${String(page)}|${String(dateStr)}`);
+}
+
+function backstopRecordKey(page, dateStr, keyHex) {
+  return `${BACKSTOP_PREFIX}${page}:${dateStr}:${keyHex}`;
+}
+
+function backstopDateFor(slotKey) {
+  // Slot, burst and breaking keys all carry the Algiers date as
+  // their third segment (slot:<page>:<date>:<N>,
+  // burst:<page>:<date>:<N>, brk:<page>:<date>:<hash>); anything
+  // else falls back to today in the caller.
+  if (typeof slotKey === "string") {
+    const m = /^(?:slot|burst|brk):([^:]+):(\d{4}-\d{2}-\d{2}):/.exec(slotKey);
+    if (m) return m[2];
+  }
+  return null;
+}
+
+// The only leg whose postId IS a Facebook object id is the direct
+// Graph leg (postToFacebook returns j.id). Every scheduler leg
+// returns its own queue id (Buffer post id, WoopSocial id, ...),
+// which proves acceptance, not publication.
+function backstopDispatchMode(legId) {
+  return legId === "graph" ? "shareNow" : "scheduled";
+}
+
+function backstopPlatformPostId(legId, postId) {
+  return legId === "graph" && typeof postId === "string" && postId ? postId : null;
+}
+
+async function readBackstopRecord(env, page, dateStr, keyHex) {
+  if (!env.KAHWA_STATE) return { record: null, error: "no_kv" };
+  try {
+    const rec = await env.KAHWA_STATE.get(backstopRecordKey(page, dateStr, keyHex), "json");
+    return { record: rec || null, error: null };
+  } catch {
+    return { record: null, error: "kv_read_failed" };
+  }
+}
+
+async function writeBackstopRecord(env, record) {
+  if (!env.KAHWA_STATE) return false;
+  try {
+    await env.KAHWA_STATE.put(
+      backstopRecordKey(record.page, record.date, record.idempotency_key),
+      JSON.stringify(record), { expirationTtl: KV_TTL_SLOT_S });
+    return true;
+  } catch (e) {
+    log("backstop_record_write_fail", { page: record.page, leg: record.leg || null, reason: String(e?.name || e).slice(0, 80) });
+    return false;
+  }
+}
+
+// STEP 1 — dispatch record (written once, on a successful dispatch;
+// a failed write is logged, never fails the dispatch — the post
+// already landed and the slot record is the authority).
+async function recordBackstopDispatch(env, { page, date, storyId, message, leg, legPostId, legsAttempted, channelId, dispatchMode, dueAtMs }) {
+  const nowMs = Date.now();
+  const fingerprint = await backstopFingerprint(message).catch(() => null);
+  const keyHex = await backstopIdempotencyKey(storyId, page, date).catch(() => null);
+  if (!keyHex) { log("backstop_record_key_fail", { page, leg: leg || null }); return null; }
+  const mode = dispatchMode || backstopDispatchMode(leg);
+  const record = {
+    version: BACKSTOP_VERSION,
+    idempotency_key: keyHex,
+    story_id: String(storyId),
+    page, date,
+    leg: leg || null,
+    leg_post_id: legPostId || null,
+    platform_post_id: backstopPlatformPostId(leg, legPostId),
+    channel_id: channelId || null,
+    legs_attempted: Array.isArray(legsAttempted) ? legsAttempted : [],
+    dispatch_mode: mode,
+    due_at: mode === "scheduled" && typeof dueAtMs === "number" ? dueAtMs : nowMs,
+    dispatched_at: nowMs,
+    fingerprint,
+    verdict: "unknown_pending",
+    evidence_tier: "E2",
+    evidence_snapshot: null,
+    verdict_locked_at: null,
+    requeue_count: 0,
+    polls: [],
+  };
+  await writeBackstopRecord(env, record);
+  return record;
+}
+
+// STEP 1 — suppression check, before EVERY dispatch (slot, burst,
+// and any future caller of publishViaScheduler). Refuse when the
+// key already carries a verified_posted verdict OR a platform-side
+// object id (Graph-leg receipt). A KV read failure fails CLOSED:
+// the dispatch is refused as an ordinary failure and the slot
+// retries through its normal failed path — never dispatch blind.
+async function checkBackstopDuplicate(env, { page, date, storyId }) {
+  // No KV binding: skip the check (proceed). The kill switches gate
+  // this path in production — checkKillSwitches refuses without KV
+  // before any dispatch is reached — so an unbound KV is unreachable
+  // on the live paths; the photo path skips its idem check the same
+  // way. A READ failure on a bound KV is different: that fails
+  // CLOSED below (never dispatch blind on a KV blip).
+  if (!env.KAHWA_STATE) return { duplicate: false, record: null, error: null, skipped: true };
+  const keyHex = await backstopIdempotencyKey(storyId, page, date).catch(() => null);
+  if (!keyHex) return { duplicate: false, record: null, error: "key_unavailable" };
+  const { record, error } = await readBackstopRecord(env, page, date, keyHex);
+  if (error) return { duplicate: false, record: null, error };
+  if (!record) return { duplicate: false, record: null, error: null };
+  if (record.verdict === "verified_posted" || record.platform_post_id) {
+    return { duplicate: true, record, error: null };
+  }
+  return { duplicate: false, record, error: null };
+}
+
+// Facebook-side object id out of a Buffer externalLink
+// (https://www.facebook.com/<page-id>/posts/<object-id>), the only
+// place the id lives — there is no dedicated servicePostId field.
+function extractFbObjectId(externalLink) {
+  if (typeof externalLink !== "string") return null;
+  const m = /facebook\.com\/\d+\/posts\/(\d+)/.exec(externalLink);
+  return m ? m[1] : null;
+}
+
+const bufferLedgerCache = new Map(); // org+channels+status -> {at, result}
+function backstopResetLedgerCache() { bufferLedgerCache.clear(); } // test-only: the cache is module-level, so the node harness resets it between sections
+function bufferLedgerCacheKey(orgId, channelIds, statuses) {
+  return [orgId, [...channelIds].sort().join(","), [...statuses].sort().join(",")].join("|");
+}
+
+// Buffer ledger read (§4.1): GraphQL posts() — the endpoint verified
+// live 4 Dec. One combined query for the requested channels. Never
+// returns a negative on a failed read: any failure is E0
+// (ledger_unreachable / budget_exhausted) and the evaluator holds.
+async function bufferLedgerRead(env, { channelIds, statuses = ["sent", "error"], first = 50, fetchFn = null } = {}) {
+  const empty = (reason, detail) => ({ ok: false, reason, detail: detail || null, nodes: [], pageInfo: null, channelsQueried: 0, channelsHealthy: 0, coverageProven: false, rateBudget: null });
+  const fetchImpl = fetchFn || globalThis.fetch;
+  if (!env.BUFFER_API_KEY) return empty("ledger_unreachable", "no_buffer_key");
+  const orgId = env.BUFFER_ORG_ID ? String(env.BUFFER_ORG_ID) : null;
+  if (!orgId) return empty("ledger_unreachable", "no_org_id");
+  // 30-day circuit breaker (KV flag, set when a response shows
+  // consumption >= BACKSTOP_RATE_CIRCUIT_30D).
+  if (env.KAHWA_STATE) {
+    try {
+      const flag = await env.KAHWA_STATE.get(BACKSTOP_CIRCUIT_KEY, "json");
+      if (flag && typeof flag.until === "number" && flag.until > Date.now()) {
+        return empty("budget_exhausted", "circuit_30d");
+      }
+    } catch { /* a failed flag read fails open to the daily cap below */ }
+  }
+  // Daily hard cap 80 (KV counter, Algiers date).
+  const today = algiersDate(new Date());
+  let usedToday = 0;
+  if (env.KAHWA_STATE) {
+    try { usedToday = parseInt(await env.KAHWA_STATE.get(BACKSTOP_RATE_PREFIX + today) || "0", 10) || 0; } catch { usedToday = 0; }
+  }
+  if (usedToday >= BACKSTOP_RATE_HARD_CAP_DAY) return empty("budget_exhausted", "daily_cap_80");
+  const ids = (Array.isArray(channelIds) && channelIds.length ? channelIds : [
+    env.BUFFER_CHANNEL_ID_HAYA, env.BUFFER_CHANNEL_ID_NEWS, env.BUFFER_CHANNEL_ID_SPORTS,
+  ].filter(Boolean));
+  if (ids.length === 0) return empty("ledger_unreachable", "no_channel");
+  const safeStatuses = (Array.isArray(statuses) ? statuses : []).filter((s) => s === "sent" || s === "error");
+  if (safeStatuses.length === 0) return empty("ledger_unreachable", "no_status");
+  const cacheKey = bufferLedgerCacheKey(orgId, ids, safeStatuses);
+  const cached = bufferLedgerCache.get(cacheKey);
+  if (cached && Date.now() - cached.at < BACKSTOP_LEDGER_CACHE_MS) return cached.result;
+  // Query shape byte-identical to the live probe (4 Dec): channelIds
+  // live INSIDE filter, not at input level. Only fields proven to
+  // exist by live introspection are requested.
+  const q = `query { posts(first: ${Math.max(1, Math.min(100, first | 0))}, input: { organizationId: ${JSON.stringify(orgId)}, filter: { status: [${safeStatuses.join(", ")}], channelIds: [${ids.map((c) => JSON.stringify(String(c))).join(", ")}] } }) { edges { node { id status sentAt dueAt externalLink text channelId createdAt updatedAt metricsUpdatedAt } } pageInfo { hasNextPage endCursor } } }`;
+  let res;
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
+    try {
+      res = await fetchImpl("https://api.buffer.com", {
+        method: "POST", signal: ctrl.signal,
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${env.BUFFER_API_KEY}` },
+        body: JSON.stringify({ query: q }),
+      });
+    } finally { clearTimeout(timer); }
+  } catch (e) {
+    return empty("ledger_unreachable", String(e?.name || e).slice(0, 80));
+  }
+  const j = await res.json().catch(() => null);
+  if (!res.ok) return empty("ledger_unreachable", "http_" + res.status);
+  if (j?.errors?.length) return empty("ledger_unreachable", String(j.errors[0]?.message || "buffer error").slice(0, 120));
+  const edges = Array.isArray(j?.data?.posts?.edges) ? j.data.posts.edges : [];
+  const nodes = edges.map((e) => e?.node).filter((n) => n && typeof n.id === "string");
+  const pageInfo = j?.data?.posts?.pageInfo || null;
+  // Rate budget from live headers (confirmed 4 Dec: 150/15 min,
+  // 3000/30 d). The 600/24 h figure is NOT confirmed and unused.
+  let rateBudget = { usedToday: usedToday + 1, capDay: BACKSTOP_RATE_HARD_CAP_DAY, used30d: null, cap30d: BACKSTOP_RATE_LIMIT_30D, resetAt: null };
+  try {
+    const remaining = res.headers?.get ? res.headers.get("x-ratelimit-remaining") : null;
+    const reset = res.headers?.get ? res.headers.get("x-ratelimit-reset") : null;
+    if (remaining !== null && remaining !== undefined && remaining !== "") {
+      rateBudget.used30d = BACKSTOP_RATE_LIMIT_30D - parseInt(String(remaining), 10);
+    }
+    if (reset !== null && reset !== undefined && reset !== "") {
+      rateBudget.resetAt = parseInt(String(reset), 10) * 1000;
+    }
+  } catch { /* headers are best-effort */ }
+  if (env.KAHWA_STATE) {
+    try { await env.KAHWA_STATE.put(BACKSTOP_RATE_PREFIX + today, String(usedToday + 1), { expirationTtl: 2 * 24 * 3600 }); } catch { /* counter loss fails open; the cap is a guard, not a gate */ }
+    if (typeof rateBudget.used30d === "number" && rateBudget.used30d >= BACKSTOP_RATE_CIRCUIT_30D) {
+      const until = (typeof rateBudget.resetAt === "number" && rateBudget.resetAt > Date.now()) ? rateBudget.resetAt : Date.now() + 30 * 24 * 3600e3;
+      try { await env.KAHWA_STATE.put(BACKSTOP_CIRCUIT_KEY, JSON.stringify({ until, used30d: rateBudget.used30d }), { expirationTtl: 30 * 24 * 3600 }); } catch { /* best effort */ }
+      log("backstop_circuit_30d", { used30d: rateBudget.used30d, until });
+    }
+  }
+  const result = { ok: true, reason: null, detail: null, nodes, pageInfo, channelsQueried: ids.length, channelsHealthy: ids.length, coverageProven: true, rateBudget };
+  bufferLedgerCache.set(cacheKey, { at: Date.now(), result });
+  return result;
+}
+
+function backstopDwellPassed(record, nowMs) {
+  if (record.dispatch_mode === "addToQueue") return nowMs - record.dispatched_at >= BACKSTOP_DWELL_QUEUE_MS;
+  if (record.dispatch_mode === "scheduled" && typeof record.due_at === "number") return nowMs >= record.due_at + BACKSTOP_DWELL_SCHEDULED_MS;
+  return nowMs - record.dispatched_at >= BACKSTOP_DWELL_SHARENOW_MS;
+}
+
+// The v2 verdict evaluator (§4.3). Pure over (record, ledger, now)
+// except the fingerprint hash (async). Returns the verdict + the E1
+// poll this read constitutes (or null) so the caller can persist it.
+// E0 (could not ask the ledger) and E1 (ledger says absent) NEVER
+// share a reason code.
+async function backstopEvaluate(record, ledger, nowMs) {
+  const base = (extra) => ({ version: BACKSTOP_VERSION, verdict: "unknown", evidence_tier: "E0", reason: "unknown", match_strategy: null, object_id: null, dwell_minutes: null, poll: null, worklist: null, ...extra });
+  if (!record) return base({ verdict: "not_dispatched", reason: "not_dispatched", evidence_tier: null });
+  // Sticky: a locked terminal verdict is immutable — a later sweep
+  // that cannot find the record must not reopen it.
+  if (record.verdict_locked_at && (record.verdict === "verified_posted" || record.verdict === "verified_not_posted")) {
+    return base({ verdict: record.verdict, evidence_tier: record.evidence_tier || null, reason: "sticky_" + record.verdict, match_strategy: record.evidence_snapshot?.match_strategy || null, object_id: record.evidence_snapshot?.object_id || record.platform_post_id || null });
+  }
+  const ageMs = nowMs - (record.dispatched_at || nowMs);
+  const ageMin = Math.max(0, ageMs / 60000);
+  if (ageMs < BACKSTOP_T_EARLY_MS) {
+    return base({ verdict: "unknown_pending", reason: "too_early", evidence_tier: "E2", dwell_minutes: ageMin });
+  }
+  if (record.dispatch_mode === "scheduled" && typeof record.due_at === "number" && record.due_at > nowMs) {
+    return base({ verdict: "pending_scheduled", reason: "pending_scheduled", evidence_tier: "E2", dwell_minutes: ageMin });
+  }
+  // Blind leg: the winning leg has no re-readable ledger (BrightBean
+  // is ledger-less per §5 F-3; WoopSocial/Voholabs/Zernio likewise).
+  // A Graph-leg receipt is E2 corroboration only, never a verdict.
+  if (record.leg && record.leg !== "buffer" && record.leg !== "graph") {
+    return base({ verdict: "unknown", reason: "blind_leg", evidence_tier: "E2", dwell_minutes: ageMin });
+  }
+  if (record.leg === "graph") {
+    return base({ verdict: "unknown", reason: "graph_receipt_only", evidence_tier: "E2", dwell_minutes: ageMin });
+  }
+  // Buffer leg from here on.
+  if (!ledger) return base({ verdict: "unknown", reason: "ledger_not_queried", evidence_tier: "E0", dwell_minutes: ageMin });
+  if (!ledger.ok) {
+    return base({ verdict: "unknown", reason: ledger.reason === "budget_exhausted" ? "budget_exhausted" : "ledger_unreachable", evidence_tier: "E0", dwell_minutes: ageMin });
+  }
+  const nodes = Array.isArray(ledger.nodes) ? ledger.nodes : [];
+  const nodeObjectId = (n) => extractFbObjectId(n?.externalLink);
+  const isSentWithObject = (n) => !!n && n.status === "sent" && !!n.sentAt && !!nodeObjectId(n);
+  const inMatchWindow = (n) => {
+    const sentMs = n?.sentAt ? Date.parse(n.sentAt) : NaN;
+    if (!Number.isFinite(sentMs)) return false;
+    return sentMs >= record.dispatched_at - BACKSTOP_MATCH_WINDOW_BEFORE_MS && sentMs <= record.dispatched_at + BACKSTOP_MATCH_WINDOW_AFTER_MS;
+  };
+  const inFingerprintWindow = (n) => {
+    const sentMs = n?.sentAt ? Date.parse(n.sentAt) : NaN;
+    if (!Number.isFinite(sentMs)) return false;
+    const dueMs = typeof record.due_at === "number" ? record.due_at : record.dispatched_at;
+    return sentMs >= dueMs - BACKSTOP_FINGERPRINT_WINDOW_MS && sentMs <= dueMs + BACKSTOP_FINGERPRINT_WINDOW_MS;
+  };
+  // VERIFIED_POSTED, id match first (strongest).
+  const byId = record.leg_post_id ? nodes.find((n) => n && n.id === record.leg_post_id) : null;
+  if (byId && isSentWithObject(byId) && inMatchWindow(byId)) {
+    return base({ verdict: "verified_posted", evidence_tier: "E3", reason: "ledger_id_match", match_strategy: "leg_post_id", object_id: nodeObjectId(byId), dwell_minutes: ageMin });
+  }
+  // VERIFIED_POSTED, fingerprint fallback: same channel + time
+  // window, never the hash alone.
+  if (record.fingerprint && record.channel_id) {
+    for (const n of nodes) {
+      if (!n || n.channelId !== record.channel_id || !isSentWithObject(n) || !inFingerprintWindow(n)) continue;
+      const fp = await backstopFingerprint(n.text || "").catch(() => null);
+      if (fp && fp === record.fingerprint) {
+        return base({ verdict: "verified_posted", evidence_tier: "E3", reason: "ledger_fingerprint_match", match_strategy: "fingerprint", object_id: nodeObjectId(n), dwell_minutes: ageMin });
+      }
+    }
+  }
+  // VERIFIED_POSTED, canonical-URL match where the post carries one.
+  if (record.canonical_url && typeof record.canonical_url === "string") {
+    const byUrl = nodes.find((n) => n && typeof n.text === "string" && n.text.includes(record.canonical_url) && isSentWithObject(n) && inMatchWindow(n));
+    if (byUrl) {
+      return base({ verdict: "verified_posted", evidence_tier: "E3", reason: "ledger_url_match", match_strategy: "canonical_url", object_id: nodeObjectId(byUrl), dwell_minutes: ageMin });
+    }
+  }
+  // E1 poll: the ledger answered, covered the window, and the id is
+  // absent. Coverage = the page did not truncate inside the window
+  // (no next page, or the oldest node is already older than the
+  // window floor). A truncated page proves nothing.
+  let covered = false;
+  if (ledger.pageInfo && ledger.pageInfo.hasNextPage === false) covered = true;
+  else if (nodes.length > 0) {
+    const oldestMs = Math.min(...nodes.map((n) => (n?.sentAt ? Date.parse(n.sentAt) : NaN)).filter(Number.isFinite));
+    if (Number.isFinite(oldestMs) && oldestMs <= record.dispatched_at - BACKSTOP_MATCH_WINDOW_BEFORE_MS) covered = true;
+  } else if (!ledger.pageInfo) covered = true; // empty ledger, no pagination info: absence stands
+  const thisPoll = (covered && record.leg_post_id) ? { at: nowMs, tier: "E1" } : null;
+  const storedPolls = (Array.isArray(record.polls) ? record.polls : []).filter((p) => p && p.tier === "E1" && typeof p.at === "number");
+  const polls = thisPoll ? [...storedPolls, thisPoll] : storedPolls;
+  // VERIFIED_NOT_POSTED — ALL must hold (§4.3): every attempted leg
+  // has a re-readable ledger; >= 2 E1 polls >= 15 min apart, the
+  // later >= 30 min after dispatch; no E2 receipt claims a platform
+  // id; requeue_count == 0; dwell passed; match by id (not the
+  // fingerprint fallback). Negative evidence: N2 (Buffer errored
+  // update) or the E1 absence itself.
+  const attempted = Array.isArray(record.legs_attempted) ? record.legs_attempted : [];
+  const allLedgered = attempted.length > 0 && attempted.every((l) => BACKSTOP_LEDGER_LEGS.has(l));
+  const twoPolls = polls.length >= 2
+    && (polls[polls.length - 1].at - polls[0].at) >= BACKSTOP_POLL_GAP_MS
+    && (polls[polls.length - 1].at - record.dispatched_at) >= BACKSTOP_POLL_LATER_MS;
+  const n2 = !!(byId && byId.status === "error");
+  if (allLedgered && twoPolls && backstopDwellPassed(record, nowMs)
+      && !record.platform_post_id && (record.requeue_count || 0) === 0 && record.leg_post_id
+      && (n2 || thisPoll)) {
+    return base({ verdict: "verified_not_posted", evidence_tier: "E1", reason: n2 ? "ledger_error_negative" : "absent_from_healthy_ledger", dwell_minutes: ageMin, poll: thisPoll });
+  }
+  // Unknown drain (§4.3, §4.5): expired, then held, else pending.
+  const expireMs = BACKSTOP_T_EXPIRE_MS[record.page] || BACKSTOP_T_EXPIRE_MS.news;
+  if (ageMs >= expireMs) {
+    return base({ verdict: "expired_dropped", reason: "expired_dropped", evidence_tier: "E2", dwell_minutes: ageMin, poll: thisPoll });
+  }
+  if (ageMs >= BACKSTOP_T_ESCALATE_MS) {
+    return base({
+      verdict: "unknown_held", reason: "needs_adjudication", evidence_tier: "E2", dwell_minutes: ageMin, poll: thisPoll,
+      worklist: {
+        story_id: record.story_id, page: record.page, legs_attempted: attempted,
+        last_reason: (ledger.ok ? "ledger_e1_absent" : ledger.reason),
+        // Adjudication is the Facebook CLI (E4) — the operator checks
+        // the page feed for this story; the exact Buffer query that
+        // produced this verdict is recorded so the check is repeatable.
+        buffer_query: `posts() organizationId ${record.channel_id ? "for channel " + record.channel_id : ""} filter status [sent, error], match leg_post_id ${record.leg_post_id || "none"}`,
+      },
+    });
+  }
+  return base({ verdict: "unknown_pending", reason: thisPoll ? "ledger_e1_absent" : "unknown_pending", evidence_tier: thisPoll ? "E1" : "E2", dwell_minutes: ageMin, poll: thisPoll });
+}
+
+// Sweep hook (§4.9, SHADOW ONLY): compute + log the v2 verdict for
+// one sweep job. It reads the ledger, appends an E1 poll, and locks
+// a terminal verdict in the BACKSTOP record. It NEVER touches the
+// slot record and NEVER changes the sweep's re-fire/backup decision
+// — the caller proceeds with the old feed-check result unchanged.
+// A locked record is returned without a ledger read (budget saved).
+async function backstopSweepEvaluate(env, { page, date, slot, state, nowMs }) {
+  const now = nowMs || Date.now();
+  try {
+    if (backstopMode(env) === "enforce") {
+      log("backstop_mode_enforce_ignored_shadow_only", { page, date, slot });
+    }
+    const storyId = state?.story_hash;
+    if (!storyId) return null;
+    const keyHex = await backstopIdempotencyKey(storyId, page, date).catch(() => null);
+    if (!keyHex) return null;
+    const { record, error } = await readBackstopRecord(env, page, date, keyHex);
+    if (error || !record) {
+      log("backstop", { version: BACKSTOP_VERSION, source: "buffer_ledger", page, date, slot, story_id: String(storyId), verdict: "not_dispatched", evidence_tier: null, reason: "not_dispatched", coverage_proven: false, channels_queried: 0, channels_healthy: 0, ledger_nodes_scanned: 0, mode: "shadow" });
+      return { verdict: "not_dispatched", reason: "not_dispatched" };
+    }
+    if (record.verdict_locked_at) {
+      const v = await backstopEvaluate(record, null, now);
+      log("backstop", { version: BACKSTOP_VERSION, source: "buffer_ledger", page, date, slot, story_id: String(storyId), verdict: v.verdict, evidence_tier: v.evidence_tier, reason: v.reason, match_strategy: v.match_strategy, object_id: v.object_id, coverage_proven: false, channels_queried: 0, channels_healthy: 0, ledger_nodes_scanned: 0, mode: "shadow" });
+      return v;
+    }
+    let ledger = null;
+    if (record.leg === "buffer") {
+      const channelId = record.channel_id || env["BUFFER_CHANNEL_ID_" + String(page).toUpperCase()];
+      ledger = await bufferLedgerRead(env, { channelIds: channelId ? [channelId] : undefined });
+    }
+    const v = await backstopEvaluate(record, ledger, now);
+    const next = { ...record };
+    let dirty = false;
+    if (v.poll) {
+      next.polls = [...(record.polls || []), v.poll].slice(-BACKSTOP_MAX_POLLS);
+      dirty = true;
+    }
+    if (v.verdict === "verified_posted" || v.verdict === "verified_not_posted") {
+      next.verdict = v.verdict;
+      next.evidence_tier = v.evidence_tier;
+      next.evidence_snapshot = { match_strategy: v.match_strategy, object_id: v.object_id, reason: v.reason, at: now };
+      next.verdict_locked_at = now;
+      dirty = true;
+    } else if (v.verdict === "unknown_held" || v.verdict === "expired_dropped") {
+      next.verdict = v.verdict;
+      dirty = true;
+    }
+    if (dirty) await writeBackstopRecord(env, next);
+    log("backstop", { version: BACKSTOP_VERSION, source: "buffer_ledger", page, date, slot, story_id: String(storyId), verdict: v.verdict, evidence_tier: v.evidence_tier, reason: v.reason, match_strategy: v.match_strategy, object_id: v.object_id, dwell_minutes: v.dwell_minutes, coverage_proven: ledger ? ledger.ok === true : false, channels_queried: ledger?.channelsQueried ?? 0, channels_healthy: ledger?.channelsHealthy ?? 0, ledger_nodes_scanned: ledger?.nodes?.length ?? 0, rate_budget: ledger?.rateBudget || null, mode: "shadow" });
+    return v;
+  } catch (e) {
+    log("backstop", { version: BACKSTOP_VERSION, source: "buffer_ledger", page, date, slot, verdict: "unknown", evidence_tier: "E0", reason: "del_evaluator_error", mode: "shadow", error: String(e?.name || e).slice(0, 80) });
+    return { verdict: "unknown", evidence_tier: "E0", reason: "del_evaluator_error" };
+  }
+}
+
+// W3-F07-TOKENFREE test surface (2026-12-04): named exports for the
+// node test harness only; no runtime behaviour.
+// publishViaScheduler is DELIBERATELY not exported here: the photo
+// tests (w40-F02 pattern) copy worker.js to a temp file and append
+// `export { publishViaScheduler };` — exporting it twice is a
+// SyntaxError. Tests that need it use that same append pattern.
+export { backstopNormalizeText, backstopFingerprint, backstopIdempotencyKey, backstopEvaluate, backstopSweepEvaluate, bufferLedgerRead, extractFbObjectId, checkBackstopDuplicate, recordBackstopDispatch, backstopResetLedgerCache, BACKSTOP_T_EARLY_MS, BACKSTOP_T_ESCALATE_MS, BACKSTOP_RATE_HARD_CAP_DAY };
 export { verifyFbPostId, pageFeedHasStory, checkFeedForStory, newFeedSnapshot, ensureCoverage, sweepFeedNullKey, sweepHoldEscalatedKey, sweepRecover, checkKillSwitches };
 
 // ------------------------------------------------------------------
@@ -12416,6 +12981,12 @@ async function sweepRecover(env, date, jobs) {
       const floorMs = slotStartMs !== null ? feedFloorMs(slotStartMs) : null;
       const check = await verifySlotStory(env, date, page, slot, state,
         floorMs !== null ? snapshotFor(page, floorMs) : null, nowMs);
+      // W3-F07-TOKENFREE SHADOW: compute + log the v2 backstop
+      // verdict for this slot's story. Shadow only — the hook logs
+      // the verdict and (polls / terminal-verdict lock) records it
+      // in the BACKSTOP record; the sweep's decision below follows
+      // the old feed-check result, unchanged.
+      await backstopSweepEvaluate(env, { page, date, slot, state, nowMs });
       if (check.result === null) {
         // w56-F01: the feed check could not verify — hold the slot
         // (no downgrade, no re-fire). Treating an unverifiable check
@@ -16906,6 +17477,56 @@ export default {
       });
       const { snapshot, ...rest } = check;
       return Response.json({ ok: true, page, ...rest });
+    }
+
+    // --- GET /debug/backstop: read-only W3-F07-TOKENFREE probe ---
+    // Returns the shadow v2 verdict for one story (by storyHash, or
+    // by slot+date via the slot record's story_hash). No KV writes
+    // except the daily rate counter when the ledger is actually
+    // read; the evaluation itself never appends a poll (unlike the
+    // sweep hook) so probing cannot manufacture evidence. Same glue
+    // auth as /debug/feed-has-story. `page` is a glue name
+    // (news|sports|haya) or a Facebook page id.
+    if (request.method === "GET" && url.pathname === "/debug/backstop") {
+      const auth = glueAuth(request, env);
+      if (!auth.ok) return Response.json({ ok: false, error: auth.error }, { status: auth.status });
+      const pageParam = (url.searchParams.get("page") || "").toLowerCase();
+      let page = PAGES.includes(pageParam) ? pageParam : null;
+      if (!page && pageParam) {
+        for (const p of PAGES) {
+          const meta = CATEGORY_META[pageToCategory(p)];
+          if (env[meta.pageIdVar] && String(env[meta.pageIdVar]) === pageParam) { page = p; break; }
+        }
+      }
+      if (!page) return Response.json({ ok: false, error: "page must be news|sports|haya or a Facebook page id" }, { status: 400 });
+      const date = url.searchParams.get("date") || algiersDate(new Date());
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return Response.json({ ok: false, error: "date must be YYYY-MM-DD" }, { status: 400 });
+      let storyHash = url.searchParams.get("storyHash") || url.searchParams.get("hash") || "";
+      const slotParam = url.searchParams.get("slot") || "";
+      if (!storyHash && slotParam) {
+        const slotNum = parseInt(slotParam, 10);
+        if (Number.isInteger(slotNum) && slotNum >= 1) {
+          try {
+            const st = await readSlotStateStrict(env, page, date, slotNum);
+            if (st?.story_hash) storyHash = String(st.story_hash);
+          } catch { /* no slot record -> not_dispatched below */ }
+        }
+      }
+      if (!storyHash) return Response.json({ ok: false, error: "storyHash (or slot) is required" }, { status: 400 });
+      const keyHex = await backstopIdempotencyKey(storyHash, page, date).catch(() => null);
+      if (!keyHex) return Response.json({ ok: false, error: "idempotency key unavailable" }, { status: 502 });
+      const { record, error } = await readBackstopRecord(env, page, date, keyHex);
+      if (error) return Response.json({ ok: false, error: "backstop record read failed: " + error }, { status: 502 });
+      if (!record) {
+        return Response.json({ ok: true, page, date, story_id: storyHash, verdict: "not_dispatched", evidence_tier: null, reason: "not_dispatched", coverage_proven: false, channels_queried: 0, channels_healthy: 0, ledger_nodes_scanned: 0, mode: backstopMode(env) });
+      }
+      let ledger = null;
+      if (record.leg === "buffer") {
+        const channelId = record.channel_id || env["BUFFER_CHANNEL_ID_" + page.toUpperCase()];
+        ledger = await bufferLedgerRead(env, { channelIds: channelId ? [channelId] : undefined });
+      }
+      const v = await backstopEvaluate(record, ledger, Date.now());
+      return Response.json({ ok: true, page, date, story_id: storyHash, verdict: v.verdict, evidence_tier: v.evidence_tier, reason: v.reason, match_strategy: v.match_strategy, object_id: v.object_id, dwell_minutes: v.dwell_minutes, coverage_proven: ledger ? ledger.ok === true : false, channels_queried: ledger?.channelsQueried ?? 0, channels_healthy: ledger?.channelsHealthy ?? 0, ledger_nodes_scanned: ledger?.nodes?.length ?? 0, rate_budget: ledger?.rateBudget || null, worklist: v.worklist || null, mode: backstopMode(env), record });
     }
 
     // --- GET /sweep: retry + reconciliation pass (GLUE.md §3.1) ---

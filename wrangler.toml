@@ -193,7 +193,10 @@ VOHO_CHANNEL_ID_SPORTS = "cmwgp6afx0743lmau7nud1ns7"  # Voholabs channel for Kah
 # 3 Dec 2026 — the "38" above was stale); with the
 # BRIGHTBEAN_API_KEY secret set live the worker has 62 vars
 # (36 plain + 26 secret), 2 spare slots under the 64-var Free cap.
-# Total bindings live are 64 (62 vars + 1 AI + 1 KV).
+# W3-F07-TOKENFREE (4 Dec 2026) spent both spare slots on plain vars
+# (KAHWA_BACKSTOP_MODE + BUFFER_ORG_ID): the worker now has 64 vars
+# (38 plain + 26 secret), 0 spare slots — any future var needs a
+# freed slot first. Total bindings live are 66 (64 vars + 1 AI + 1 KV).
 BRIGHTBEAN_CHANNEL_ID = "3f3a9813-419c-4a4b-bec1-58de07284af4"
 BRIGHTBEAN_ENABLED = "true"
 WOOP_TEST_ENABLED = "true"
@@ -202,6 +205,17 @@ WOOPSOCIAL_ACCOUNT_ID_NEWS = "193290403296837632"
 BUFFER_CHANNEL_ID_SPORTS = "6b083dab8541f09ecbb01000"  # Buffer channel for Kahwa sports — revives the rank-1 scheduler leg for Sports (key "kahwa-worker-new" ends GlUA, expires 2027-12-03, set live 3 Dec 2026; all 3 channels verified live 2026-11-26; corrected — the first version pinned a wrong id that is not in this Buffer org); plain var, not a secret.
 BUFFER_CHANNEL_ID_NEWS = "6ae2134d2f1f5ed648fd6f66"  # Buffer channel for Kahwa news (pre-existing channel).
 BUFFER_CHANNEL_ID_HAYA = "6b083dab8541f09ecbb00ffe"  # Buffer channel for Haya tech (connected 2026-11-26).
+# W3-F07-TOKENFREE (4 Dec 2026): Buffer-ledger backstop, SHADOW only.
+# KAHWA_BACKSTOP_MODE = shadow | enforce — the flip to enforce is a
+# SEPARATE decision with 7 days of shadow data; the code behaves as
+# shadow even if this is set to enforce until the enforce actions
+# land. Plain var, not a secret.
+KAHWA_BACKSTOP_MODE = "shadow"
+# BUFFER_ORG_ID: Buffer organization id, verified live 4 Dec 2026
+# (channel.organizationId). The stale hardcoded org id
+# 6adf23d9fdbdc81be0f3a049 (gateway dead-config era) is WRONG —
+# posts() returns FORBIDDEN with it. Plain var, not a secret.
+BUFFER_ORG_ID = "6ae20e35308b90c0ffb63392"
 STATUS200_ENDPOINT = "https://status200uploads.com/api/v2/posts"
 AMPLI_ENDPOINT = "https://www.useampli.com/api/v1/posts"
 # Workers AI (rank 4): gpt-oss-120b "@cf/openai/gpt-oss-120b"
