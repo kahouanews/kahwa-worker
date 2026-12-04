@@ -28,7 +28,9 @@ function mkEnv(goalBody) {
     KV: kv,
     _store: store,
     GOAL: {
-      fetch: async () => ({ status: 200, json: async () => goalBody }),
+      // Layer 2 (2026-12-04): postItem() consults the goalbot gate first — answer /ping
+      // with the gate OPEN so this test exercises the /bulletin paths with Sports on.
+      fetch: async (url) => ({ status: 200, json: async () => (String(url).includes("/ping") ? { ok: true, enabled: true } : goalBody) }),
     },
   };
 }
