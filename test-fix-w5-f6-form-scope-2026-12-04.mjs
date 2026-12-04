@@ -253,9 +253,15 @@ const formLogs = (lines) => lines.map((l) => { try { return JSON.parse(l); } cat
   const wrong = await verifyFormClaim({}, { teamId: "ريال بيتيس", outcome: "wins", count: 2, window: 5, scope: "league_euro", clause: "حقق ريال بيتيس انتصارين في آخر خمس مباريات" }, PUB);
   check("UECL mismatch facts count the UECL tie (3W)", !wrong.ok && wrong.reason === "form_count_mismatch" && wrong.facts && wrong.facts.wins === 3 && wrong.facts.draws === 1, JSON.stringify(wrong));
   // League-only last 5 does not exist for Betis (4 domestic games):
-  // a league-scoped claim fails closed with an incomplete window.
+  // Phase 2 (trio unanimous): the window is IMPOSSIBLE as claimed —
+  // the claim comes back as form_window_impossible with the TRUE
+  // form over the 4 matches that exist (facts window = 4), and it is
+  // retry-eligible (one re-pick with the corrected facts), NOT
+  // result_unresolved.
   const leagueOnly = await verifyFormClaim({}, { teamId: "ريال بيتيس", outcome: "wins", count: 3, window: 5, scope: "league_only", clause: "حقق ريال بيتيس ثلاثة انتصارات في آخر خمس مباريات في الدوري" }, PUB);
-  check("UECL league_only last 5 incomplete -> result_unresolved", !leagueOnly.ok && leagueOnly.reason === "result_unresolved", JSON.stringify(leagueOnly));
+  check("UECL league_only last 5 incomplete -> form_window_impossible", !leagueOnly.ok && leagueOnly.reason === "form_window_impossible", JSON.stringify(leagueOnly));
+  check("UECL impossible facts carry the true form over 4 matches", leagueOnly.facts && leagueOnly.facts.window === 4 && leagueOnly.facts.wins === 2 && leagueOnly.facts.draws === 1 && leagueOnly.facts.losses === 1, JSON.stringify(leagueOnly.facts));
+  check("UECL impossible is retry-eligible", resultRetryEligible(leagueOnly) === true, JSON.stringify(leagueOnly));
 }
 
 globalThis.fetch = realFetch;

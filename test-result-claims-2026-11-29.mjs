@@ -305,12 +305,18 @@ const N1_B = "انضم المهاجم النرويجي يورغن ستراند �
 // so a GENERIC claim with an impossible window still strips
 // (form_window_partial); only a SCOPED claim fails closed with
 // result_unresolved when its window does not exist.
+// W5-F6 Phase 2 (trio unanimous): a SCOPED claim whose window is
+// impossible as claimed comes back as form_window_impossible with
+// the TRUE form over the matches that exist (facts window = the
+// available count), and it is retry-eligible — one re-pick with the
+// corrected facts.
 {
   resetCfg();
   const r = await gate("أزمات مانشستر سيتي", "حقق مانشستر سيتي خمسة انتصارات في آخر 20 مباراة.");
   check("GPT6.2-6 generic window 20 > 16 FT matches strips (scope gate first)", r.ok === false && r.reason === "form_window_partial", JSON.stringify(r));
   const s = await gate("أزمات مانشستر سيتي", "حقق مانشستر سيتي خمسة انتصارات في آخر 20 مباراة في الدوري.");
-  check("GPT6.2-6 league-scoped window 20 > 11 PL matches -> result_unresolved", s.ok === false && s.reason === "result_unresolved", JSON.stringify(s));
+  check("GPT6.2-6 league-scoped window 20 > 11 PL matches -> form_window_impossible", s.ok === false && s.reason === "form_window_impossible", JSON.stringify(s));
+  check("GPT6.2-6 impossible facts carry the true form over 11 matches", s.facts && s.facts.window === 11 && s.facts.wins === 7 && s.facts.draws === 1 && s.facts.losses === 3, JSON.stringify(s.facts));
 }
 
 // ---------- 16. postponed / live fixture (GPT-6.2 7) ----------
