@@ -159,11 +159,17 @@ VOHO_TEST_ENABLED = "true"
 # dry-run probe L9604, leg check L10206 — all `|| "false"`), so the
 # Shapeless leg stays test-first-off exactly as before. Re-adding
 # the flag needs a binding freed first.
-# SHAPELESS_CONN_* (RV-030, 3 Dec 2026): Shapeless scheduler-leg connection IDs per page (public UUIDs, not secrets).
-# Wired via env vars (SHAPELESS_CONN_BY_PAGE fallback in worker.js) — the live values match these exactly.
-SHAPELESS_CONN_NEWS = "c27c9864-3383-4e89-8ee1-0d964eb0660f"
-SHAPELESS_CONN_SPORTS = "156f60a5-0199-483a-9dba-3d399b14c51d"
-SHAPELESS_CONN_HAYA = "be80bab3-0559-450e-aa4f-15f5006e9bbf"
+# SHAPELESS_CONN_* REMOVED 5 Dec 2026 (D2 per-page enforce, Momo's order
+# "كل واحدة مفتاح"): freed 3 var slots at the 64-var Workers Free ceiling
+# for KAHWA_BACKSTOP_MODE_NEWS/SPORTS/HAYA (below). Behaviour-neutral:
+# live values were byte-identical to the code fallback
+# (SHAPELESS_CONN_BY_PAGE in worker.js), so shapelessConnFor returns
+# the same IDs and only the log-only shapeless_conn_fallback line
+# fires. Do NOT re-add without freeing a slot.
+# (Previous values, for the record only — live in code, not here:
+#  NEWS c27c9864-3383-4e89-8ee1-0d964eb0660f,
+#  SPORTS 156f60a5-0199-483a-9dba-3d399b14c51d,
+#  HAYA be80bab3-0559-450e-aa4f-15f5006e9bbf.)
 # VOHO_API_BASE is the real base URL recorded by the live test
 # 2026-11-11. Channel IDs
 # are vars (public IDs, not secrets) — only Haya has one so far. Buffer channel
@@ -211,6 +217,20 @@ BUFFER_CHANNEL_ID_HAYA = "6b083dab8541f09ecbb00ffe"  # Buffer channel for Haya t
 # shadow even if this is set to enforce until the enforce actions
 # land. Plain var, not a secret.
 KAHWA_BACKSTOP_MODE = "shadow"
+# D2 — per-page enforce switches (5 Dec 2026, Momo's order
+# "كل واحدة مفتاح"): each page gets its own mode var. The per-page
+# var ALWAYS wins over the global KAHWA_BACKSTOP_MODE above; a page
+# with no per-page var falls back to the global; both absent = shadow.
+# A present-but-unrecognised value FAILS CLOSED: the sweep refuses to
+# evaluate for that page (backstop_mode_unknown_fail_closed) — a typo
+# never silently resolves to a less-strict mode. "enforce" still
+# behaves as shadow until the enforce actions land (same as global).
+# Live value at rollout: "shadow" for all three (safe default = today).
+# Slots freed for these 3 vars: SHAPELESS_CONN_NEWS/SPORTS/HAYA
+# (removed above; live values were byte-identical to the code fallback).
+KAHWA_BACKSTOP_MODE_NEWS = "shadow"
+KAHWA_BACKSTOP_MODE_SPORTS = "shadow"
+KAHWA_BACKSTOP_MODE_HAYA = "shadow"
 # BUFFER_ORG_ID: Buffer organization id, verified live 4 Dec 2026
 # (channel.organizationId). The stale hardcoded org id
 # 6adf23d9fdbdc81be0f3a049 (gateway dead-config era) is WRONG —
