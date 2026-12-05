@@ -18266,6 +18266,17 @@ export default {
       const p = parseSlotParams(url);
       if (!p.ok) return Response.json({ ok: false, error: p.error }, { status: 400 });
       const nowMs = Date.now();
+      // O-NEW2: per-page post-enabled signal for the CircleCI slot gate
+      // (the haya gate reads it as `post_enabled` on this same response,
+      // atomic with the slot read). Defaults are runSlot steps 3b/3c/3d's
+      // (haya false / news true / sports false) — computed here, NOT via
+      // backstopPageStopped(), whose missing-var semantics (missing =
+      // enabled for every page) disagree with step 3b for haya/sports.
+      // Env vars are read at request time, so the value is immune to
+      // the KV eventual-consistency window.
+      const postEnabled = p.page === "haya" ? (env.HAYA_POST_ENABLED || "false") === "true"
+        : p.page === "news" ? (env.NEWS_POST_ENABLED || "true") === "true"
+        : (env.SPORTS_POST_ENABLED || "false") === "true";
       const key = slotKey(p.page, p.date, p.slot);
       let state = null;
       if (env && env[SLOT_DO_BINDING]) {
@@ -18284,8 +18295,8 @@ export default {
           return Response.json({ ok: false, error: "slot-state KV read failed" }, { status: 503 });
         }
       }
-      if (!state) return Response.json({ slot: p.slot, date: p.date, page: p.page, status: "missing", leg: null, post_id: null, story_hash: null, phase: null, owner_token: null, lease_expires_at_ms: null, now_ms: nowMs, updated_utc: null });
-      return Response.json({ slot: p.slot, date: p.date, page: p.page, status: state.status, leg: state.leg || null, post_id: state.post_id || null, story_hash: state.story_hash || null, phase: state.phase || null, owner_token: state.owner_token || null, lease_expires_at_ms: slotLeaseExpiresAtMs(state), now_ms: nowMs, updated_utc: state.updated_utc || null });
+      if (!state) return Response.json({ slot: p.slot, date: p.date, page: p.page, status: "missing", leg: null, post_id: null, story_hash: null, phase: null, owner_token: null, lease_expires_at_ms: null, now_ms: nowMs, updated_utc: null, post_enabled: postEnabled });
+      return Response.json({ slot: p.slot, date: p.date, page: p.page, status: state.status, leg: state.leg || null, post_id: state.post_id || null, story_hash: state.story_hash || null, phase: state.phase || null, owner_token: state.owner_token || null, lease_expires_at_ms: slotLeaseExpiresAtMs(state), now_ms: nowMs, updated_utc: state.updated_utc || null, post_enabled: postEnabled });
     }
 
     // --- GET /debug/feed-has-story: read-only W3-F07 probe ---
