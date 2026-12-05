@@ -96,6 +96,36 @@ const CIRCLECI_SLOT_COUNT = 8;      // slots 1-8: CircleCI full posts
 // slot -> start hour (UTC). Even 4 h spacing, inside the day window.
 const WORKER_EXTRA_SLOT_HOUR = { 9: 8, 10: 12, 11: 16, 12: 20 };
 const CLAIM_STALE_MS = 15 * 60 * 1000; // a claim older than this = crashed leg
+// P7-14 (5 Dec 2026): the Worker side of the slot-gate contract
+// (docs/slot-gate-worker-contract.md, kahwa-news-publisher PR #1973).
+// Slot claims are owned by ONE SQLite-backed Durable Object per slot
+// key (SlotClaimDO, idFromName(slotKey)) — its single-threaded
+// execution IS the compare-and-swap: concurrent claim attempts for
+// the same slot are serialized inside the DO, so exactly one wins.
+// KV (KAHWA_STATE) stays the READ surface for the bulk readers
+// (runSlot step 3, sweep, /health); the DO writes every claim /
+// renew / release through to KV, and the Worker re-writes on the
+// /mark-done and /slot-renew paths when the DO reports its own
+// write-through failed. Lease values are the contract's, not the
+// legacy 15-minute rule: a fresh claim holds a 20-minute lease at
+// the gate, renewed exactly once at publish-step start to now+55
+// min. Publishing / published phases are never auto-taken over; a
+// terminal marker (published) is permanent. Records WITHOUT lease
+// fields (legacy, or written while the DO binding is absent) fall
+// back to the old CLAIM_STALE_MS rule — fail-closed direction: a
+// fresh-looking legacy claim still blocks, a stale one still
+// releases. The DO binding is NOT an env var (no var slot consumed:
+// the Worker is at the 64-var Free ceiling); it is a durable_objects
+// binding (wrangler.toml). When the binding is absent (pre-deploy,
+// or a deploy that dropped it) the glue endpoints run the legacy
+// KV-only path and log slot_do_absent — the DO path activates the
+// moment the binding exists. A present-but-erroring DO fails CLOSED
+// (503), never silent KV-only.
+const SLOT_LEASE_INITIAL_MS = 20 * 60 * 1000; // gate claim: 20 min (ttl_s=1200)
+const SLOT_LEASE_RENEWED_MS = 55 * 60 * 1000; // publish-step renewal: now+55 min (ttl_s=3300)
+const SLOT_DO_BINDING = "SLOT_CLAIM_DO"; // env binding name (wrangler.toml)
+const SLOT_DO_TTL_MIN_S = 60; // claim/renew ttl_s clamp floor
+const SLOT_DO_TTL_MAX_S = 7200; // claim/renew ttl_s clamp ceiling
 // Pages (GLUE.md §1.2 page names). "haya" is the GLUE name for the
 // Haya Tech page; internally the Worker uses "tech" for its feeds
 // and Facebook bindings (see pageToCategory()).
@@ -310,6 +340,35 @@ const sweepFeedNullKey = (page, date, slot) => `sweep_feed_nulls:${page}:${date}
 const sweepHoldEscalatedKey = (date, slot) => `sweep_hold_escalated:${date}:${slot}`;
 
 const slotKey = (page, date, slot) => `slot:${page}:${date}:${slot}`;
+
+// P7-14 lease helpers: ONE rule for every reader of a slot record.
+// A record is "lease-live" when it is a claim whose lease has not
+// expired on the Worker clock. Phase "publishing" is live however
+// old its lease — a publish in flight may have partially posted, so
+// it is never auto-taken over (contract §Model). Phase "published"
+// is terminal; it never appears here (status "done"), but a claimed
+// record carrying it is live too. Records WITHOUT lease fields fall
+// back to CLAIM_STALE_MS on updated_utc (the legacy rule) — the DO
+// writes lease fields on every claim it owns, so a missing lease
+// means legacy or a write-through failure, never a live DO lease.
+function slotClaimIsLive(record, nowMs = Date.now()) {
+  if (!record || record.status !== "claimed") return false;
+  if (record.phase === "publishing" || record.phase === "published") return true;
+  if (typeof record.lease_expires_at_ms === "number") return record.lease_expires_at_ms > nowMs;
+  return nowMs - (record.updated_utc || 0) < CLAIM_STALE_MS; // legacy fallback
+}
+function slotClaimIsStale(record, nowMs = Date.now()) {
+  if (!record || record.status !== "claimed") return false;
+  return !slotClaimIsLive(record, nowMs);
+}
+// P7-14: the lease a record carries, in ms epoch, or null when it
+// carries none (legacy record, or a terminal record that never had
+// one). Readers that need "how long is this claim still held" use
+// this, never updated_utc arithmetic on the runner clock.
+function slotLeaseExpiresAtMs(record) {
+  if (!record || typeof record.lease_expires_at_ms !== "number") return null;
+  return record.lease_expires_at_ms;
+}
 const seenKey = (date) => `kahwa:seen:${date}`;
 
 // MATCH-DEDUP REGISTRY (2026-11-23, duplicate-posts radical fix):
@@ -12234,7 +12293,13 @@ async function postPickedItem(env, page, date, picked, seen, recordKey, base, at
   // Live: claim BEFORE posting (so a concurrent leg sees it),
   // then post, then mark done + record the story as seen.
   // If the claim write fails, FAIL CLOSED: post nothing.
-  const claim = { page, status: "claimed", leg: "worker", story_hash: picked.hash, story_title: picked.title, attempts: attempt, updated_utc: now };
+  // P7-14: the Worker's own claim carries the contract's lease
+  // fields (phase / owner / lease now+20 min) so every reader —
+  // runSlot, sweep, /health, /slot-state via DO adoption — sees one
+  // uniform record shape. It is written straight to KV (not via the
+  // DO): the DO adopts it on first touch if the gate ever claims
+  // the same slot.
+  const claim = { page, status: "claimed", phase: "claimed", owner_token: "worker", lease_expires_at_ms: now + SLOT_LEASE_INITIAL_MS, leg: "worker", story_hash: picked.hash, story_title: picked.title, attempts: attempt, updated_utc: now };
   // R1: burst keys skip the claim (nothing reads it); slot:/brk: keys
   // keep claim-before-post with fail-closed on write failure.
   if (!isBurstRecord) {
@@ -12745,8 +12810,13 @@ async function runSlot(env, page, slot, attempt, dateOverride) {
   // A "dry-run-done" record blocks only while publishing is OFF.
   // Once publishing is on, a slot that was only dry-run may still post.
   if (slotState?.status === "dry-run-done" && !live) { log("slot_skip", { ...base, reason: "dry-run-done, publishing off" }); return { ok: true, reason: "dry-run-done" }; }
-  if (slotState?.status === "claimed" && now - (slotState.updated_utc || 0) < CLAIM_STALE_MS) {
-    log("slot_skip", { ...base, reason: "fresh claim by " + (slotState.leg || "?") });
+  // P7-14: the lease rule, not the 15-min rule. A claim whose lease
+  // is still live on the Worker clock (or whose phase is publishing)
+  // is mid-flight; an expired lease is not — the slot may proceed.
+  // Legacy records without lease fields fall back to CLAIM_STALE_MS
+  // inside slotClaimIsLive.
+  if (slotState?.status === "claimed" && slotClaimIsLive(slotState, now)) {
+    log("slot_skip", { ...base, reason: "fresh claim by " + (slotState.leg || "?") + (slotState.phase === "publishing" ? " (publishing)" : "") });
     return { ok: true, reason: "claimed by other leg" };
   }
   if (slotState?.status === "failed" && (slotState.attempts || 0) >= 2) {
@@ -17401,6 +17471,351 @@ async function runBreaking(env, opts = {}) {
   return res;
 }
 
+// =====================================================================
+// P7-14 SlotClaimDO — the atomic slot-claim store (Option A).
+//
+// One instance per slot key (idFromName(slotKey)), one row in its own
+// SQLite database. The instance is single-threaded, so the claim
+// compare-and-swap is a single UPSERT statement: two concurrent
+// claimants for the same slot serialize inside the DO and exactly
+// one wins. The class is deliberately a PLAIN class (no
+// `extends DurableObject`, no `cloudflare:workers` import): the
+// pre-DurableObject-base-class form is still the runtime's
+// instantiation contract (`new Klass(ctx, env)` + `.fetch(request)`),
+// and importing "cloudflare:workers" would make worker.js
+// unimportable under plain node — every test in this repo imports
+// worker.js directly. Wrangler deploy is the verification point for
+// the class form (a rejected class fails the deploy loudly; deploy
+// is a separate, owner-approved step).
+//
+// Contract (docs/slot-gate-worker-contract.md, kahwa-news-publisher
+// PR #1973): phases claimed -> publishing -> published (+ released /
+// failed after the report step). Publishing / published are NEVER
+// auto-taken over, however old; the terminal marker (published) is
+// permanent. A stale claimed record may be taken over only when its
+// lease has expired ON THE WORKER (here: DO) CLOCK — never on a
+// runner clock. Owner token: <pipeline_id>:<workflow_id>:<16 hex>
+// (generated by the gate). Every mutating call is a compare-and-set
+// on it.
+//
+// Endpoints (internal only — reachable solely through the
+// SLOT_CLAIM_DO binding; the DO has no public route):
+//   POST /claim   { key, owner_token, ttl_s, record } -> claim verdict
+//   POST /renew   { key, owner_token, ttl_s } -> renewal verdict
+//   POST /release { key, owner_token, status } -> release verdict
+//   POST /sync    { key, record } -> unconditional upsert (the Worker
+//                   already authorized it: glue auth + mark-done
+//                   guards + owner check — the DO trusts the Worker)
+//   POST /state   { key } -> the stored record, adopting the KV
+//                   record on first touch when the DO has no row
+//
+// KV write-through: after every successful mutation the DO writes
+// the full record to env.KAHWA_STATE under the same key (the read
+// surface for runSlot / sweep / /health / /slot-check). A failed
+// write-through never fails the mutation — it is reported as
+// kv_write:false and the Worker re-writes (the Worker is the second
+// writer; both write identical bytes).
+// =====================================================================
+export class SlotClaimDO {
+  constructor(ctx, env) {
+    this.ctx = ctx;
+    this.env = env;
+    // Create the schema before serving any request. In the runtime
+    // blockConcurrencyWhile holds all other events until it finishes;
+    // under node the mock runs the (await-free) callback synchronously.
+    this.ctx.blockConcurrencyWhile(() => {
+      this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS slot_claims (
+        key TEXT PRIMARY KEY,
+        status TEXT NOT NULL,
+        phase TEXT NOT NULL,
+        owner_token TEXT,
+        lease_expires_at_ms INTEGER NOT NULL,
+        updated_utc INTEGER NOT NULL,
+        data TEXT NOT NULL
+      )`);
+    });
+  }
+
+  // -- SQL helpers (cursor surface kept minimal: toArray() only) --
+  _row(key) {
+    const rows = this.ctx.storage.sql.exec(
+      "SELECT key, status, phase, owner_token, lease_expires_at_ms, updated_utc, data FROM slot_claims WHERE key = ?",
+      key,
+    ).toArray();
+    return rows.length ? rows[0] : null;
+  }
+  _insertRow(key, record) {
+    this.ctx.storage.sql.exec(
+      "INSERT INTO slot_claims (key, status, phase, owner_token, lease_expires_at_ms, updated_utc, data) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      key, record.status, record.phase || null, record.owner_token || null,
+      record.lease_expires_at_ms ?? 0, record.updated_utc ?? Date.now(),
+      JSON.stringify(record),
+    );
+  }
+  _recordFromRow(row) {
+    if (!row) return null;
+    try { return JSON.parse(row.data); } catch { return null; }
+  }
+  async _kvWriteThrough(key, record) {
+    if (!this.env || !this.env.KAHWA_STATE) return false;
+    try {
+      await this.env.KAHWA_STATE.put(key, JSON.stringify(record), { expirationTtl: KV_TTL_SLOT_S });
+      return true;
+    } catch { return false; }
+  }
+  async _kvAdopt(key) {
+    // Legacy-record adoption on first touch: a slot the Worker
+    // claimed straight into KV (pre-DO, or while the binding was
+    // absent) must not be invisible to the DO — seed the table from
+    // it so the next claim sees the live lease instead of granting a
+    // second owner. A KV read failure throws: adoption is
+    // fail-closed (the caller answers 503, the gate holds).
+    if (!this.env || !this.env.KAHWA_STATE) return null;
+    const kvRecord = await this.env.KAHWA_STATE.get(key, "json");
+    if (!kvRecord || typeof kvRecord !== "object" || !kvRecord.status) return null;
+    const record = {
+      ...kvRecord,
+      phase: kvRecord.phase || (kvRecord.status === "done" ? "published" : kvRecord.status === "failed" ? "failed" : kvRecord.status === "dry-run-done" ? "released" : "claimed"),
+      owner_token: kvRecord.owner_token || null,
+      // A legacy record carries no lease: materialize one from its
+      // updated_utc + the legacy 15-minute rule, so the lease verdict
+      // on the adopted record is IDENTICAL to the fallback verdict
+      // on the KV record (a 5-minute-old legacy claim stays live, a
+      // 20-minute-old one is takeable). Never 0: a 0 lease reads as
+      // "expired since epoch" and would wrongly free a live claim.
+      lease_expires_at_ms: typeof kvRecord.lease_expires_at_ms === "number" ? kvRecord.lease_expires_at_ms : (kvRecord.updated_utc || 0) + CLAIM_STALE_MS,
+      updated_utc: kvRecord.updated_utc || Date.now(),
+    };
+    this._insertRow(key, record);
+    return record;
+  }
+  async _rowOrAdopt(key) {
+    const row = this._row(key);
+    if (row) return { row, record: this._recordFromRow(row) };
+    const adopted = await this._kvAdopt(key);
+    if (!adopted) return { row: null, record: null };
+    return { row: this._row(key), record: adopted };
+  }
+
+  async fetch(request) {
+    const url = new URL(request.url);
+    const body = await request.json().catch(() => null);
+    if (!body || typeof body !== "object") {
+      return Response.json({ ok: false, error: "invalid JSON body" }, { status: 400 });
+    }
+    const key = typeof body.key === "string" ? body.key : "";
+    if (!key) return Response.json({ ok: false, error: "key is required" }, { status: 400 });
+    try {
+      if (url.pathname === "/claim") return Response.json(await this._claim(key, body));
+      if (url.pathname === "/renew") return Response.json(await this._renew(key, body));
+      if (url.pathname === "/release") return Response.json(await this._release(key, body));
+      if (url.pathname === "/sync") return Response.json(await this._sync(key, body));
+      if (url.pathname === "/state") return Response.json(await this._state(key));
+      return Response.json({ ok: false, error: "unknown DO route" }, { status: 404 });
+    } catch (e) {
+      // Adoption KV failure (fail-closed) or a storage error: the
+      // Worker answers 503 and the gate holds. Never a partial verdict.
+      return Response.json({ ok: false, error: "slot-claim DO failed: " + String(e?.message || e).slice(0, 120) }, { status: 503 });
+    }
+  }
+
+  _ttlMs(body, fallbackMs) {
+    const ttlS = Number(body.ttl_s);
+    if (!Number.isFinite(ttlS)) return fallbackMs;
+    const clamped = Math.max(SLOT_DO_TTL_MIN_S, Math.min(SLOT_DO_TTL_MAX_S, Math.trunc(ttlS)));
+    return clamped * 1000;
+  }
+
+  async _claim(key, body) {
+    const now = Date.now();
+    const owner = typeof body.owner_token === "string" && body.owner_token ? body.owner_token : null;
+    const ttlMs = this._ttlMs(body, SLOT_LEASE_INITIAL_MS);
+    const { record: existing } = await this._rowOrAdopt(key);
+    // Same owner re-claims (lost-response retry): same lease
+    // semantics, no new owner — refresh the lease, keep the owner.
+    // Only while the phase is still "claimed": a re-claim on a
+    // "publishing" record must NOT regress the phase back to claimed
+    // (that would re-open the already-consumed renewal) — it falls
+    // through to held_by_other below and the gate aborts ambiguous.
+    if (existing && existing.status === "claimed" && existing.phase === "claimed" && owner && existing.owner_token && existing.owner_token === owner) {
+      const record = { ...existing, status: "claimed", phase: "claimed", lease_expires_at_ms: now + ttlMs, updated_utc: now };
+      this.ctx.storage.sql.exec(
+        "UPDATE slot_claims SET status = 'claimed', phase = 'claimed', lease_expires_at_ms = ?, updated_utc = ?, data = ? WHERE key = ?",
+        record.lease_expires_at_ms, record.updated_utc, JSON.stringify(record), key,
+      );
+      const kvWrite = await this._kvWriteThrough(key, record);
+      return { ok: true, state: "already_yours", phase: "claimed", lease_expires_at_ms: record.lease_expires_at_ms, now_ms: now, superseded_owner: null, record, kv_write: kvWrite };
+    }
+    // A live claim held by someone else, a publishing claim (never
+    // taken over, however old), or a terminal published claim: the
+    // gate skips green / aborts on the phase, it never steals here.
+    if (existing && existing.status === "claimed" && (existing.phase === "publishing" || existing.phase === "published" || slotClaimIsLive(existing, now))) {
+      return { ok: true, state: "held_by_other", phase: existing.phase || "claimed", lease_expires_at_ms: slotLeaseExpiresAtMs(existing), now_ms: now, superseded_owner: null, record: existing, kv_write: null };
+    }
+    if (existing && (existing.status === "done" || existing.phase === "published")) {
+      return { ok: true, state: "held_by_other", phase: "published", lease_expires_at_ms: slotLeaseExpiresAtMs(existing), now_ms: now, superseded_owner: null, record: existing, kv_write: null };
+    }
+    // The atomic CAS: one UPSERT. It succeeds over no row, over a
+    // failed / released / dry-run-done row, or over a stale claimed
+    // lease — and over NOTHING else. A concurrent claimant loses
+    // here: the single-threaded DO runs this statement while the
+    // other claimant waits, and the loser's WHERE finds a live
+    // lease. The previous owner is captured for superseded_owner
+    // (the gate logs it as ::warning STALE_CLAIM_TAKEOVER).
+    const prevOwner = existing && existing.status === "claimed" ? (existing.owner_token || null) : null;
+    const incoming = { ...(body.record && typeof body.record === "object" ? body.record : {}), page: body.record?.page || existing?.page || null, status: "claimed", phase: "claimed", owner_token: owner, lease_expires_at_ms: now + ttlMs, updated_utc: now };
+    const rows = this.ctx.storage.sql.exec(
+      `INSERT INTO slot_claims (key, status, phase, owner_token, lease_expires_at_ms, updated_utc, data)
+       VALUES (?, 'claimed', 'claimed', ?, ?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET
+         status = 'claimed', phase = 'claimed', owner_token = excluded.owner_token,
+         lease_expires_at_ms = excluded.lease_expires_at_ms,
+         updated_utc = excluded.updated_utc, data = excluded.data
+       WHERE slot_claims.status IN ('failed', 'released', 'dry-run-done')
+          OR (slot_claims.status = 'claimed' AND slot_claims.phase <> 'publishing'
+              AND slot_claims.lease_expires_at_ms <= ?)
+       RETURNING key, status, phase, owner_token, lease_expires_at_ms, updated_utc, data`,
+      key, owner, incoming.lease_expires_at_ms, incoming.updated_utc, JSON.stringify(incoming), now,
+    ).toArray();
+    if (!rows.length) {
+      // Unreachable through the pre-checks above unless a concurrent
+      // claimant won between them (impossible: single-threaded) or
+      // the row changed shape — re-read and report held, never steal.
+      const current = this._recordFromRow(this._row(key));
+      return { ok: true, state: "held_by_other", phase: current?.phase || "claimed", lease_expires_at_ms: slotLeaseExpiresAtMs(current), now_ms: now, superseded_owner: null, record: current, kv_write: null };
+    }
+    const record = this._recordFromRow(rows[0]);
+    const kvWrite = await this._kvWriteThrough(key, record);
+    return { ok: true, state: "acquired", phase: "claimed", lease_expires_at_ms: record.lease_expires_at_ms, now_ms: now, superseded_owner: prevOwner, record, kv_write: kvWrite };
+  }
+
+  async _renew(key, body) {
+    const now = Date.now();
+    const owner = typeof body.owner_token === "string" ? body.owner_token : "";
+    const ttlMs = this._ttlMs(body, SLOT_LEASE_RENEWED_MS);
+    const { record: existing } = await this._rowOrAdopt(key);
+    const base = { ok: true, reason: null, owner_token: owner, phase: existing?.phase || null, lease_expires_at_ms: slotLeaseExpiresAtMs(existing), now_ms: now, record: existing || null, kv_write: null };
+    if (!existing) return { ...base, state: "expired", phase: null, lease_expires_at_ms: null };
+    if (existing.owner_token && existing.owner_token !== owner) return { ...base, state: "lost" };
+    if (!existing.owner_token && owner !== "") return { ...base, state: "lost" };
+    // A claim with no owner (legacy token-less claim adopted from KV)
+    // can only be renewed by a caller that also sends no owner — the
+    // gate always sends one; an empty owner here is a caller bug.
+    if (!owner) return { ...base, state: "lost" };
+    if (existing.status === "done" || existing.phase === "published") return { ...base, state: "lost" };
+    if (existing.status !== "claimed") return { ...base, state: "expired" };
+    if (existing.phase === "publishing") return { ...base, state: "refused", reason: "already-renewed" };
+    if (!slotClaimIsLive(existing, now)) return { ...base, state: "expired" };
+    // Fencing read-verify passed: this caller still owns a live
+    // claim. Renew exactly once: claimed -> publishing, lease now+55.
+    const record = { ...existing, status: "claimed", phase: "publishing", lease_expires_at_ms: now + ttlMs, updated_utc: now };
+    this.ctx.storage.sql.exec(
+      "UPDATE slot_claims SET status = 'claimed', phase = 'publishing', lease_expires_at_ms = ?, updated_utc = ?, data = ? WHERE key = ?",
+      record.lease_expires_at_ms, record.updated_utc, JSON.stringify(record), key,
+    );
+    const kvWrite = await this._kvWriteThrough(key, record);
+    return { ok: true, state: "renewed", reason: null, owner_token: owner, phase: "publishing", lease_expires_at_ms: record.lease_expires_at_ms, now_ms: now, record, kv_write: kvWrite };
+  }
+
+  async _release(key, body) {
+    const now = Date.now();
+    const owner = typeof body.owner_token === "string" ? body.owner_token : "";
+    const status = body.status === "failed" ? "failed" : "released";
+    const { record: existing } = await this._rowOrAdopt(key);
+    if (!existing) return { ok: true, state: "not_found", phase: null, lease_expires_at_ms: null, now_ms: now, record: null, kv_write: null };
+    if (existing.owner_token && owner && existing.owner_token !== owner) {
+      return { ok: true, state: "not_owner", phase: existing.phase || null, lease_expires_at_ms: slotLeaseExpiresAtMs(existing), now_ms: now, record: existing, kv_write: null };
+    }
+    const phase = status === "failed" ? "failed" : "released";
+    const record = { ...existing, status, phase, lease_expires_at_ms: existing.lease_expires_at_ms ?? null, updated_utc: now };
+    this.ctx.storage.sql.exec(
+      "UPDATE slot_claims SET status = ?, phase = ?, updated_utc = ?, data = ? WHERE key = ?",
+      status, phase, record.updated_utc, JSON.stringify(record), key,
+    );
+    const kvWrite = await this._kvWriteThrough(key, record);
+    return { ok: true, state: status, phase, lease_expires_at_ms: record.lease_expires_at_ms, now_ms: now, record, kv_write: kvWrite };
+  }
+
+  async _sync(key, body) {
+    // Unconditional upsert: the Worker authorized this record
+    // already (glue auth + mark-done guards + owner check). Used for
+    // the terminal report step (done / dry-run-done / failed) so the
+    // DO never holds a stale "claimed" row after the Worker recorded
+    // the outcome in KV.
+    const now = Date.now();
+    const incoming = body.record && typeof body.record === "object" ? body.record : null;
+    if (!incoming || !incoming.status) return { ok: false, error: "record.status is required" };
+    const record = { ...incoming, updated_utc: incoming.updated_utc ?? now };
+    const existing = this._row(key);
+    if (existing) {
+      this.ctx.storage.sql.exec(
+        "UPDATE slot_claims SET status = ?, phase = ?, owner_token = ?, lease_expires_at_ms = ?, updated_utc = ?, data = ? WHERE key = ?",
+        record.status, record.phase || null, record.owner_token || null,
+        record.lease_expires_at_ms ?? 0, record.updated_utc, JSON.stringify(record), key,
+      );
+    } else {
+      this._insertRow(key, record);
+    }
+    const kvWrite = await this._kvWriteThrough(key, record);
+    return { ok: true, state: "synced", phase: record.phase || null, lease_expires_at_ms: slotLeaseExpiresAtMs(record), now_ms: now, record, kv_write: kvWrite };
+  }
+
+  async _state(key) {
+    const { record } = await this._rowOrAdopt(key);
+    return { ok: true, found: !!record, record: record || null, now_ms: Date.now() };
+  }
+}
+
+// P7-14: call the SlotClaimDO for one slot key. Returns
+// { ok:true, json } on a DO answer, or { ok:false, error } when the
+// binding is absent (do_unavailable — the caller runs the legacy
+// KV-only path) or the DO call itself failed (do_fetch_failed /
+// do_bad_response — the caller fails CLOSED with 503). The DO is
+// addressed by idFromName(slotKey): one instance per slot, worldwide.
+async function callSlotDo(env, key, path, body) {
+  const binding = env ? env[SLOT_DO_BINDING] : null;
+  if (!binding) return { ok: false, error: "do_unavailable" };
+  let stub;
+  try {
+    stub = binding.get(binding.idFromName(key));
+  } catch (e) {
+    return { ok: false, error: "do_stub_failed", detail: String(e?.message || e).slice(0, 120) };
+  }
+  let res;
+  try {
+    res = await stub.fetch(new Request(`https://slot-claim-do.internal${path}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ key, ...body }),
+    }));
+  } catch (e) {
+    return { ok: false, error: "do_fetch_failed", detail: String(e?.message || e).slice(0, 120) };
+  }
+  const json = await res.json().catch(() => null);
+  if (!res.ok || !json || typeof json !== "object" || json.ok === false) {
+    return { ok: false, error: "do_bad_response", status: res.status, detail: json?.error ? String(json.error).slice(0, 120) : null };
+  }
+  return { ok: true, status: res.status, json };
+}
+// P7-14: the owner a token-less claim is recorded under. The gate
+// generates a real owner_token (<pipeline_id>:<workflow_id>:<16 hex>);
+// the legacy caller (current run_haya.py) sends none, so the owner
+// defaults to the leg + pipeline id — two different pipelines never
+// share an owner, and a re-claim by the same pipeline is still
+// already_yours. A claim with neither token nor pipeline id is owned
+// by the bare leg.
+function slotDefaultOwner(body) {
+  const leg = typeof body.leg === "string" && body.leg ? body.leg : "circleci";
+  const pipeline = typeof body.pipeline_id === "string" && body.pipeline_id ? body.pipeline_id : "";
+  return pipeline ? `${leg}:${pipeline}` : leg;
+}
+// P7-14: clamp a caller-supplied ttl_s to the sane range (seconds).
+function slotClaimTtlS(body, fallbackS) {
+  const ttlS = Number(body.ttl_s);
+  if (!Number.isFinite(ttlS)) return fallbackS;
+  return Math.max(SLOT_DO_TTL_MIN_S, Math.min(SLOT_DO_TTL_MAX_S, Math.trunc(ttlS)));
+}
+
 export default {
   async scheduled(controller, env, ctx) {
     const t = new Date(controller.scheduledTime);
@@ -17504,8 +17919,11 @@ export default {
       const expected = entries.map(({ slot }) => now > slotStartUtcMs(date, slot) + 30 * 60 * 1000);
       const done = states.map((s) => s?.status === "done" || s?.status === "dry-run-done");
       const todayDone = done.filter(Boolean).length;
+      // P7-14: only a LIVE claim excuses a missed slot — a claim
+      // whose lease expired (or a publishing claim, which is live by
+      // definition) is judged by slotClaimIsLive, not by status alone.
       const missedSlots = entries
-        .filter((_, i) => expected[i] && !done[i] && states[i]?.status !== "claimed")
+        .filter((_, i) => expected[i] && !done[i] && !slotClaimIsLive(states[i], now))
         .map(({ page, slot }) => ({ page, slot }));
       const lastDoneIdx = done.lastIndexOf(true);
       const lastSlot = lastDoneIdx >= 0
@@ -17557,7 +17975,11 @@ export default {
       if (state?.status === "done" || (state?.status === "dry-run-done" && !live)) {
         return Response.json({ slot: p.slot, date: p.date, page: p.page, status: "already-done", leg: state.leg || null, post_id: state.post_id || null });
       }
-      if (state?.status === "claimed" && Date.now() - (state.updated_utc || 0) < CLAIM_STALE_MS) {
+      // P7-14 (contract §T+30): the lease rule, not the 15-min rule.
+      // A claimed record whose lease is still live on the Worker
+      // clock (or whose phase is publishing) is mid-flight; an
+      // expired lease is not, and the backup may start.
+      if (state?.status === "claimed" && slotClaimIsLive(state, Date.now())) {
         // CircleCI is mid-run: the slot is being handled, do not post.
         return Response.json({ slot: p.slot, date: p.date, page: p.page, status: "already-done", leg: state.leg || null, post_id: null });
       }
@@ -17615,6 +18037,24 @@ export default {
     }
 
     // --- POST /mark-done: CircleCI reports a finished slot ---
+    // P7-14: extended with the contract's claim + release shapes.
+    // Status "claimed" is the gate's atomic claim: with the DO
+    // binding present it runs the DO compare-and-swap and answers
+    // the contract's claim shape (state / phase / lease_expires_at_ms
+    // / now_ms / superseded_owner) PLUS the legacy {recorded, key}
+    // the current run_haya.py reads — a superset, so both the old
+    // caller (recorded) and the new gate (state) work. Without the
+    // binding it runs the legacy KV-only path byte-identically (the
+    // new gate aborts GATE_BAD_RESPONSE on that shape, by design —
+    // the binding is required for the new gate). A present-but-
+    // erroring DO fails CLOSED (503): the gate holds and retries.
+    // Statuses done / dry-run-done / failed are the report step:
+    // the DO is synced first (DO-first ordering, so a retry after a
+    // 503 is clean), then KV is written as today; a release carrying
+    // an owner_token that does not match the claim's owner is refused
+    // (state "not_owner", recorded:false) — it must not overwrite
+    // another pipeline's claim. The report step never fails the CI
+    // job: refusals are HTTP 200 with recorded:false.
     if (request.method === "POST" && url.pathname === "/mark-done") {
       const auth = glueAuth(request, env);
       if (!auth.ok) return Response.json({ ok: false, error: auth.error }, { status: auth.status });
@@ -17641,6 +18081,15 @@ export default {
       }
       const finished = existing?.status === "done" || existing?.status === "dry-run-done";
       if (finished && (status === "claimed" || status === "failed" || (status === "dry-run-done" && existing?.status === "done"))) {
+        // P7-14: a refused CLAIM must still answer the contract's
+        // claim shape (the new gate aborts GATE_BAD_RESPONSE on a
+        // legacy-only refusal); the phase carries the meaning
+        // (published -> the gate skips green). Non-claim refusals
+        // keep the legacy shape exactly.
+        if (status === "claimed") {
+          const nowMs = Date.now();
+          return Response.json({ state: "held_by_other", phase: existing?.phase || (existing?.status === "done" ? "published" : "released"), lease_expires_at_ms: slotLeaseExpiresAtMs(existing), now_ms: nowMs, superseded_owner: null, recorded: false, key, reason: "slot already done" });
+        }
         return Response.json({ recorded: false, key, reason: "slot already done" });
       }
       // W3-F04: a held or photo-terminal record carries the photo
@@ -17650,22 +18099,92 @@ export default {
       // may replace a photo hold/terminal.
       const photoHeld = existing?.status === "held_photo_pending" || existing?.status === "failed_photo";
       if (photoHeld && status !== "done") {
+        if (status === "claimed") {
+          const nowMs = Date.now();
+          return Response.json({ state: "held_by_other", phase: existing?.phase || null, lease_expires_at_ms: slotLeaseExpiresAtMs(existing), now_ms: nowMs, superseded_owner: null, recorded: false, key, reason: "slot held/terminal for photo, only done may overwrite" });
+        }
         return Response.json({ recorded: false, key, reason: "slot held/terminal for photo, only done may overwrite" });
       }
+      // P7-14: a release carrying an owner_token that does not match
+      // the claim's owner must not overwrite another pipeline's
+      // claim (contract: state "not_owner"). A release with no token
+      // ("omitted when the gate never claimed") or over a record with
+      // no owner (legacy) proceeds as before. The token value itself
+      // is never logged.
+      if (status !== "claimed") {
+        const reqOwner = typeof body.owner_token === "string" ? body.owner_token : "";
+        if (reqOwner && existing?.owner_token && reqOwner !== existing.owner_token) {
+          log("slot_release_not_owner", { key, page, slot, status });
+          return Response.json({ recorded: false, state: "not_owner", key });
+        }
+      }
+      const nowMs = Date.now();
+      const leg = typeof body.leg === "string" ? body.leg : "circleci";
+      // P7-14: the record gains the contract's three fields. Claimed
+      // -> phase "claimed" + owner + lease now+ttl_s (default 1200 s).
+      // Done -> phase "published" (permanent terminal marker). Failed
+      // -> phase "failed". Dry-run-done -> phase "released" (the slot
+      // was never published; re-runnable in live mode). A release
+      // keeps the claim's owner when the caller sends none, and keeps
+      // the claim's lease (historical; liveness is judged on status
+      // first, so a terminal record's stale lease never blocks).
+      const claimOwner = typeof body.owner_token === "string" && body.owner_token ? body.owner_token : slotDefaultOwner({ leg, pipeline_id: body.pipeline_id });
       const value = {
         page, status,
-        leg: typeof body.leg === "string" ? body.leg : "circleci",
+        leg,
         post_id: typeof body.post_id === "string" ? body.post_id : null,
         story_hash: typeof body.story_hash === "string" ? body.story_hash : null,
         story_title: typeof body.story_title === "string" ? body.story_title : null,
         pipeline_id: typeof body.pipeline_id === "string" ? body.pipeline_id : null,
-        updated_utc: Date.now(),
+        updated_utc: nowMs,
+        phase: status === "claimed" ? "claimed" : status === "done" ? "published" : status === "failed" ? "failed" : "released",
+        owner_token: status === "claimed" ? claimOwner : (typeof body.owner_token === "string" && body.owner_token ? body.owner_token : (existing?.owner_token || null)),
+        lease_expires_at_ms: status === "claimed" ? nowMs + slotClaimTtlS(body, 1200) * 1000 : (slotLeaseExpiresAtMs(existing) ?? null),
         // A late "done" over a verified "done" must not strip the
         // verification (w76-F03): keep the fb-id proof and the attempt
         // count of the record it refreshes.
         ...(existing?.status === "done" && status === "done" && existing?.verified ? { verified: existing.verified } : {}),
         ...(existing?.status === "done" && status === "done" && existing?.attempts !== undefined ? { attempts: existing.attempts } : {}),
       };
+      // P7-14: the DO path (binding present). Claim -> the DO CAS;
+      // terminal report -> the DO sync first (DO-first ordering, so
+      // a retry after a 503 is clean), then the KV write as today.
+      // A present-but-erroring DO fails CLOSED (503). An absent
+      // binding falls through to the legacy KV-only path below.
+      const doBindingPresent = !!(env && env[SLOT_DO_BINDING]);
+      if (doBindingPresent) {
+        if (status === "claimed") {
+          const claimRes = await callSlotDo(env, key, "/claim", { owner_token: claimOwner, ttl_s: slotClaimTtlS(body, 1200), record: value });
+          if (!claimRes.ok) {
+            log("slot_do_error", { key, page, slot, op: "claim", error: claimRes.error });
+            return Response.json({ ok: false, error: "slot-claim DO unavailable: " + claimRes.error }, { status: 503 });
+          }
+          const verdict = claimRes.json;
+          log("slot_claim_do", { key, page, slot, state: verdict.state, phase: verdict.phase, superseded: !!verdict.superseded_owner, kv_write: verdict.kv_write === true });
+          if (verdict.state === "held_by_other") {
+            return Response.json({ state: "held_by_other", phase: verdict.phase, lease_expires_at_ms: verdict.lease_expires_at_ms ?? null, now_ms: verdict.now_ms, superseded_owner: null, recorded: false, key });
+          }
+          // Acquired / already_yours: the DO wrote through to KV
+          // already; the Worker re-writes the DO's record verbatim
+          // (same bytes) so a KV failure still answers 503 exactly
+          // as the legacy path did — the gate retries the claim and
+          // gets already_yours.
+          try {
+            await env.KAHWA_STATE.put(key, JSON.stringify(verdict.record), { expirationTtl: KV_TTL_SLOT_S });
+          } catch {
+            return Response.json({ ok: false, error: "slot-state KV write failed" }, { status: 503 });
+          }
+          return Response.json({ state: verdict.state, phase: verdict.phase, lease_expires_at_ms: verdict.lease_expires_at_ms, now_ms: verdict.now_ms, superseded_owner: verdict.superseded_owner ?? null, recorded: true, key });
+        }
+        const syncRes = await callSlotDo(env, key, "/sync", { record: value });
+        if (!syncRes.ok) {
+          log("slot_do_error", { key, page, slot, op: "sync", error: syncRes.error });
+          return Response.json({ ok: false, error: "slot-claim DO unavailable: " + syncRes.error }, { status: 503 });
+        }
+        log("slot_sync_do", { key, page, slot, status, phase: value.phase, kv_write: syncRes.json.kv_write === true });
+      } else {
+        log("slot_do_absent", { key, page, slot, op: status === "claimed" ? "claim" : "sync" });
+      }
       // Wave 6 W5-F4 (3 Dec 2026): this was the only KV write in the glue
       // endpoints with no try/catch (its own read two lines above IS
       // fail-closed per w76-F01). A write failure threw out of the handler
@@ -17681,22 +18200,92 @@ export default {
       return Response.json({ recorded: true, key });
     }
 
-    // --- GET /slot-state: read-only KV lookup (CircleCI slot gate) ---
+    // --- POST /slot-renew: renew a slot lease (P7-14, new) ---
+    // Called exactly once per slot, at publish-step start, to move
+    // the lease to now+55 min (ttl_s=3300) and flip the phase to
+    // publishing. Compare-and-set on owner_token, verified against
+    // the Worker clock: wrong token -> "lost", expired lease ->
+    // "expired", second renewal -> "refused" (reason already-renewed).
+    // Anything but "renewed" aborts the CI job (LEASE_LOST) — so the
+    // verdict is HTTP 200 with the state field, never a 4xx (the
+    // transport retry rule must not confuse a verdict with a failure).
+    // The renewal REQUIRES the DO binding: without it there is no
+    // fencing to verify against, so it fails CLOSED (503). The
+    // Worker's own KV re-write after a renewal is best-effort (the DO
+    // already wrote through; a 503 here would strand a valid lease,
+    // because a renewal retry answers "refused").
+    if (request.method === "POST" && url.pathname === "/slot-renew") {
+      const auth = glueAuth(request, env);
+      if (!auth.ok) return Response.json({ ok: false, error: auth.error }, { status: auth.status });
+      const body = await request.json().catch(() => null);
+      if (!body || typeof body !== "object") return Response.json({ ok: false, error: "invalid JSON body" }, { status: 400 });
+      const date = typeof body.date === "string" ? body.date : "";
+      const slot = strictIntegerParam(body.slot);
+      const page = typeof body.page === "string" ? body.page.toLowerCase() : "";
+      const owner = typeof body.owner_token === "string" ? body.owner_token : "";
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return Response.json({ ok: false, error: "date must be YYYY-MM-DD" }, { status: 400 });
+      if (!Number.isInteger(slot) || slot < 1 || slot > SLOT_COUNT) return Response.json({ ok: false, error: "slot must be 1.." + SLOT_COUNT }, { status: 400 });
+      if (!PAGES.includes(page)) return Response.json({ ok: false, error: "page must be news|sports|haya" }, { status: 400 });
+      if (!owner) return Response.json({ ok: false, error: "owner_token is required" }, { status: 400 });
+      const key = slotKey(page, date, slot);
+      const renewRes = await callSlotDo(env, key, "/renew", { owner_token: owner, ttl_s: slotClaimTtlS(body, 3300) });
+      if (!renewRes.ok) {
+        // do_unavailable (no binding) and any DO failure both fail
+        // CLOSED: an unverified renewal must not let a publish step
+        // proceed on a lease it may not hold.
+        log("slot_do_error", { key, page, slot, op: "renew", error: renewRes.error });
+        return Response.json({ ok: false, error: "slot-claim DO unavailable: " + renewRes.error }, { status: 503 });
+      }
+      const v = renewRes.json;
+      log("slot_renew_do", { key, page, slot, state: v.state, phase: v.phase, reason: v.reason || null, kv_write: v.kv_write === true });
+      if (v.state === "renewed" && v.record) {
+        // Best-effort KV re-write (see header): the DO already wrote
+        // through; a failure here is logged, never a 503.
+        try {
+          await env.KAHWA_STATE.put(key, JSON.stringify(v.record), { expirationTtl: KV_TTL_SLOT_S });
+        } catch {
+          log("slot_renew_kv_write_fail", { key, page, slot });
+        }
+      }
+      return Response.json({ state: v.state, reason: v.reason ?? null, owner_token: v.owner_token, phase: v.phase ?? null, lease_expires_at_ms: v.lease_expires_at_ms ?? null, now_ms: v.now_ms });
+    }
+
+    // --- GET /slot-state: read-only slot lookup (CircleCI slot gate) ---
+    // P7-14: with the DO binding present the DO is authoritative (it
+    // adopts legacy KV records on first touch, so a pre-DO claim is
+    // still seen). A DO failure fails CLOSED (503), as a KV failure
+    // does. Without the binding it is the legacy KV lookup. The
+    // response carries the contract's fields on every answer (phase /
+    // owner_token / lease_expires_at_ms / now_ms) alongside the legacy
+    // fields — a response without them makes the new gate abort
+    // GATE_BAD_RESPONSE, so they are never omitted (null when the slot
+    // has no record / no lease).
     if (request.method === "GET" && url.pathname === "/slot-state") {
       const auth = glueAuth(request, env);
       if (!auth.ok) return Response.json({ ok: false, error: auth.error }, { status: auth.status });
       const p = parseSlotParams(url);
       if (!p.ok) return Response.json({ ok: false, error: p.error }, { status: 400 });
-      let state;
-      try {
-        state = await readSlotStateStrict(env, p.page, p.date, p.slot);
-      } catch {
-        // Fail CLOSED (w76-F01): a KV blip must not answer "missing" —
-        // the CircleCI gate would proceed on a done/claimed slot.
-        return Response.json({ ok: false, error: "slot-state KV read failed" }, { status: 503 });
+      const nowMs = Date.now();
+      const key = slotKey(p.page, p.date, p.slot);
+      let state = null;
+      if (env && env[SLOT_DO_BINDING]) {
+        const stateRes = await callSlotDo(env, key, "/state", {});
+        if (!stateRes.ok) {
+          log("slot_do_error", { key, page: p.page, slot: p.slot, op: "state", error: stateRes.error });
+          return Response.json({ ok: false, error: "slot-claim DO unavailable: " + stateRes.error }, { status: 503 });
+        }
+        state = stateRes.json.record || null;
+      } else {
+        try {
+          state = await readSlotStateStrict(env, p.page, p.date, p.slot);
+        } catch {
+          // Fail CLOSED (w76-F01): a KV blip must not answer "missing" —
+          // the CircleCI gate would proceed on a done/claimed slot.
+          return Response.json({ ok: false, error: "slot-state KV read failed" }, { status: 503 });
+        }
       }
-      if (!state) return Response.json({ slot: p.slot, date: p.date, page: p.page, status: "missing", leg: null, post_id: null, story_hash: null });
-      return Response.json({ slot: p.slot, date: p.date, page: p.page, status: state.status, leg: state.leg || null, post_id: state.post_id || null, story_hash: state.story_hash || null, updated_utc: state.updated_utc || null });
+      if (!state) return Response.json({ slot: p.slot, date: p.date, page: p.page, status: "missing", leg: null, post_id: null, story_hash: null, phase: null, owner_token: null, lease_expires_at_ms: null, now_ms: nowMs, updated_utc: null });
+      return Response.json({ slot: p.slot, date: p.date, page: p.page, status: state.status, leg: state.leg || null, post_id: state.post_id || null, story_hash: state.story_hash || null, phase: state.phase || null, owner_token: state.owner_token || null, lease_expires_at_ms: slotLeaseExpiresAtMs(state), now_ms: nowMs, updated_utc: state.updated_utc || null });
     }
 
     // --- GET /debug/feed-has-story: read-only W3-F07 probe ---
@@ -17850,7 +18439,10 @@ export default {
           // instead of dropping it forever.
           if (s?.status === "dry-run-done" && !live) return false;
           if (s?.status === "done" && s?.verified === "fb-id") return false;
-          if (s?.status === "claimed" && now - (s.updated_utc || 0) < CLAIM_STALE_MS) return false;
+          // P7-14: the lease rule — a live lease (or a publishing
+          // phase) keeps the slot out of recovery; an expired lease
+          // is recoverable past T+90 like any missed slot.
+          if (s?.status === "claimed" && slotClaimIsLive(s, now)) return false;
           // W3-F04: a photo-terminal slot is never auto-recovered —
           // failed_photo is re-driven by hand only. A
           // held_photo_pending slot IS selected past T+90: the sweep
