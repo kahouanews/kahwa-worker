@@ -10257,8 +10257,45 @@ const BACKSTOP_MAX_POLLS = 12;                   // bound the polls array in the
 const BACKSTOP_LEDGER_LEGS = new Set(["buffer"]);
 
 function backstopMode(env) {
-  const m = String(env.KAHWA_BACKSTOP_MODE || "shadow").toLowerCase();
-  return m === "enforce" ? "enforce" : "shadow";
+  // D2: three-state. A present-but-unrecognised global value is
+  // "unknown" (fail closed downstream) — it must NOT silently
+  // coerce to "shadow" the way the old two-state reader did; a
+  // typo in the operator's config is a misconfiguration, and the
+  // sweep refuses to evaluate under one. Absent/empty = "shadow"
+  // (today's deployed behaviour, the approved state).
+  const m = String(env.KAHWA_BACKSTOP_MODE || "shadow").trim().toLowerCase();
+  if (m === "enforce") return "enforce";
+  if (m === "shadow") return "shadow";
+  return "unknown";
+}
+
+// D2 — per-page enforce switches (5 Dec 2026, Momo's order
+// "كل واحدة مفتاح"): each page (news|sports|haya) gets its own
+// mode var KAHWA_BACKSTOP_MODE_<PAGE>. Contract:
+//   - Per-page var present and recognised ("shadow" / "enforce",
+//     case-insensitive, whitespace trimmed) -> that mode. The
+//     per-page var ALWAYS wins over the global var.
+//   - Per-page var present but unrecognised (any other non-empty
+//     string) -> "unknown": FAIL CLOSED. The sweep refuses to
+//     evaluate for that page (see backstopSweepEvaluate). A typo
+//     must never silently resolve to a less-strict mode.
+//   - Per-page var absent or empty -> fall back to the global
+//     KAHWA_BACKSTOP_MODE via backstopMode() above.
+//   - Both absent -> "shadow" (today's deployed behaviour, the
+//     approved state — the safe default).
+// "enforce" does NOT change behaviour yet: the enforce actions
+// (one re-dispatch, expiry drop) are NOT implemented, so an
+// enforce page still behaves as shadow and logs
+// backstop_mode_enforce_ignored_shadow_only — exactly as the
+// global switch behaves today. The flip to enforce is a SEPARATE
+// decision.
+function backstopModeForPage(env, page) {
+  const p = String(page || "").toLowerCase();
+  const raw = env["KAHWA_BACKSTOP_MODE_" + p.toUpperCase()];
+  const v = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  if (v === "shadow" || v === "enforce") return v;
+  if (v !== "") return "unknown";
+  return backstopMode(env);
 }
 
 // Normalise post text for the fingerprint (§4.4): trim, collapse
@@ -10640,7 +10677,19 @@ async function backstopEvaluate(record, ledger, nowMs) {
 async function backstopSweepEvaluate(env, { page, date, slot, state, nowMs }) {
   const now = nowMs || Date.now();
   try {
-    if (backstopMode(env) === "enforce") {
+    // D2: resolve the mode PER PAGE. "unknown" (a present but
+    // unrecognised per-page — or global — value) FAILS CLOSED: no
+    // evaluation happens under a misconfigured mode, so return
+    // before any ledger read or record write.
+    const mode = backstopModeForPage(env, page);
+    if (mode === "unknown") {
+      // Effective raw value: the per-page var when set, else the global.
+      const rawPage = env["KAHWA_BACKSTOP_MODE_" + String(page || "").toUpperCase()];
+      const raw = (typeof rawPage === "string" && rawPage.trim() !== "") ? rawPage : env.KAHWA_BACKSTOP_MODE;
+      log("backstop_mode_unknown_fail_closed", { page, date, slot, raw: String(raw ?? "").slice(0, 40) });
+      return null;
+    }
+    if (mode === "enforce") {
       log("backstop_mode_enforce_ignored_shadow_only", { page, date, slot });
     }
     const storyId = state?.story_hash;
@@ -17747,7 +17796,7 @@ export default {
       const { record, error } = await readBackstopRecord(env, page, date, keyHex);
       if (error) return Response.json({ ok: false, error: "backstop record read failed: " + error }, { status: 502 });
       if (!record) {
-        return Response.json({ ok: true, page, date, story_id: storyHash, verdict: "not_dispatched", evidence_tier: null, reason: "not_dispatched", coverage_proven: false, channels_queried: 0, channels_healthy: 0, ledger_nodes_scanned: 0, mode: backstopMode(env) });
+        return Response.json({ ok: true, page, date, story_id: storyHash, verdict: "not_dispatched", evidence_tier: null, reason: "not_dispatched", coverage_proven: false, channels_queried: 0, channels_healthy: 0, ledger_nodes_scanned: 0, mode: backstopModeForPage(env, page) });
       }
       let ledger = null;
       if (record.leg === "buffer") {
@@ -17755,7 +17804,7 @@ export default {
         ledger = await bufferLedgerRead(env, { channelIds: channelId ? [channelId] : undefined });
       }
       const v = await backstopEvaluate(record, ledger, Date.now());
-      return Response.json({ ok: true, page, date, story_id: storyHash, verdict: v.verdict, evidence_tier: v.evidence_tier, reason: v.reason, match_strategy: v.match_strategy, object_id: v.object_id, dwell_minutes: v.dwell_minutes, coverage_proven: ledger ? ledger.ok === true : false, channels_queried: ledger?.channelsQueried ?? 0, channels_healthy: ledger?.channelsHealthy ?? 0, ledger_nodes_scanned: ledger?.nodes?.length ?? 0, rate_budget: ledger?.rateBudget || null, worklist: v.worklist || null, mode: backstopMode(env), record });
+      return Response.json({ ok: true, page, date, story_id: storyHash, verdict: v.verdict, evidence_tier: v.evidence_tier, reason: v.reason, match_strategy: v.match_strategy, object_id: v.object_id, dwell_minutes: v.dwell_minutes, coverage_proven: ledger ? ledger.ok === true : false, channels_queried: ledger?.channelsQueried ?? 0, channels_healthy: ledger?.channelsHealthy ?? 0, ledger_nodes_scanned: ledger?.nodes?.length ?? 0, rate_budget: ledger?.rateBudget || null, worklist: v.worklist || null, mode: backstopModeForPage(env, page), record });
     }
 
     // --- GET /sweep: retry + reconciliation pass (GLUE.md §3.1) ---
