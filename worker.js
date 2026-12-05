@@ -10688,13 +10688,225 @@ async function backstopSweepEvaluate(env, { page, date, slot, state, nowMs }) {
   }
 }
 
+// ------------------------------------------------------------------
+// D1 — Gate-leak alarm (2026-12-05, Momo's order "إيه، ابنوه").
+// A post that appears on a STOPPED page (News/Sports) after the full
+// stop is a leak, whether the worker dispatched it (gate failed) or
+// something outside the worker posted it. Evidence is the Buffer
+// ledger the backstop already reads: any `sent` node on a stopped
+// page's channel with sentAt after the stop is a candidate.
+//   - Time window: sentAt strictly after BACKSTOP_GATE_LEAK_STOP_MS
+//     (bulletin stop, 4 Dec 2026 00:54 CET). Pre-stop nodes are
+//     history (the ledger holds Sports nodes back to 2026-11-29) and
+//     NEVER alarm — this is what the naive alarm got wrong. A single
+//     window on purpose: the 30 Nov–4 Dec period holds the two
+//     already-known, already-recorded 3 Dec leaks (LEAK-REPORT.md),
+//     which must never re-alarm.
+//   - Record lookup: for each candidate, the backstop records for
+//     the page over the Algiers dates [sentAt-date − 1d, + 1d] are
+//     listed (KV list, first use of list() in this worker) and
+//     matched by leg_post_id, then by fingerprint. A record whose
+//     dispatch predates the stop is LEGITIMATE (pre-stop dispatch,
+//     Buffer sent it late) and does NOT alarm. A record dispatched
+//     after the stop is a worker-side leak (origin "worker"). No
+//     record at all is an external leak (origin "external"). A failed
+//     lookup alarms as "unverified" — the post is real, only the
+//     origin is unknown. Lookup bound: records live 48 h (TTL), so
+//     older dispatches classify as "external"; they still alarm.
+//   - Alert surface: structured log() lines only — this worker has
+//     no mail/webhook alert sender and this change adds none (that
+//     would need a new secret). `gate_leak` per node + `gate_leak_scan`
+//     per scan; delivery rides the existing Workers-Logs watch path
+//     (tail + Hermes), same as backstop_circuit_30d.
+//   - Cadence: called from scheduled() (existing hourly cron — the
+//     account is at 5/5 triggers, no new one is added) and from
+//     /debug/backstop?leak=1. Internally throttled to 1 scan/hour via
+//     KV; one combined ledger read per scan (stopped channels only).
+//     The ledger's own daily cap (80) and circuit breaker guard it.
+//   - Dedup: alerted node ids per page in KV (30 d TTL); a node
+//     alarms once. A failed ledger read alarms NOTHING (E0 ≠ leak)
+//     and does not advance the throttle.
+//   - Observe-only: no re-dispatch, no drop, no slot-record touch.
+//     The sweep's decisions are unchanged.
+// ------------------------------------------------------------------
+const BACKSTOP_GATE_LEAK_STOP_MS = Date.parse("2026-12-04T00:54:00+01:00"); // bulletin stop (D1 window start)
+const BACKSTOP_GATE_LEAK_SCAN_MIN_MS = 60 * 60 * 1000; // at most 1 scan/hour
+const BACKSTOP_GATE_LEAK_LAST_KEY = "backstop:gate_leak:last_scan";
+const BACKSTOP_GATE_LEAK_ALERTED_PREFIX = "backstop:gate_leak:alerted:";
+const BACKSTOP_GATE_LEAK_ALERTED_MAX = 200; // cap the id list per page
+const BACKSTOP_GATE_LEAK_ALERTED_TTL_S = 30 * 24 * 3600;
+
+// Same semantics as the inline post gates: a missing var counts as
+// enabled (not stopped); only an explicit non-"true" value stops.
+function backstopPageStopped(env, page) {
+  const v = page === "news" ? env.NEWS_POST_ENABLED : page === "sports" ? env.SPORTS_POST_ENABLED : env.HAYA_POST_ENABLED;
+  return (v || "true") !== "true";
+}
+
+function backstopGateLeakAlertedKey(page) {
+  return `${BACKSTOP_GATE_LEAK_ALERTED_PREFIX}${page}`;
+}
+
+async function backstopGateLeakReadAlerted(env, page) {
+  if (!env.KAHWA_STATE) return { ids: [], error: "no_kv" };
+  try {
+    const raw = await env.KAHWA_STATE.get(backstopGateLeakAlertedKey(page), "json");
+    return { ids: Array.isArray(raw) ? raw.filter((x) => typeof x === "string") : [], error: null };
+  } catch {
+    return { ids: [], error: "kv_read_failed" };
+  }
+}
+
+async function backstopGateLeakWriteAlerted(env, page, ids) {
+  if (!env.KAHWA_STATE) return false;
+  try {
+    await env.KAHWA_STATE.put(backstopGateLeakAlertedKey(page), JSON.stringify(ids.slice(-BACKSTOP_GATE_LEAK_ALERTED_MAX)), { expirationTtl: BACKSTOP_GATE_LEAK_ALERTED_TTL_S });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// Record lookup for one ledger node: list the page's backstop
+// records over the Algiers dates around the node's sentAt and match
+// by leg_post_id, then by fingerprint. Returns { record, error } —
+// error is non-null only when KV itself failed (then the caller
+// alarms as "unverified"); no match is { record: null, error: null }.
+async function backstopFindRecordForNode(env, page, node) {
+  if (!env.KAHWA_STATE) return { record: null, error: "no_kv" };
+  const sentMs = node?.sentAt ? Date.parse(node.sentAt) : NaN;
+  if (!Number.isFinite(sentMs)) return { record: null, error: "no_sent_at" };
+  const nodeFp = await backstopFingerprint(node.text || "").catch(() => null);
+  const dayMs = 24 * 3600e3;
+  // The record's date is the dispatch (slot) date, which can predate
+  // the send by up to the 48 h record TTL — search the sent date and
+  // the two days before it. (A dispatch can never postdate its send,
+  // so no +1 d is needed.)
+  const dates = [algiersDate(new Date(sentMs - 2 * dayMs)), algiersDate(new Date(sentMs - dayMs)), algiersDate(new Date(sentMs))];
+  const seenDates = [...new Set(dates)];
+  try {
+    for (const date of seenDates) {
+      const prefix = `${BACKSTOP_PREFIX}${page}:${date}:`;
+      let cursor = undefined;
+      let pages = 0;
+      do {
+        const listed = await env.KAHWA_STATE.list({ prefix, cursor });
+        const keys = Array.isArray(listed?.keys) ? listed.keys : [];
+        for (const k of keys) {
+          const name = typeof k === "string" ? k : k?.name;
+          if (!name) continue;
+          let rec = null;
+          try { rec = await env.KAHWA_STATE.get(name, "json"); } catch { return { record: null, error: "kv_read_failed" }; }
+          if (!rec || typeof rec !== "object") continue;
+          if ((rec.leg_post_id && node.id && rec.leg_post_id === node.id)
+              || (nodeFp && rec.fingerprint && rec.fingerprint === nodeFp)) {
+            return { record: rec, error: null, fingerprint_match: !!(nodeFp && rec.fingerprint && rec.fingerprint === nodeFp) };
+          }
+        }
+        cursor = listed?.list_complete === false ? listed?.cursor : undefined;
+        pages++;
+      } while (cursor && pages < 5);
+      if (cursor) return { record: null, error: "list_truncated" };
+    }
+  } catch {
+    return { record: null, error: "kv_list_failed" };
+  }
+  return { record: null, error: null };
+}
+
+// D1 gate-leak scan. Returns { scanned, throttled, pages, leaks }.
+// Never throws for the scheduled caller (it catches); the debug
+// caller reports the thrown error as a 502 instead.
+async function backstopGateLeakScan(env, { nowMs, force, fetchFn } = {}) {
+  const now = nowMs || Date.now();
+  const stopped = PAGES.filter((p) => backstopPageStopped(env, p));
+  const summary = (extra) => ({ scanned: false, throttled: false, pages: stopped, leaks: [], ledger_ok: null, reason: null, ...extra });
+  if (!env.KAHWA_STATE) {
+    // No KV: no throttle, no dedup, no record lookup — but a post on
+    // a stopped page is still real, so scan and alarm with no_kv.
+    // (Unreachable on the live paths: dispatch refuses without KV.)
+  }
+  if (!force && env.KAHWA_STATE) {
+    try {
+      const last = await env.KAHWA_STATE.get(BACKSTOP_GATE_LEAK_LAST_KEY, "json");
+      if (last && typeof last.at === "number" && now - last.at < BACKSTOP_GATE_LEAK_SCAN_MIN_MS) {
+        return summary({ throttled: true, reason: "throttled" });
+      }
+    } catch { /* a failed gate read fails open to running the scan */ }
+  }
+  const channels = [];
+  for (const page of stopped) {
+    const ch = env["BUFFER_CHANNEL_ID_" + page.toUpperCase()];
+    if (ch) channels.push({ page, channelId: String(ch) });
+  }
+  if (channels.length === 0) {
+    if (env.KAHWA_STATE) { try { await env.KAHWA_STATE.put(BACKSTOP_GATE_LEAK_LAST_KEY, JSON.stringify({ at: now }), { expirationTtl: 2 * 3600 }); } catch { /* best effort */ } }
+    log("gate_leak_scan", { pages_scanned: stopped, channels_queried: 0, nodes_seen: 0, leaks_found: 0, ledger_ok: null, reason: stopped.length === 0 ? "no_stopped_pages" : "no_channel" });
+    return summary({ scanned: true, reason: stopped.length === 0 ? "no_stopped_pages" : "no_channel" });
+  }
+  const channelIds = channels.map((c) => c.channelId);
+  const ledger = await bufferLedgerRead(env, { channelIds, statuses: ["sent"], first: 50, fetchFn: fetchFn || null });
+  if (!ledger.ok) {
+    // A failed read alarms NOTHING and does not advance the throttle
+    // — the next hourly invocation retries.
+    log("gate_leak_scan", { pages_scanned: stopped, channels_queried: 0, nodes_seen: 0, leaks_found: 0, ledger_ok: false, reason: ledger.reason || "ledger_unreachable", detail: ledger.detail || null, rate_budget: ledger.rateBudget || null });
+    return summary({ scanned: false, ledger_ok: false, reason: ledger.reason || "ledger_unreachable" });
+  }
+  const nodes = Array.isArray(ledger.nodes) ? ledger.nodes : [];
+  const channelToPage = new Map(channels.map((c) => [c.channelId, c.page]));
+  const leaks = [];
+  let nodesSeen = 0;
+  for (const node of nodes) {
+    if (!node || node.status !== "sent") continue;
+    const sentMs = node.sentAt ? Date.parse(node.sentAt) : NaN;
+    if (!Number.isFinite(sentMs) || sentMs <= BACKSTOP_GATE_LEAK_STOP_MS) continue; // pre-stop history: never a leak
+    const page = channelToPage.get(node.channelId) || null;
+    if (!page) continue; // node on a channel we did not ask about (should not happen)
+    nodesSeen++;
+    const { ids: alerted, error: alertedError } = await backstopGateLeakReadAlerted(env, page);
+    if (!alertedError && alerted.includes(node.id)) continue; // already alarmed
+    const { record, error: lookupError, fingerprint_match } = await backstopFindRecordForNode(env, page, node);
+    let origin;
+    let alarm = true;
+    if (lookupError) {
+      origin = "unverified";
+    } else if (!record) {
+      origin = "external";
+    } else if (typeof record.dispatched_at === "number" && record.dispatched_at > BACKSTOP_GATE_LEAK_STOP_MS) {
+      origin = "worker";
+    } else {
+      origin = "legitimate_pre_stop"; // pre-stop dispatch, late send: NOT a leak
+      alarm = false;
+    }
+    if (!alarm) continue;
+    const leak = {
+      page, channel_id: node.channelId, node_id: node.id,
+      object_id: extractFbObjectId(node.externalLink),
+      sent_at: node.sentAt, origin,
+      story_id: record?.story_id || null, leg: record?.leg || null,
+      dispatched_at: typeof record?.dispatched_at === "number" ? new Date(record.dispatched_at).toISOString() : null,
+      fingerprint_match: !!fingerprint_match,
+      lookup_error: lookupError || null,
+      no_kv: !env.KAHWA_STATE,
+    };
+    leaks.push(leak);
+    log("gate_leak", leak);
+    if (!alertedError) {
+      await backstopGateLeakWriteAlerted(env, page, [...alerted, node.id]);
+    }
+  }
+  if (env.KAHWA_STATE) { try { await env.KAHWA_STATE.put(BACKSTOP_GATE_LEAK_LAST_KEY, JSON.stringify({ at: now }), { expirationTtl: 2 * 3600 }); } catch { /* best effort */ } }
+  log("gate_leak_scan", { pages_scanned: stopped, channels_queried: channelIds.length, nodes_seen: nodesSeen, leaks_found: leaks.length, ledger_ok: true, reason: leaks.length > 0 ? "leaks_found" : "clean", rate_budget: ledger.rateBudget || null });
+  return { scanned: true, throttled: false, pages: stopped, leaks, ledger_ok: true, reason: leaks.length > 0 ? "leaks_found" : "clean" };
+}
+
 // W3-F07-TOKENFREE test surface (2026-12-04): named exports for the
 // node test harness only; no runtime behaviour.
 // publishViaScheduler is DELIBERATELY not exported here: the photo
 // tests (w40-F02 pattern) copy worker.js to a temp file and append
 // `export { publishViaScheduler };` — exporting it twice is a
 // SyntaxError. Tests that need it use that same append pattern.
-export { backstopNormalizeText, backstopFingerprint, backstopIdempotencyKey, backstopEvaluate, backstopSweepEvaluate, bufferLedgerRead, extractFbObjectId, checkBackstopDuplicate, recordBackstopDispatch, backstopResetLedgerCache, BACKSTOP_T_EARLY_MS, BACKSTOP_T_ESCALATE_MS, BACKSTOP_RATE_HARD_CAP_DAY };
+export { backstopNormalizeText, backstopFingerprint, backstopIdempotencyKey, backstopEvaluate, backstopSweepEvaluate, bufferLedgerRead, extractFbObjectId, checkBackstopDuplicate, recordBackstopDispatch, backstopResetLedgerCache, BACKSTOP_T_EARLY_MS, BACKSTOP_T_ESCALATE_MS, BACKSTOP_RATE_HARD_CAP_DAY, backstopGateLeakScan, backstopPageStopped, BACKSTOP_GATE_LEAK_STOP_MS };
 export { verifyFbPostId, pageFeedHasStory, checkFeedForStory, newFeedSnapshot, ensureCoverage, sweepFeedNullKey, sweepHoldEscalatedKey, sweepRecover, checkKillSwitches };
 
 // ------------------------------------------------------------------
@@ -17146,6 +17358,10 @@ export default {
     const hour = t.getUTCHours();
     const minute = t.getUTCMinutes();
     try {
+      // D1 gate-leak alarm (hourly scan, internally throttled to
+      // 1/hour): runs on every hourly invocation, before the slot
+      // routing, and can never throw into the slot path.
+      try { await backstopGateLeakScan(env, { nowMs: Date.now() }); } catch (e) { log("gate_leak_scan_error", { error: String(e?.message || e).slice(0, 80) }); }
       // BREAKING (sports robot): the 5-minute cron runs the breaking
       // sweep only; the hourly cron keeps the slot routing below.
       // controller.cron is the trigger expression — the :30 firing of
@@ -17490,6 +17706,19 @@ export default {
     if (request.method === "GET" && url.pathname === "/debug/backstop") {
       const auth = glueAuth(request, env);
       if (!auth.ok) return Response.json({ ok: false, error: auth.error }, { status: auth.status });
+      // D1 gate-leak alarm, on-demand run: ?leak=1 runs the full scan
+      // (force: bypasses the hourly throttle, not the dedup) and
+      // returns its result. Unlike the story evaluation below, this
+      // path writes the alerted set + last-scan key — that is the
+      // scan's own state, not verdict evidence.
+      if (url.searchParams.get("leak") === "1") {
+        try {
+          const r = await backstopGateLeakScan(env, { nowMs: Date.now(), force: true });
+          return Response.json({ ok: true, leak_scan: r, mode: backstopMode(env) });
+        } catch (e) {
+          return Response.json({ ok: false, error: "gate-leak scan failed: " + String(e?.message || e).slice(0, 120) }, { status: 502 });
+        }
+      }
       const pageParam = (url.searchParams.get("page") || "").toLowerCase();
       let page = PAGES.includes(pageParam) ? pageParam : null;
       if (!page && pageParam) {
