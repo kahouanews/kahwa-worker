@@ -182,11 +182,42 @@ function ledgerOk(nodes, pageInfo) {
   const noOrg = await bufferLedgerRead(envNoOrg, { channelIds: [HAYA_CH], fetchFn: async () => { fetched = true; return jsonResp({}); } });
   check("no org id -> ledger_unreachable, zero fetch", noOrg.ok === false && noOrg.reason === "ledger_unreachable" && fetched === false);
   // Daily cap 80 -> budget_exhausted, zero fetch.
+  // ROOT CAUSE (fixed 5 Dec 2026, test-maintenance item 2): the reader
+  // keys the counter by TODAY's Algiers date — worker.js
+  // `algiersDate(new Date())`, i.e. UTC+1, wall clock — while this
+  // test seeded the counter for the fixture date 2026-12-04. It passed
+  // on 4 Dec (seed date == today) and broke on 5 Dec (seed date ==
+  // yesterday: counter miss -> usedToday 0 -> read proceeds, served
+  // from the 60 s cache). Bumping the seed date would re-break
+  // tomorrow; the seed MUST be computed from the wall clock with the
+  // reader's exact arithmetic, so the check is date-independent.
+  // Freezing Date.now cannot anchor this: `new Date()` ignores a
+  // Date.now override (verified live in node), and the reader is
+  // CORRECT to read the wall clock here — in production the cap is per
+  // real Algiers day, so no worker.js change is needed or made. The
+  // 4 Dec fixture dates stay: they are the byte-exact live Buffer
+  // responses; only the cap seed was wrong. NOTE: the cap check runs
+  // BEFORE the 60 s ledger-cache lookup in bufferLedgerRead, so a
+  // capped read refuses even when an earlier read in this section
+  // cached the same channel key.
+  const todayAlgiers = new Date(Date.now() + 60 * 60 * 1000).toISOString().slice(0, 10);
   const envCapped = mockEnv();
-  await envCapped.KAHWA_STATE.put("backstop:rate:2026-12-04", "80");
+  await envCapped.KAHWA_STATE.put(`backstop:rate:${todayAlgiers}`, "80");
   let fetched2 = false;
   const capped = await bufferLedgerRead(envCapped, { channelIds: [HAYA_CH], fetchFn: async () => { fetched2 = true; return jsonResp({}); } });
-  check("daily cap 80 -> budget_exhausted, zero fetch", capped.ok === false && capped.reason === "budget_exhausted" && fetched2 === false, JSON.stringify(capped));
+  check("daily cap 80 -> budget_exhausted, zero fetch", capped.ok === false && capped.reason === "budget_exhausted" && capped.detail === "daily_cap_80" && fetched2 === false, JSON.stringify(capped));
+  // Negative control — the root-cause distinction: a cap seeded for
+  // YESTERDAY (the old stale fixture) must NOT block today's read.
+  // Reset the module cache first: section 4's reachability read cached
+  // this channel key, and a cached hit would prove nothing about the
+  // cap. This check fails if anyone re-hardcodes a calendar date.
+  backstopResetLedgerCache();
+  const yesterdayAlgiers = new Date(Date.now() + 60 * 60 * 1000 - 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+  const envStaleCap = mockEnv();
+  await envStaleCap.KAHWA_STATE.put(`backstop:rate:${yesterdayAlgiers}`, "80");
+  let fetchedStale = false;
+  const staleCap = await bufferLedgerRead(envStaleCap, { channelIds: [HAYA_CH], fetchFn: async (...a) => { fetchedStale = true; return bufferFetch([NODE_1235, NODE_0735])(...a); } });
+  check("stale-day cap 80 does NOT block today's read", staleCap.ok === true && fetchedStale === true && staleCap.nodes.length === 2, JSON.stringify({ ok: staleCap.ok, fetched: fetchedStale, n: staleCap.nodes.length }));
 }
 
 // --- 5. Known-true match (§4.10 #2): the two real 4 Dec Haya posts ---
