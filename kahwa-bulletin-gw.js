@@ -77,8 +77,13 @@ const same = (a, b) => String(a || "").trim() === String(b || "").trim();
 const BUFFER_CHANNEL_FALLBACK = "6b083dab8541f09ecbb01000";
 
 // Buffer: was this text created on the channel in the last 15 min? -> {ok, why}; list unreachable -> assumed published
+// The org id comes from env.BUFFER_ORG_ID (live plain var, same as
+// kahwa-worker). The previous hardcoded id was a STALE org (Buffer:
+// FORBIDDEN) and made this lookup fail on every ambiguous send, so every
+// ambiguous Buffer send was recorded "assumed posted" and never retried.
+// Never hardcode an org id here again — it goes stale silently.
 async function bufferFind(env, text, why) {
-  const q = `query { posts(first: 10, input:{organizationId:"6adf23d9fdbdc81be0f3a049", filter:{channelIds:[${JSON.stringify(env.BUFFER_CHANNEL || BUFFER_CHANNEL_FALLBACK)}]}, sort:[{field: dueAt, direction: desc}]}) { edges { node { id status text createdAt } } } }`;
+  const q = `query { posts(first: 10, input:{organizationId:"${env.BUFFER_ORG_ID}", filter:{channelIds:[${JSON.stringify(env.BUFFER_CHANNEL || BUFFER_CHANNEL_FALLBACK)}]}, sort:[{field: dueAt, direction: desc}]}) { edges { node { id status text createdAt } } } }`;
   for (let i = 0; i < 2; i++) {
     try {
       const r = await fetch("https://api.buffer.com", { method: "POST", signal: T(12000), headers: { "content-type": "application/json", authorization: "Bearer " + env.BUFFER_KEY.trim() }, body: JSON.stringify({ query: q }) });

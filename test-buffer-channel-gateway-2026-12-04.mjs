@@ -75,14 +75,24 @@ if (ptestIdx >= 0) {
 }
 
 // 6. No other 24-hex Buffer-looking literal hides anywhere in the file
-//    except the fallback constant itself (the one intended literal), the
-//    documented org id (bufferFind, unverified — separate issue) and the
-//    Zernio account fallback (unrelated provider, out of scope).
+//    except the fallback constant itself (the one intended literal) and the
+//    Zernio account fallback (unrelated provider, out of scope). The Buffer
+//    org id is NO LONGER a literal here: bufferFind reads env.BUFFER_ORG_ID
+//    (D3 fix 5 Dec 2026) — the stale hardcoded org id is gone (see 7).
 const hexLiterals = [...src.matchAll(/"[0-9a-f]{24}"/g)].map((x) => x[0]);
-const allowed = ['"6b083dab8541f09ecbb01000"', '"6adf23d9fdbdc81be0f3a049"', '"6adfe7ed36dd6c3b8548414a"'];
-check("only the known org id + Zernio account literals remain",
+const allowed = ['"6b083dab8541f09ecbb01000"', '"6adfe7ed36dd6c3b8548414a"'];
+check("only the channel fallback + Zernio account literals remain",
   hexLiterals.length === allowed.length && allowed.every((a) => hexLiterals.includes(a)),
   `found: ${hexLiterals.join(", ") || "none"}`);
+
+// 7. bufferFind() reads the Buffer org id from env.BUFFER_ORG_ID (live plain
+//    var, same as kahwa-worker) — the stale hardcoded org id
+//    6adf23d9fdbdc81be0f3a049 (Buffer: FORBIDDEN) is gone from the file.
+const STALE_ORG = "6adf23d9fdbdc81be0f3a049";
+check("stale org id is gone from kahwa-bulletin-gw.js", !src.includes(STALE_ORG),
+  src.includes(STALE_ORG) ? `still present (${src.split(STALE_ORG).length - 1}x)` : "absent");
+check("bufferFind uses env.BUFFER_ORG_ID",
+  /organizationId:"\$\{env\.BUFFER_ORG_ID\}"/.test(findSrc));
 
 if (failures.length) { console.log(`\n${failures.length} FAILURES`); process.exit(1); }
 console.log("\nALL CHECKS PASSED");
