@@ -541,3 +541,27 @@ preview_id = "a9a763a617024e37816560b52c31e12a"
 # neuron budget clear.
 [ai]
 binding = "AI"
+
+# --- Durable Object: slot-claim store (P7-14, 5 Dec 2026) --------------
+# SlotClaimDO (worker.js) is the atomic claim store for the slot-gate
+# contract (docs/slot-gate-worker-contract.md, kahwa-news-publisher
+# PR #1973): one instance per slot key (idFromName(slot:<page>:<date>:<N>)),
+# SQLite-backed, single-threaded CAS. Free tier (verified against
+# developers.cloudflare.com/durable-objects/platform/limits + pricing,
+# 5 Dec 2026): SQLite-backed DOs are the ONLY backend on Workers Free
+# (KV-backed needs Paid); 100 classes/account, 5 GB storage/account,
+# 100k requests/day, 5M rows read / 100k rows written per day. This
+# Worker claims ~12 slots/day/page (36 claims + ~36 renewals + reads)
+# — four orders of magnitude inside the allowance. The binding is NOT
+# an env var: it consumes no slot of the 64-var Free ceiling (the
+# Worker is at 64/64 vars — D2). `new_sqlite_classes` creates the
+# class on deploy; the migration tag must be bumped (v2, v3, ...) if
+# the class list ever changes. Verify at deploy: the live settings
+# must list SLOT_CLAIM_DO after deploy (the drift guard flags it).
+[[durable_objects.bindings]]
+name = "SLOT_CLAIM_DO"
+class_name = "SlotClaimDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["SlotClaimDO"]
