@@ -2,8 +2,10 @@
 // GET /slot-state carries `post_enabled` (bool) on BOTH response objects
 // (missing slot + slot with a record), computed with runSlot steps
 // 3b/3c/3d per-page defaults: haya false / news true / sports false.
-// Deliberately NOT backstopPageStopped() (missing var = enabled for
-// every page there, which disagrees with step 3b for haya/sports).
+// Deliberately computed via pagePostEnabled() (BACKSTOP-D1-ALIGN: the
+// single source of truth). The old backstopPageStopped() treated a
+// missing var as enabled for every page, which disagreed with step 3b
+// for haya/sports; it was deleted by that fix.
 // Run: node test-o-new2-worker-post-enabled-2026-12-06.mjs (exit 0 = all pass)
 import worker from "./worker.js";
 

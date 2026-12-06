@@ -130,6 +130,28 @@ const SLOT_DO_TTL_MAX_S = 7200; // claim/renew ttl_s clamp ceiling
 // Haya Tech page; internally the Worker uses "tech" for its feeds
 // and Facebook bindings (see pageToCategory()).
 const PAGES = ["news", "sports", "haya"];
+// <<post-enabled-single-source>>
+// ONE source of truth for "is this page stopped?" (BACKSTOP-D1-ALIGN,
+// trio FINAL 3/3). Per-page defaults are runSlot steps 3b/3c/3d's, the authority:
+//   haya "false" — check-only until a Haya publish step is verified
+//   news "true"  — never blocks News by accident (OWNER-set default)
+//   sports "false" — FAIL-CLOSED, goalbot B1 strictness
+// Deleting a var fails that page closed on BOTH the publish gate and the
+// D1 scan — intended (the worker is at the 64-var Free cap; a var deleted
+// under cap pressure must not silently re-enable a page on either side).
+// Unknown page -> fail CLOSED (change from the old helper's HAYA fall-through).
+const PAGE_POST_DEFAULTS = { haya: "false", news: "true", sports: "false" };
+function pagePostEnabled(env, page) {
+  const raw = page === "haya" ? env.HAYA_POST_ENABLED
+    : page === "news" ? env.NEWS_POST_ENABLED
+    : page === "sports" ? env.SPORTS_POST_ENABLED
+    : undefined;
+  const def = PAGE_POST_DEFAULTS[page];
+  if (def === undefined) return false; // unknown page -> FAIL CLOSED
+  return (raw || def) === "true";
+}
+function pageStopped(env, page) { return !pagePostEnabled(env, page); }
+// <</post-enabled-single-source>>
 function pageToCategory(page) { return page === "haya" ? "tech" : page; }
 // The Worker fires 30 min AFTER the slot start (:30) on purpose:
 // CircleCI claims the slot at :00 and marks it done at the END of
@@ -10844,13 +10866,6 @@ const BACKSTOP_GATE_LEAK_ALERTED_PREFIX = "backstop:gate_leak:alerted:";
 const BACKSTOP_GATE_LEAK_ALERTED_MAX = 200; // cap the id list per page
 const BACKSTOP_GATE_LEAK_ALERTED_TTL_S = 30 * 24 * 3600;
 
-// Same semantics as the inline post gates: a missing var counts as
-// enabled (not stopped); only an explicit non-"true" value stops.
-function backstopPageStopped(env, page) {
-  const v = page === "news" ? env.NEWS_POST_ENABLED : page === "sports" ? env.SPORTS_POST_ENABLED : env.HAYA_POST_ENABLED;
-  return (v || "true") !== "true";
-}
-
 function backstopGateLeakAlertedKey(page) {
   return `${BACKSTOP_GATE_LEAK_ALERTED_PREFIX}${page}`;
 }
@@ -10927,7 +10942,7 @@ async function backstopFindRecordForNode(env, page, node) {
 // caller reports the thrown error as a 502 instead.
 async function backstopGateLeakScan(env, { nowMs, force, fetchFn } = {}) {
   const now = nowMs || Date.now();
-  const stopped = PAGES.filter((p) => backstopPageStopped(env, p));
+  const stopped = PAGES.filter((p) => pageStopped(env, p));
   const summary = (extra) => ({ scanned: false, throttled: false, pages: stopped, leaks: [], ledger_ok: null, reason: null, ...extra });
   if (!env.KAHWA_STATE) {
     // No KV: no throttle, no dedup, no record lookup — but a post on
@@ -11014,7 +11029,7 @@ async function backstopGateLeakScan(env, { nowMs, force, fetchFn } = {}) {
 // tests (w40-F02 pattern) copy worker.js to a temp file and append
 // `export { publishViaScheduler };` — exporting it twice is a
 // SyntaxError. Tests that need it use that same append pattern.
-export { backstopNormalizeText, backstopFingerprint, backstopIdempotencyKey, backstopEvaluate, backstopSweepEvaluate, bufferLedgerRead, extractFbObjectId, checkBackstopDuplicate, recordBackstopDispatch, backstopResetLedgerCache, BACKSTOP_T_EARLY_MS, BACKSTOP_T_ESCALATE_MS, BACKSTOP_RATE_HARD_CAP_DAY, backstopGateLeakScan, backstopPageStopped, BACKSTOP_GATE_LEAK_STOP_MS };
+export { backstopNormalizeText, backstopFingerprint, backstopIdempotencyKey, backstopEvaluate, backstopSweepEvaluate, bufferLedgerRead, extractFbObjectId, checkBackstopDuplicate, recordBackstopDispatch, backstopResetLedgerCache, BACKSTOP_T_EARLY_MS, BACKSTOP_T_ESCALATE_MS, BACKSTOP_RATE_HARD_CAP_DAY, backstopGateLeakScan, pagePostEnabled, pageStopped, BACKSTOP_GATE_LEAK_STOP_MS };
 export { verifyFbPostId, pageFeedHasStory, checkFeedForStory, newFeedSnapshot, ensureCoverage, sweepFeedNullKey, sweepHoldEscalatedKey, sweepRecover, checkKillSwitches };
 
 // ------------------------------------------------------------------
@@ -12579,7 +12594,7 @@ async function runBurst(env, page, date, planned) {
   const live = isLive(env);
   const kill = await checkKillSwitches(env);
   if (!kill.ok) { log("burst_abort", { ...base, reason: kill.reason }); return { posted: 0, reason: kill.reason }; }
-  if (page === "haya" && (env.HAYA_POST_ENABLED || "false") !== "true") {
+  if (page === "haya" && !pagePostEnabled(env, "haya")) {
     log("burst_skip", { ...base, reason: "haya-no-publish (check-only)" });
     return { posted: 0, reason: "haya-no-publish" };
   }
@@ -12588,7 +12603,7 @@ async function runBurst(env, page, date, planned) {
   // for News via /burst. Default "true" so a missing var never
   // blocks News by accident. Flip back to "true" only on the
   // owner's order.
-  if (page === "news" && (env.NEWS_POST_ENABLED || "true") !== "true") {
+  if (page === "news" && !pagePostEnabled(env, "news")) {
     log("burst_skip", { ...base, reason: "news-no-publish" });
     return { posted: 0, reason: "news-no-publish" };
   }
@@ -12597,7 +12612,7 @@ async function runBurst(env, page, date, planned) {
   // for Sports via /burst. Default "false" (FAIL-CLOSED, goalbot B1
   // strictness): an unset var stops Sports too. Flip back to "true"
   // only on the owner's order.
-  if (page === "sports" && (env.SPORTS_POST_ENABLED || "false") !== "true") {
+  if (page === "sports" && !pagePostEnabled(env, "sports")) {
     log("burst_skip", { ...base, reason: "sports-no-publish" });
     return { posted: 0, reason: "sports-no-publish" };
   }
@@ -12685,7 +12700,7 @@ async function runDeskPost(env, page, date, desk, message, link, idemKey, editio
   // News-only by route validation, so a disabled News flag blocks
   // every desk post. Default "true"; flip back only on the owner's
   // order.
-  if (page === "news" && (env.NEWS_POST_ENABLED || "true") !== "true") {
+  if (page === "news" && !pagePostEnabled(env, "news")) {
     log("desk_blocked", { ...base, reason: "news-no-publish" });
     return { http: 503, body: { page, date, status: "blocked", reason: "news-no-publish", idempotency_key: idemKey } };
   }
@@ -12843,7 +12858,7 @@ async function runSlot(env, page, slot, attempt, dateOverride) {
   // this skip — they call runSlot and this check decides. Flip the
   // flag back to "false" (wrangler.toml [vars]) to re-disable Haya
   // posting everywhere at once.
-  if (page === "haya" && (env.HAYA_POST_ENABLED || "false") !== "true") {
+  if (page === "haya" && !pagePostEnabled(env, "haya")) {
     log("slot_skip", { ...base, reason: "haya-no-publish (check-only)" });
     return { ok: false, reason: "haya-no-publish" };
   }
@@ -12853,7 +12868,7 @@ async function runSlot(env, page, slot, attempt, dateOverride) {
   // posts for News (slots, /slot-check, sweep, /run, manual).
   // Default "true" so a missing var never blocks News by accident.
   // Flip back to "true" only on the owner's order.
-  if (page === "news" && (env.NEWS_POST_ENABLED || "true") !== "true") {
+  if (page === "news" && !pagePostEnabled(env, "news")) {
     log("slot_skip", { ...base, reason: "news-no-publish" });
     return { ok: false, reason: "news-no-publish" };
   }
@@ -12864,7 +12879,7 @@ async function runSlot(env, page, slot, attempt, dateOverride) {
   // Default "false" (FAIL-CLOSED, goalbot B1 strictness): an unset
   // var stops Sports too. Flip back to "true" only on the owner's
   // order.
-  if (page === "sports" && (env.SPORTS_POST_ENABLED || "false") !== "true") {
+  if (page === "sports" && !pagePostEnabled(env, "sports")) {
     log("slot_skip", { ...base, reason: "sports-no-publish" });
     return { ok: false, reason: "sports-no-publish" };
   }
@@ -17398,7 +17413,7 @@ async function runBreaking(env, opts = {}) {
   // Preview mode does not post, so it bypasses this gate exactly like
   // BREAKING_ENABLED above. Flip back to "true" only on the owner's
   // order.
-  if (!preview && (env.SPORTS_POST_ENABLED || "false") !== "true") {
+  if (!preview && !pagePostEnabled(env, "sports")) {
     log("breaking_skip", { ...base, reason: "sports-no-publish" });
     return { ok: false, reason: "sports-no-publish" };
   }
@@ -18268,15 +18283,11 @@ export default {
       const nowMs = Date.now();
       // O-NEW2: per-page post-enabled signal for the CircleCI slot gate
       // (the haya gate reads it as `post_enabled` on this same response,
-      // atomic with the slot read). Defaults are runSlot steps 3b/3c/3d's
-      // (haya false / news true / sports false) — computed here, NOT via
-      // backstopPageStopped(), whose missing-var semantics (missing =
-      // enabled for every page) disagree with step 3b for haya/sports.
-      // Env vars are read at request time, so the value is immune to
-      // the KV eventual-consistency window.
-      const postEnabled = p.page === "haya" ? (env.HAYA_POST_ENABLED || "false") === "true"
-        : p.page === "news" ? (env.NEWS_POST_ENABLED || "true") === "true"
-        : (env.SPORTS_POST_ENABLED || "false") === "true";
+      // atomic with the slot read). Computed via pagePostEnabled() — the
+      // single source of truth (defaults haya false / news true / sports
+      // false, runSlot steps 3b/3c/3d). Env vars are read at request
+      // time, so the value is immune to the KV eventual-consistency window.
+      const postEnabled = pagePostEnabled(env, p.page);
       const key = slotKey(p.page, p.date, p.slot);
       let state = null;
       if (env && env[SLOT_DO_BINDING]) {
