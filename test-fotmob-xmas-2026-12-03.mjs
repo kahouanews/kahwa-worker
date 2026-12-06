@@ -25,9 +25,9 @@ function check(name, cond) {
 }
 const eq = (a, b) => a === b;
 
-const FOO = "production:2e6209295465638759b4e7bdbf103653b78d919c";
-const BT = "1796219728594";
-const SALT = "7904890c1fc8d1be61e1f96b5de3c1c1516c8195448754e907086f5d4b5e10f4";
+const FOO = "production:edf0a35fc44505537e6c0141bc19582a03ffb240";
+const BT = "1796391363542";
+const SALT = "b0373f4d0743707732472d658ccc12ff7577eca80b90710e21b9b814883c99ea";
 
 // Independent re-implementation (node:crypto) of the header, used to
 // verify the worker's output without trusting its own MD5.
@@ -58,13 +58,13 @@ check("md5 unicode vs node:crypto",
 // ---------- (2) golden vectors (exact) ----------
 check("golden 1 matches?date=20261203 code=1796283937039",
   eq(fotmobXmas("/api/data/matches?date=20261203", 1796283937039),
-    "eyJib2R5Ijp7InVybCI6Ii9hcGkvZGF0YS9tYXRjaGVzP2RhdGU9MjAyNjEyMDMiLCJjb2RlIjoxNzk2MjgzOTM3MDM5LCJmb28iOiJwcm9kdWN0aW9uOjJlNjIwOTI5NTQ2NTYzODc1OWI0ZTdiZGJmMTAzNjUzYjc4ZDkxOWMiLCJidWlsZFRpbWUiOiIxNzk2MjE5NzI4NTk0In0sInNpZ25hdHVyZSI6Ijg5ODJFQTlFNThCNjc0QjRERENBOUYzQTlFMEYwNzk0In0="));
+    "eyJib2R5Ijp7InVybCI6Ii9hcGkvZGF0YS9tYXRjaGVzP2RhdGU9MjAyNjEyMDMiLCJjb2RlIjoxNzk2MjgzOTM3MDM5LCJmb28iOiJwcm9kdWN0aW9uOmVkZjBhMzVmYzQ0NTA1NTM3ZTZjMDE0MWJjMTk1ODJhMDNmZmIyNDAiLCJidWlsZFRpbWUiOiIxNzk2MzkxMzYzNTQyIn0sInNpZ25hdHVyZSI6IjIyRDE2NUQwNzc1QjgzN0FEMkVGMThGNzA1MDI3REQ5In0="));
 check("golden 2 same url code=1700000000000",
   eq(fotmobXmas("/api/data/matches?date=20261203", 1700000000000),
-    "eyJib2R5Ijp7InVybCI6Ii9hcGkvZGF0YS9tYXRjaGVzP2RhdGU9MjAyNjEyMDMiLCJjb2RlIjoxNzAwMDAwMDAwMDAwLCJmb28iOiJwcm9kdWN0aW9uOjJlNjIwOTI5NTQ2NTYzODc1OWI0ZTdiZGJmMTAzNjUzYjc4ZDkxOWMiLCJidWlsZFRpbWUiOiIxNzk2MjE5NzI4NTk0In0sInNpZ25hdHVyZSI6IjcxRkY0QjJGNzU4RDIzRDRBNzBDM0RDMTA3QjFBMUZBIn0="));
+    "eyJib2R5Ijp7InVybCI6Ii9hcGkvZGF0YS9tYXRjaGVzP2RhdGU9MjAyNjEyMDMiLCJjb2RlIjoxNzAwMDAwMDAwMDAwLCJmb28iOiJwcm9kdWN0aW9uOmVkZjBhMzVmYzQ0NTA1NTM3ZTZjMDE0MWJjMTk1ODJhMDNmZmIyNDAiLCJidWlsZFRpbWUiOiIxNzk2MzkxMzYzNTQyIn0sInNpZ25hdHVyZSI6IjFGODlBNjVEN0JGMTIyMkJEQjY2REJFQUQyQTlENzdBIn0="));
 check("golden 3 matchDetails?matchId=5795528 code=1796283937039",
   eq(fotmobXmas("/api/data/matchDetails?matchId=5795528", 1796283937039),
-    "eyJib2R5Ijp7InVybCI6Ii9hcGkvZGF0YS9tYXRjaERldGFpbHM/bWF0Y2hJZD01Nzk1NTI4IiwiY29kZSI6MTc5NjI4MzkzNzAzOSwiZm9vIjoicHJvZHVjdGlvbjoyZTYyMDkyOTU0NjU2Mzg3NTliNGU3YmRiZjEwMzY1M2I3OGQ5MTljIiwiYnVpbGRUaW1lIjoiMTc5NjIxOTcyODU5NCJ9LCJzaWduYXR1cmUiOiI0RjYyNDI3MTQwRkUwQjU2Njk3MEQwQUM4RENBMEQxMiJ9"));
+    "eyJib2R5Ijp7InVybCI6Ii9hcGkvZGF0YS9tYXRjaERldGFpbHM/bWF0Y2hJZD01Nzk1NTI4IiwiY29kZSI6MTc5NjI4MzkzNzAzOSwiZm9vIjoicHJvZHVjdGlvbjplZGYwYTM1ZmM0NDUwNTUzN2U2YzAxNDFiYzE5NTgyYTAzZmZiMjQwIiwiYnVpbGRUaW1lIjoiMTc5NjM5MTM2MzU0MiJ9LCJzaWduYXR1cmUiOiJFNjk2RkM0NjAwOTBDQTFDRDAzRTZDMTMzMDAyRjM2NiJ9"));
 check("x-mas matches independent node:crypto recomputation (fresh code)",
   eq(fotmobXmas("/api/data/matches?date=20261203", 1796283937039), xmasRef("/api/data/matches?date=20261203", 1796283937039)));
 
