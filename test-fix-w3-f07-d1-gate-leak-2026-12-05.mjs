@@ -13,7 +13,7 @@
 // this file never goes date-stale (unlike the TOKENFREE daily-cap
 // check, which seeds 2026-12-04 and fails once today moves on).
 import {
-  backstopGateLeakScan, backstopPageStopped, backstopFingerprint,
+  backstopGateLeakScan, pageStopped, backstopFingerprint,
   backstopResetLedgerCache, BACKSTOP_GATE_LEAK_STOP_MS,
 } from "./worker.js";
 
@@ -116,15 +116,43 @@ const ERROR_NODE = node("err-1", SPORTS_CH, "2026-12-05T10:30:00Z", "errored pos
 const HAYA_NODE = node("haya-1", HAYA_CH, "2026-12-05T10:00:00Z", "live haya post");
 
 // --- 0. Constants + page-stopped semantics ---
+// BACKSTOP-D1-ALIGN (trio FINAL 3/3): the scan now reads the shared
+// pageStopped() (step-3b defaults: haya false / news true / sports false).
+// Missing haya/sports count as STOPPED (fail-closed); only missing news
+// counts as enabled. The old "(same as inline gates)" label was false
+// for 2 of 3 pages — it is replaced by the accurate split below.
 check("stop constant is the 4 Dec 00:54 CET bulletin stop", BACKSTOP_GATE_LEAK_STOP_MS === Date.parse(STOP_ISO), String(BACKSTOP_GATE_LEAK_STOP_MS));
 {
   const { env } = makeEnv([]);
-  check("sports stopped (var false)", backstopPageStopped(env, "sports") === true);
-  check("news stopped (var false)", backstopPageStopped(env, "news") === true);
-  check("haya enabled (var true)", backstopPageStopped(env, "haya") === false);
-  const missing = { ...env };
-  delete missing.NEWS_POST_ENABLED;
-  check("missing var counts as enabled (same as inline gates)", backstopPageStopped(missing, "news") === false);
+  check("sports stopped (var false)", pageStopped(env, "sports") === true);
+  check("news stopped (var false)", pageStopped(env, "news") === true);
+  check("haya enabled (var true)", pageStopped(env, "haya") === false);
+  const missingNews = { ...env };
+  delete missingNews.NEWS_POST_ENABLED;
+  check("missing news -> enabled (news default true)", pageStopped(missingNews, "news") === false);
+  const missingHaya = { ...env };
+  delete missingHaya.HAYA_POST_ENABLED;
+  check("missing haya -> stopped (fail-closed default)", pageStopped(missingHaya, "haya") === true);
+  const missingSports = { ...env };
+  delete missingSports.SPORTS_POST_ENABLED;
+  check("missing sports -> stopped (fail-closed default)", pageStopped(missingSports, "sports") === true);
+  const emptySports = { ...env, SPORTS_POST_ENABLED: "" };
+  check("empty sports var -> stopped (empty folds to default)", pageStopped(emptySports, "sports") === true);
+}
+
+// --- 0b. §2.7 scenario: a deleted SPORTS_POST_ENABLED must NOT blind the scan ---
+// Before the fix the scan computed stopped = [news] only; after the fix it
+// must include sports, so a post arriving through an external path after a
+// Sports stop is still detected.
+{
+  backstopResetLedgerCache();
+  const { env, fetchFn } = makeEnv([]);
+  delete env.SPORTS_POST_ENABLED;
+  const r = await backstopGateLeakScan(env, { nowMs: NOW, fetchFn });
+  check("0b deleted SPORTS_POST_ENABLED: scan still runs", r.scanned === true, JSON.stringify(r));
+  check("0b deleted SPORTS_POST_ENABLED: pages include sports", r.pages.includes("sports"), JSON.stringify(r.pages));
+  check("0b deleted SPORTS_POST_ENABLED: pages still include news", r.pages.includes("news"), JSON.stringify(r.pages));
+  check("0b deleted SPORTS_POST_ENABLED: haya still not scanned (var true)", !r.pages.includes("haya"), JSON.stringify(r.pages));
 }
 
 // --- 1. Pre-stop nodes never alarm (incl. error-status + Haya filtering) ---
