@@ -6039,6 +6039,132 @@ function awardTeamLatin() {
   }
   return _awardTeamLatin;
 }
+// W7-W2-N1 (trio FINAL 3/3, option (a), 6 Dec 2026): particle surnames
+// ("van", "de", "der", "van der", ...) break the award-name extractor —
+// the old phrase regex required CONSECUTIVE capitalised words, so a
+// lowercase particle split the name ("Virgil van Dijk" -> phantom
+// "Dijk William" across the comma; "Kevin De Bruyne" vanished — "De"
+// is 2 letters). The merged design (comparison §8) absorbs particles
+// into the phrase run, segments on list boundaries, dedupes by
+// tail-subset + particle-agreement (longest wins), and fails closed
+// with a named reason when an unknown inter-cap token is the plausible
+// cause of a count shortfall. All three models' stated CAP regexes
+// were proven wrong by execution (comparison §5) — the class below is
+// the comparison's CORRECTED class (§8.4), proven by V12.
+// Frozen tables (§8.9): AWARD_NAME_PARTICLES + AWARD_AR_PARTICLES are
+// co-located consts; the test file asserts every Latin particle has a
+// non-empty Arabic row.
+const AWARD_NAME_PARTICLES = new Set(["van", "von", "de", "du", "di", "da", "del", "des", "dos", "do", "das", "den", "der", "ter", "ten", "af", "av", "la", "le", "lo", "zu", "d'", "l'", "o'"]);
+// Two-token particles: token-pair key (lowercase, edge apostrophes
+// stripped) -> canonical display form. The pair check runs BEFORE the
+// single-particle check so "van 't" ("'t" is no single particle) and
+// "de los" ("los" is none) still join.
+const AWARD_NAME_PARTICLE_PAIRS = new Map([
+  ["van der", "van der"], ["van den", "van den"], ["van de", "van de"],
+  ["van t", "van 't"], ["van het", "van het"],
+  ["von der", "von der"], ["von den", "von den"],
+  ["de la", "de la"], ["de las", "de las"], ["de los", "de los"], ["de le", "de le"],
+]);
+// Merged Arabic table (comparison §4): GPT's table + Fable's "دى" as an
+// extra "de" variant; "al"/"bin"/"ibn" rows dropped with the Latin list.
+// Extra rows vs §4 (regular-pattern transliterations, so the §8.9 sync
+// test holds for every Latin particle): "des" -> "ديس" (cf. das->داس,
+// dos->دوس); "lo" -> "لو" (Giovani Lo Celso); elided "d'" -> "دي" (it
+// IS "de"), "l'" -> "لا"/"لو", "o'" -> "أو" (they surface glued in
+// Arabic — "دامبروزيو", "أوبراين" — the row covers the separated
+// spelling). Second elements of pairs ("las"/"los"/"het"/"'t") have no
+// row: they are dropped as a unit on the Latin side.
+const AWARD_AR_PARTICLES = {
+  van: ["فان", "ڤان"], von: ["فون", "ڤون"],
+  de: ["دي", "دى"], du: ["دي", "دى"], di: ["دي", "دى"],
+  der: ["دير"], den: ["دن", "دين"],
+  del: ["ديل", "ديلا", "دلا"], della: ["ديل", "ديلا", "دلا"], dalla: ["ديل", "ديلا", "دلا"],
+  da: ["دا", "داس", "دوس", "دو"], das: ["دا", "داس", "دوس", "دو"],
+  dos: ["دا", "داس", "دوس", "دو"], do: ["دا", "داس", "دوس", "دو"],
+  des: ["ديس"],
+  la: ["لا", "لو"], le: ["لا", "لو"], lo: ["لو"],
+  zu: ["تسو", "زو"], af: ["آف", "آڤ"], av: ["آف", "آڤ"],
+  ter: ["تير", "تن"], ten: ["تير", "تن"],
+  "d'": ["دي"], "l'": ["لا", "لو"], "o'": ["أو"],
+};
+const AWARD_AR_PARTICLE_MAP = new Map();
+for (const [lat, ars] of Object.entries(AWARD_AR_PARTICLES)) {
+  for (const a of ars) {
+    const k = normArKey(a);
+    if (!AWARD_AR_PARTICLE_MAP.has(k)) AWARD_AR_PARTICLE_MAP.set(k, new Set());
+    AWARD_AR_PARTICLE_MAP.get(k).add(lat);
+  }
+}
+// Merged BOUNDARY (§6): Arabic class + parens; NO newline split (the
+// Arabic-side comment at extractAwardArWindows forbids it with a stated
+// reason) and NO apostrophe in the class (it would destroy O'Brien /
+// D'Ambrosio before matching). Word separators: and / & / (GPT only).
+const AWARD_NAME_BOUNDARY = /[.!…,:;–—()\[\]]+/;
+const AWARD_NAME_WORD_SEP = /\s+(?:and|&|\/)\s+/gi;
+// CORRECTED CAP class (§8.4): capitalised token of >=3 letters
+// (\p{Lu} + 2+ lowercase/combining marks), allowing ONE internal hyphen
+// joining a second capitalised run (Alexander-Arnold), ONE internal
+// '/’ between letters (O'Brien, D'Ambrosio), and ONE internal capital
+// after 1+ lowercase letters (McGregor, MacLeod). Composed accents fall
+// under \p{Lu}/\p{Ll}; \p{M} adds decomposed (NFD) forms only.
+const AWARD_CAP_SRC = "\\p{Lu}\\p{M}*(?:[\\p{Ll}\\p{M}]{2,}(?:-\\p{Lu}\\p{M}*[\\p{Ll}\\p{M}]{2,})?|[\\p{Ll}\\p{M}]+\\p{Lu}\\p{M}*[\\p{Ll}\\p{M}]{2,}|['’]\\p{Lu}\\p{M}*[\\p{Ll}\\p{M}]{2,})";
+const AWARD_CAP_RE = new RegExp("^" + AWARD_CAP_SRC + "$", "u");
+const AWARD_WORD_RE = /[\p{L}\p{M}'’\-]+/gu;
+function awardIsCap(tok) { return AWARD_CAP_RE.test(tok); }
+function awardStripEdge(tok) { return String(tok || "").replace(/^['’\-]+|['’\-]+$/g, ""); }
+function awardLow(tok) { return normLatin(awardStripEdge(tok)); }
+// Split a canonical (or ratings) name into non-particle tokens +
+// particle set, for the §2 dedupe rule and the §4 agreement check.
+// Pair particles count as one particle (canonical display form).
+function awardNameParts(name) {
+  const toks = String(name || "").split(/\s+/).filter(Boolean);
+  const nonPart = [];
+  const particles = new Set();
+  for (let i = 0; i < toks.length; i++) {
+    if (i + 1 < toks.length) {
+      const pair = AWARD_NAME_PARTICLE_PAIRS.get(awardLow(toks[i]) + " " + awardLow(toks[i + 1]));
+      if (pair) { particles.add(pair); i++; continue; }
+    }
+    const low = awardLow(toks[i]);
+    if (AWARD_NAME_PARTICLES.has(low)) { particles.add(low); continue; }
+    nonPart.push(low);
+  }
+  return { nonPart, particles };
+}
+// §2 dedupe (GPT's rule, adopted): two forms collide iff the shorter
+// one's non-particle tokens are a contiguous TAIL subset of the
+// longer's AND the particles agree (absent particle agrees; two
+// non-empty particle sets agree iff they share at least one particle).
+// Longest canonical wins. This is what keeps "Frenkie de Jong" and
+// "Luuk de Jong" as TWO persons (neither tail-subsets the other).
+function awardNameCollides(a, b) {
+  const s = a.nonPart.length <= b.nonPart.length ? a : b;
+  const l = s === a ? b : a;
+  if (s.nonPart.length === 0 || s.nonPart.length > l.nonPart.length) return false;
+  const tail = l.nonPart.slice(l.nonPart.length - s.nonPart.length);
+  if (!s.nonPart.every((t, i) => t === tail[i])) return false;
+  if (s.particles.size === 0 || l.particles.size === 0) return true;
+  for (const p of s.particles) if (l.particles.has(p)) return true;
+  return false;
+}
+function awardDedupeNames(names) {
+  const parsed = names.map((n, idx) => ({ name: n, idx, ...awardNameParts(n) }));
+  const byLen = [...parsed].sort((a, b) => (b.nonPart.length + b.particles.size) - (a.nonPart.length + a.particles.size) || a.idx - b.idx);
+  const kept = [];
+  for (const cand of byLen) {
+    if (kept.some((k) => awardNameCollides(cand, k))) continue;
+    kept.push(cand);
+  }
+  return kept.sort((a, b) => a.idx - b.idx).map((k) => k.name);
+}
+// Unknown inter-cap tokens recorded by the last extractAwardLatinNames
+// call (§3): a lowercase 1–5-letter token, or a capitalised 2-letter
+// token, flanked by two CAPs and not a listed particle. Recorded, not
+// fired on sight — the gate fires the reason only when named !== claimed
+// (a prose "Dijk met Saliba" records "met" but never refuses on it
+// while the count is complete). Reset on every call.
+let _awardUnknownParticles = [];
+function awardUnknownParticles() { return [..._awardUnknownParticles]; }
 function extractAwardLatinNames(item) {
   // w6w26: the title/description join needs a sentence boundary —
   // with a bare space, a capitalised run spans the join and the
@@ -6046,18 +6172,68 @@ function extractAwardLatinNames(item) {
   // ("Jude Bellingham" + "Real Madrid ..." became the phantom name
   // "Jude Bellingham Real Madrid"), which broke the exact-11
   // extractSourceXi gate. A period can never occur inside a name.
+  // W7-W2-N1 §8.2: segment FIRST on the merged BOUNDARY (+ word
+  // separators) so no phrase can ever span a comma/list boundary —
+  // the "Dijk William" phantom cannot form.
   const src = (item?.title || "") + " . " + slotSourceText(item || {});
-  const phrases = src.match(/\p{Lu}\p{Ll}{2,}(?: \p{Lu}\p{Ll}{2,})+/gu) || [];
+  _awardUnknownParticles = [];
+  const segments = src.split(AWARD_NAME_BOUNDARY).flatMap((s) => s.split(AWARD_NAME_WORD_SEP));
+  const found = [];
+  for (const seg of segments) {
+    const toks = [...String(seg).matchAll(AWARD_WORD_RE)].map((m) => awardStripEdge(m[0])).filter(Boolean);
+    // §3 recording pass: inter-cap unknown tokens only.
+    for (let i = 1; i + 1 < toks.length; i++) {
+      const t = toks[i];
+      if (AWARD_NAME_PARTICLES.has(awardLow(t))) continue;
+      const lowerShort = /^[\p{Ll}\p{M}]{1,5}$/u.test(t);
+      const capTwo = /^\p{Lu}\p{M}?[\p{Ll}\p{M}]$/u.test(t);
+      if (!lowerShort && !capTwo) continue;
+      if (awardIsCap(toks[i - 1]) && awardIsCap(toks[i + 1])) {
+        if (!_awardUnknownParticles.includes(t)) _awardUnknownParticles.push(t);
+      }
+    }
+    // §8.3 phrase grammar: NAME := CAP (" " (CAP | PART))+, last token
+    // CAP, >= 2 CAP tokens. A run ending on a particle is rejected.
+    // A token that is both a CAP and a particle ("Van", 3 letters)
+    // counts as a CAP for the run but canonicalises lowercased (so
+    // surname-only "Van Dijk" works as a phrase and dedupes into
+    // "Virgil van Dijk"); "De" (2 letters) is particle-only, so
+    // surname-only "De Bruyne" is NOT a phrase case — it arrives via
+    // the ratings path and dedupes under §2.
+    let i = 0;
+    while (i < toks.length) {
+      if (!awardIsCap(toks[i])) { i++; continue; }
+      const parts = [{ text: toks[i], particle: false }];
+      let caps = 1, lastIsCap = true, j = i;
+      while (j + 1 < toks.length) {
+        const nx = toks[j + 1];
+        if (awardIsCap(nx)) { parts.push({ text: nx, particle: false }); caps++; lastIsCap = true; j++; continue; }
+        if (j + 2 < toks.length) {
+          const pair = AWARD_NAME_PARTICLE_PAIRS.get(awardLow(nx) + " " + awardLow(toks[j + 2]));
+          if (pair) { parts.push({ text: pair, particle: true }); lastIsCap = false; j += 2; continue; }
+        }
+        if (AWARD_NAME_PARTICLES.has(awardLow(nx))) { parts.push({ text: awardLow(nx), particle: true }); lastIsCap = false; j++; continue; }
+        break;
+      }
+      if (lastIsCap && caps >= 2) {
+        const canon = parts.map((p) => (p.particle ? p.text : (AWARD_NAME_PARTICLES.has(awardLow(p.text)) ? awardLow(p.text) : p.text))).join(" ");
+        found.push(canon);
+      }
+      i = j + 1;
+    }
+  }
   const out = [];
-  for (const p of phrases) {
+  for (const p of found) {
     const norm = normLatin(p);
     if (awardTeamLatin().has(norm)) continue;
     const toks = norm.split(/[^a-z0-9]+/).filter(Boolean);
     if (toks.length < 2) continue;
-    if (toks.some((t) => AWARD_NAME_STOP.has(t))) continue;
-    if (!out.includes(p)) out.push(p);
+    // Stopwords apply to NON-particle tokens only: a "de la" particle
+    // must not trip the "la" (La Liga) stopword.
+    if (awardNameParts(p).nonPart.some((t) => AWARD_NAME_STOP.has(t))) continue;
+    out.push(p);
   }
-  return out;
+  return awardDedupeNames(out);
 }
 function awardSkel(s) { return String(s || "").replace(/j/g, "g").replace(/h/g, ""); }
 function awardNameMatches(arWindow, latinName) {
@@ -6066,17 +6242,41 @@ function awardNameMatches(arWindow, latinName) {
   // ق→ك (Arabic writes Latin S as ز in "روزاريو"/"إيزاك" and Latin K
   // as ق in "شرقي" for Cherki). Only adds matches — a draft naming
   // nobody still scores named=0.
+  // W7-W2-N1 §8.6: drop particle tokens on BOTH sides before comparing
+  // (Arabic alias table + Latin PART), then the particle-agreement
+  // check: when BOTH sides carry particles, at least one alias-table
+  // pair must agree. A particle-only Arabic window can never match
+  // (it drops to an empty skeleton). When the Latin side carries no
+  // particle (ratings surname-only, e.g. "Bruyne"), the check is
+  // skipped — the drop-first comparison alone decides.
   const fold = (t) => awardSkel(t).replace(/z/g, "s").replace(/q/g, "k");
-  const at = [...arNameSkeleton(arWindow), ...arNameSkeletonKeepAl(arWindow)].map(fold);
-  const lt = latinNameSkeleton(latinName).map(fold);
+  const arToks = String(arWindow || "").split(/\s+/).filter(Boolean);
+  const arParticles = new Set();
+  const arKept = [];
+  for (const t of arToks) {
+    const g = AWARD_AR_PARTICLE_MAP.get(normArKey(t));
+    if (g) { for (const lat of g) arParticles.add(lat); continue; }
+    arKept.push(t);
+  }
+  const arKeptStr = arKept.join(" ");
+  const at = [...arNameSkeleton(arKeptStr), ...arNameSkeletonKeepAl(arKeptStr)].map(fold);
+  const lt = latinNameSkeleton(latinName, true).map(fold);
+  let hit = false;
   for (const na of at) {
     if (na.length < 2) continue;
     for (const nl of lt) {
       if (nl.length < 2) continue;
-      if (skelTokenMatch(na, nl)) return true;
+      if (skelTokenMatch(na, nl)) { hit = true; break; }
     }
+    if (hit) break;
   }
-  return false;
+  if (!hit) return false;
+  const latParts = awardNameParts(latinName).particles;
+  if (arParticles.size > 0 && latParts.size > 0) {
+    for (const p of arParticles) if (latParts.has(p)) return true;
+    return false;
+  }
+  return true;
 }
 // Arabic-source fallback stopwords: function words, football generics
 // ("نجم", "مهاجم" — the nameless audit drafts hide behind those),
@@ -6148,16 +6348,18 @@ function extractAwardArWindows(text) {
 function countNamedSourcePersons(headline, body, item) {
   const draft = normTemporalAr((headline || "") + " " + (body || ""));
   const srcEn = (item?.title || "") + " " + slotSourceText(item || {});
-  const latinNames = extractAwardLatinNames(item);
+  let latinNames = extractAwardLatinNames(item);
   // Surname-only source names (audit F5 probe): ratings lists print
   // "Bellingham 8.9", so extractAwardLatinNames (2+ tokens) sees
   // only "Logan Costa" in a Sofascore XI and a draft sharing 5
   // players with it scores named=0 — refused as nameless for the
   // wrong reason. The "Name rating" pairs supply the missing names;
   // the XI-set check below is the one that must judge the draft.
-  for (const [norm, r] of extractSourceRatings(srcEn)) {
-    if (!latinNames.some((n) => normLatin(n) === norm)) latinNames.push(r.name);
-  }
+  // W7-W2-N1 §8.5: ratings surnames dedupe into full names under the
+  // same tail-subset + particle-agreement rule ("Dijk 8.5" + "Virgil
+  // van Dijk" = one person, not two).
+  for (const [norm, r] of extractSourceRatings(srcEn)) latinNames.push(r.name);
+  latinNames = awardDedupeNames(latinNames);
   let named = 0;
   if (latinNames.length > 0) {
     const draftLatin = ((headline || "") + " " + (body || "")).match(/\p{Lu}\p{Ll}{2,}(?: \p{Lu}\p{Ll}{2,})+/gu) || [];
@@ -6239,12 +6441,15 @@ function extractSourceXi(item) {
   const src = (item?.title || "") + " " + slotSourceText(item || {});
   const isTotwSrc = AWARD_TOTW_SRC_RE.test(src) || /تشكيل[ةه]/.test(normTemporalAr(src));
   if (!isTotwSrc) return null;
-  const byNorm = new Map();
-  for (const n of extractAwardLatinNames(item)) byNorm.set(normLatin(n), n);
+  const allNames = [...extractAwardLatinNames(item)];
   const ratings = extractSourceRatings(src);
-  for (const [norm, r] of ratings) if (!byNorm.has(norm)) byNorm.set(norm, r.name);
-  if (byNorm.size !== 11) return null;
-  return { names: [...byNorm.values()], ratings };
+  for (const r of ratings.values()) allNames.push(r.name);
+  // W7-W2-N1 §8.5: dedupe the union BEFORE the exact-11 gate — a ratings
+  // surname ("Dijk") and its full name ("Virgil van Dijk") are one
+  // person; without this the union is 12 and the gate fails open.
+  const names = awardDedupeNames(allNames);
+  if (names.length !== 11) return null;
+  return { names, ratings };
 }
 // Skeleton-subsequence helper for the XI matcher (audit F5): the
 // shorter skeleton (>= 3 chars) must appear in order inside the
@@ -6339,6 +6544,24 @@ function extractDraftXiPlayers(headline, body, sourceNames = []) {
     const k = normArKey(t).replace(/^ال/, "");
     return AWARD_AR_STOP.has(k) || awardTeamArToks().has(k) || AWARD_AR_STOP.has(normArKey(t)) || awardTeamArToks().has(normArKey(t));
   };
+  // W7-W2-N1 apply correction (execution-proven 6 Dec 2026, NOT in the
+  // trio comparison — its V5 "missing-2 on Trent Alexander" attribution
+  // is wrong: Trent matches; the missing-2 are [Virgil Dijk, Martin
+  // Odegaard]): a 2-token draft name was dropped when EITHER token
+  // merely occurred inside SOME team name — "مارتن" is a token of the
+  // team phrase "سينت مارتن" (Saint Martin), so EVERY Martin
+  // (Odegaard, ...) vanished from draft XI parsing and step 5 could
+  // never pass on the probe-5 fixture. Root cause, not the fixture:
+  // the TEAM check for a 2-token name must be phrase-level (the whole
+  // name IS a team), while the generic-word check stays token-level
+  // ("نجم الفريق" still drops on "نجم"). The 1-token branch keeps
+  // stopish as-is (a single token that IS a team name must drop).
+  // Fail-closed direction: a garbled 2-token name that is not a team
+  // phrase is now kept and lands in step 5 as an extra (refuse).
+  const stopwordish = (t) => {
+    const k = normArKey(t).replace(/^ال/, "");
+    return AWARD_AR_STOP.has(k) || AWARD_AR_STOP.has(normArKey(t));
+  };
   for (const seg of clean.split(/[\n،,;؛:.\-]/)) {
     const toks = [...seg.matchAll(/[\u0600-\u06FF]+/g)].map((m) => m[0]);
     if (toks.length === 0) continue;
@@ -6356,7 +6579,8 @@ function extractDraftXiPlayers(headline, body, sourceNames = []) {
       continue;
     }
     const name = rest.slice(0, 2);
-    if (name.some((t) => stopish(t))) continue;
+    if (name.some((t) => stopwordish(t))) continue;
+    if (awardTeamAr().has(normArKey(name.join(" ")))) continue;
     const n = name.join(" ");
     if (!out.includes(n)) out.push(n);
   }
@@ -6481,7 +6705,18 @@ function checkAwardNames(headline, body, item) {
     const xiAt = bodyXiAt === -1 ? -1 : bodyXiAt;
     const digitClaim = digitMatches.find((m) => xiAt === -1 || (m.index ?? 0) >= xiAt);
     if (digitClaim) claimed = +digitClaim[1];
-    if (claimed !== null && claimed !== named) return { ok: false, reason: "award-count", bad: ["award:count-claimed-" + claimed + "-named-" + named] };
+    if (claimed !== null && claimed !== named) {
+      // W7-W2-N1 §8.8: fail closed with the named cause — the new reason
+      // fires ONLY when named !== claimed AND an unknown inter-cap token
+      // was recorded (the token is a plausible cause of the shortfall).
+      // The `reason` keeps the stable "award-count" value (existing
+      // consumers key on it); the token names the cause in `bad`, where
+      // every `award:*` detail token lives. Outcome unchanged: re-pick.
+      const bad = ["award:count-claimed-" + claimed + "-named-" + named];
+      const unknown = awardUnknownParticles();
+      if (unknown.length) bad.unshift("award:unknown-particle:" + unknown[0]);
+      return { ok: false, reason: "award-count", bad };
+    }
     // (3) Label: an XI post must say which list it is.
     if (!AWARD_LABEL_RE.test(draft)) return { ok: false, reason: "award-unlabelled", bad: ["award:unlabelled-xi"] };
     // (4) List-mix: the draft must not attribute the XI to the other list.
@@ -14961,15 +15196,24 @@ function arNameSkeleton(name) {
     return dedupeConsonants(out);
   }).filter(Boolean);
 }
-function latinNameSkeleton(name) {
+function latinNameSkeleton(name, dropParticles) {
   // Fold the three ligatures/dotless-i normLatin leaves unfolded (NFKD has
   // no decomposition for them; fmNmBase already folds them the same way):
   // æ -> ae, œ -> oe, ı -> i. Without this the split below cuts the name
   // at those letters ("Lægreid" -> ["l","grd"]) and scorerNamesMatch fails.
   // normLatin already lowercases, so only the lowercase forms can occur.
+  // W7-W2-N1 §8.6: with dropParticles, PART tokens (singles + pair
+  // members, e.g. "van" in "van der") are removed before skeletonising;
+  // default false — every other caller keeps the old behaviour.
   const toks = normLatin(name).replace(/æ/g, "ae").replace(/œ/g, "oe").replace(/ı/g, "i").split(/[^a-z0-9]+/).filter(Boolean)
     .filter((t) => t !== "al" && t !== "el");
-  return toks.map((t) => {
+  const kept = [];
+  for (let i = 0; i < toks.length; i++) {
+    if (dropParticles && i + 1 < toks.length && AWARD_NAME_PARTICLE_PAIRS.has(toks[i] + " " + toks[i + 1])) { i++; continue; }
+    if (dropParticles && AWARD_NAME_PARTICLES.has(toks[i])) continue;
+    kept.push(toks[i]);
+  }
+  return kept.map((t) => {
     let out = "", i = 0;
     while (i < t.length) {
       const two = t.slice(i, i + 2);
@@ -18786,3 +19030,8 @@ export { runDeskPost };
 // FotMob x-mas header (2026-12-03): test-only named exports for
 // test-fotmob-xmas-2026-12-03.mjs. No runtime behaviour.
 export { fotmobMd5Hex, fotmobXmas, fotmobRelUrl, fotmobFetch, fotmobRederiveConstants, fotmobXmasConstsNow, fotmobResetXmasState, fmFetchJson, fetchFotMobNews, readCappedText, fetchCappedText };
+
+// W7-W2-N1 test surface (2026-12-06): named exports for the node test
+// harness (test-wave7-w2-n1-particles-2026-12-06.mjs) only. No runtime
+// behaviour.
+export { extractAwardLatinNames, countNamedSourcePersons, awardNameMatches, awardDedupeNames, awardNameParts, awardUnknownParticles, AWARD_NAME_PARTICLES, AWARD_AR_PARTICLES };
