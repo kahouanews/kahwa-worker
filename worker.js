@@ -12191,6 +12191,23 @@ function checkPublishFreshness(picked, isBreaking, nowMs, newerItems = []) {
 
 async function postPickedItem(env, page, date, picked, seen, recordKey, base, attempt, opts = {}) {
   const now = Date.now();
+  // U3-FIX (2026-12-07): SlotClaimDO mode flag (KV, kahwa:slotdo:worker).
+  // Read once per invocation; a read error fails CLOSED (same
+  // discipline as kahwa:off in runSlot step 1). "off" (default) is
+  // today's KV-only path; "shadow" makes the DO calls for real with
+  // KV authoritative; "enforce" makes the DO authoritative.
+  const slotDoModeRead = await readSlotDoMode(env, base);
+  if (!slotDoModeRead.ok) return { ok: false, reason: slotDoModeRead.reason };
+  const slotDoMode = slotDoModeRead.mode;
+  // Per-invocation owner token (U3 C8). In off mode the claim keeps
+  // the literal "worker" (byte-identical to today); burst records
+  // never claim at all (existing guard). runBreaking's base has no
+  // slot, so fall back to the recordKey for the token's slot label.
+  const slotLabel = (base && base.slot !== undefined && base.slot !== null && base.slot !== "")
+    ? String(base.slot)
+    : (recordKey.startsWith("slot:") ? recordKey.split(":")[3] : recordKey.split(":")[0]);
+  const slotDoOwner = slotDoMode === "off" ? "worker" : slotDoOwnerToken(page, slotLabel);
+  let slotDoLeaseUntil = null;
   // KV REDUCTION (2026-11-26, R1): burst records are write-only —
   // no `get(burstKey(...))` exists anywhere in this file, so nothing
   // dedups on them; burst dedup is the daily counter (countKey) +
@@ -12477,7 +12494,16 @@ async function postPickedItem(env, page, date, picked, seen, recordKey, base, at
     // Deliberately do NOT write a claim or a seen-hash in dry-run:
     // nothing was posted, so the real run must still be able to
     // pick this story.
-    if (!isBurstRecord) await env.KAHWA_STATE.put(recordKey, JSON.stringify({ page, status: "dry-run-done", leg: "worker", attempts: attempt, story_hash: picked.hash, updated_utc: now }), { expirationTtl: KV_TTL_SLOT_S }).catch(() => {});
+    const dryRunRecord = { page, status: "dry-run-done", leg: "worker", attempts: attempt, story_hash: picked.hash, updated_utc: now };
+    if (!isBurstRecord) await env.KAHWA_STATE.put(recordKey, JSON.stringify(dryRunRecord), { expirationTtl: KV_TTL_SLOT_S }).catch(() => {});
+    // U3 C5 (shadow mode, Haya only): exercise the DO path without
+    // publishing — claim -> renew -> release — then restore the
+    // dry-run-done record (the DO write-throughs overwrite it).
+    // Failures are swallowed (log-only, never blocking).
+    if (slotDoMode === "shadow" && page === "haya" && !isBurstRecord && recordKey.startsWith("slot:")) {
+      await slotDoDryRunExercise(env, recordKey, page, base).catch(() => {});
+      await env.KAHWA_STATE.put(recordKey, JSON.stringify(dryRunRecord), { expirationTtl: KV_TTL_SLOT_S }).catch(() => {});
+    }
     log("dry_run_post", { ...base, pageIdVar: meta.pageIdVar, corroborated: picked.corroborated, llm: !!llmText, message });
     // Dry-run photo probe (Voholabs leg proof): a dry-run slot that picks
     // an item WITH an image exercises the real callVoholabs once
@@ -12546,18 +12572,25 @@ async function postPickedItem(env, page, date, picked, seen, recordKey, base, at
   // P7-14: the Worker's own claim carries the contract's lease
   // fields (phase / owner / lease now+20 min) so every reader —
   // runSlot, sweep, /health, /slot-state via DO adoption — sees one
-  // uniform record shape. It is written straight to KV (not via the
-  // DO): the DO adopts it on first touch if the gate ever claims
-  // the same slot.
-  const claim = { page, status: "claimed", phase: "claimed", owner_token: "worker", lease_expires_at_ms: now + SLOT_LEASE_INITIAL_MS, leg: "worker", story_hash: picked.hash, story_title: picked.title, attempts: attempt, updated_utc: now };
+  // uniform record shape. U3-FIX: in shadow/enforce the claim goes
+  // through the DO (slotDoClaim); in off mode it is written straight
+  // to KV (not via the DO) as before — the DO adopts it on first
+  // touch if the gate ever claims the same slot.
+  const claim = { page, status: "claimed", phase: "claimed", owner_token: slotDoOwner, lease_expires_at_ms: now + SLOT_LEASE_INITIAL_MS, leg: "worker", story_hash: picked.hash, story_title: picked.title, attempts: attempt, updated_utc: now };
   // R1: burst keys skip the claim (nothing reads it); slot:/brk: keys
   // keep claim-before-post with fail-closed on write failure.
   if (!isBurstRecord) {
-    try {
-      await env.KAHWA_STATE.put(recordKey, JSON.stringify(claim), { expirationTtl: KV_TTL_SLOT_S });
-    } catch {
-      log("slot_abort", { ...base, reason: "KV claim write failed, failing closed" });
-      return { ok: false, reason: "KV claim failed" };
+    if (slotDoMode === "off") {
+      try {
+        await env.KAHWA_STATE.put(recordKey, JSON.stringify(claim), { expirationTtl: KV_TTL_SLOT_S });
+      } catch {
+        log("slot_abort", { ...base, reason: "KV claim write failed, failing closed" });
+        return { ok: false, reason: "KV claim failed" };
+      }
+    } else {
+      const claimed = await slotDoClaim(env, recordKey, claim, slotDoOwner, base, slotDoMode);
+      if (!claimed.ok) return { ok: false, reason: claimed.reason };
+      if (claimed.leaseUntil) slotDoLeaseUntil = claimed.leaseUntil;
     }
   }
   // Publish via the ordered scheduler chain (rank 0 = Graph API
@@ -12598,6 +12631,15 @@ async function postPickedItem(env, page, date, picked, seen, recordKey, base, at
   // the photo-hold record can carry it too: the sweep feed-checks
   // held records the same way it feed-checks failed ones.
   const headline = message.split("\n")[0].replace(/^[^\p{L}\p{N}]+/u, "").trim().slice(0, 80);
+  // U3 C3: exactly one renew, immediately before publishViaScheduler.
+  // The renew flips the row to phase `publishing` (DO-enforced,
+  // exactly-once) — after it, the row is never taken over, however
+  // old the lease. Burst records skip it (they never claimed).
+  if (!isBurstRecord && slotDoMode !== "off") {
+    const renewed = await slotDoRenew(env, recordKey, slotDoOwner, base, slotDoMode);
+    if (!renewed.ok) return { ok: false, reason: renewed.reason };
+    if (renewed.leaseUntil) slotDoLeaseUntil = renewed.leaseUntil;
+  }
   const fb = await publishViaScheduler(env, page, category, message, picked.hash, mediaUrl, { slotKey: recordKey, photoAttempt, photoFirstAttemptAt });
   // Haya HC pinger (Hermes T2, radical-2 2026-11-19): ping haya-0800 on the
   // 08:00 Algiers slot only (base.slot === 1; burst calls pass slot:"burst"
@@ -12699,7 +12741,18 @@ async function postPickedItem(env, page, date, picked, seen, recordKey, base, at
   if (!opts.batchSeen) {
     await env.KAHWA_STATE.put(seenKey(date), JSON.stringify([...seen]), { expirationTtl: KV_TTL_SEEN_S }).catch(() => {});
   }
-  if (!isBurstRecord) await env.KAHWA_STATE.put(recordKey, JSON.stringify({ page, status: "done", leg: "worker", sched_leg: fb.leg, post_id: fb.postId, verified, headline, story_hash: picked.hash, story_title: picked.title, attempts: attempt, corroborated: picked.corroborated, updated_utc: now }), { expirationTtl: KV_TTL_SLOT_S }).catch(() => {});
+  const doneRecord = { page, status: "done", leg: "worker", sched_leg: fb.leg, post_id: fb.postId, verified, headline, story_hash: picked.hash, story_title: picked.title, attempts: attempt, corroborated: picked.corroborated, updated_utc: now };
+  if (!isBurstRecord) {
+    if (slotDoMode === "off") {
+      await env.KAHWA_STATE.put(recordKey, JSON.stringify(doneRecord), { expirationTtl: KV_TTL_SLOT_S }).catch(() => {});
+    } else {
+      // U3 C4: sync the done record through the DO first (phase
+      // "published" — the DO stores it verbatim and phase is NOT
+      // NULL, so a phase-less record 503s). Shadow: KV authoritative.
+      const doneRecordDo = { ...doneRecord, phase: "published", owner_token: slotDoOwner };
+      await slotDoMarkDone(env, recordKey, doneRecordDo, slotDoOwner, base, slotDoMode, { postId: fb.postId, leaseUntil: slotDoLeaseUntil, date, publishedAtMs: now });
+    }
+  }
   log("slot_posted", { ...base, postId: fb.postId, schedLeg: fb.leg, llm: !!llmText, corroborated: picked.corroborated });
   return { ok: true, reason: "posted", postId: fb.postId, llm: !!llmText };
 }
@@ -13530,6 +13583,10 @@ async function sweepRecover(env, date, jobs) {
     return s;
   }
   for (const { page, slot } of jobs) {
+    // U3 C7: repair any slotsync:fail marker for this slot first —
+    // a failed done-sync leaves the DO row behind the KV record.
+    // Best effort; the job below still runs.
+    try { await retrySlotSyncMarker(env, page, date, slot); } catch { /* best effort */ }
     // Story-hash check FIRST: if the post is already on the Page
     // (published by a scheduler leg that never marked KV), mark the
     // slot done and re-create NOTHING — already-queued or
@@ -13608,7 +13665,11 @@ async function sweepRecover(env, date, jobs) {
       // downgrade write instead of swallowing it (a lost write leaves
       // the record "done", runSlot refuses it, and the slot is
       // silently abandoned with no trace).
-      await env.KAHWA_STATE.put(slotKey(page, date, slot), JSON.stringify({ ...state, status: "failed", reason: "unverified", attempts: (state?.attempts || 0), updated_utc: Date.now() }), { expirationTtl: KV_TTL_SLOT_S }).catch((e) => log("sweep_downgrade_write_fail", { date, slot, page, error: String((e && e.message) || e || "unknown").slice(0, 120) }));
+      // U3 C7: the downgrade goes through the DO when a DO row
+      // exists (sweepDowngradeSlot) — a KV-only downgrade leaves
+      // the DO row `publishing`, so the re-run's DO claim returns
+      // held_by_other and the F3 backup dies silently.
+      await sweepDowngradeSlot(env, page, date, slot, state);
       log("sweep_unverified_downgrade", { date, slot, page, postId: state.post_id || null });
     }
     // Worker-only extra slots (9-12) have no CircleCI slot: re-firing
@@ -18031,6 +18092,354 @@ export class SlotClaimDO {
 // KV-only path) or the DO call itself failed (do_fetch_failed /
 // do_bad_response — the caller fails CLOSED with 503). The DO is
 // addressed by idFromName(slotKey): one instance per slot, worldwide.
+// U3-FIX (2026-12-07, merged trio design FINAL 3/3): route the live
+// publish path through SlotClaimDO so the Worker and the gate share
+// one atomic claim store (the U3 verdict: the Worker claimed + marked
+// done in KV only, never called the DO, and never renewed its 20-min
+// lease — so the gate could take over mid-publish). The mode flag is
+// the KV key below (NOT an env var — the worker is at 64/64 vars,
+// zero spare slots):
+//   absent / anything else -> "off" (today's KV-only path, byte-identical)
+//   "shadow"  -> DO calls for real, KV authoritative for go/no-go
+//   "enforce" -> DO authoritative; KV is the re-write surface only
+const SLOTDO_FLAG_KEY = "kahwa:slotdo:worker";
+const SLOTSYNC_FAIL_PREFIX = "slotsync:fail:";
+const SLOTSYNC_FAIL_TTL_S = 7 * 24 * 60 * 60; // 7 days
+const SLOTDO_CLAIM_TIMEOUT_MS = 5000;
+const SLOTDO_RENEW_TIMEOUT_MS = 5000;
+const SLOTDO_SYNC_TIMEOUT_MS = 4000;
+
+// U3 C8: per-invocation owner token. The literal "worker" let two
+// overlapping Worker invocations both read already_yours and
+// double-post (comparison §6); the codebase's own convention is one
+// owner per pipeline (slotDefaultOwner). Log the prefix + claim_nonce
+// only — never the full token.
+function slotDoOwnerToken(page, slot) {
+  const bytes = new Uint8Array(8);
+  try {
+    globalThis.crypto.getRandomValues(bytes);
+  } catch {
+    for (let i = 0; i < 8; i++) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  const hex = [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+  return `worker:${page}:${slot}:${hex}`;
+}
+function slotDoTokenParts(token) {
+  // "worker:<page>:<slot>:<random16>" -> { prefix, nonce }; the full
+  // token is never logged.
+  const i = typeof token === "string" ? token.lastIndexOf(":") : -1;
+  if (i <= 0) return { prefix: token || null, nonce: null };
+  return { prefix: token.slice(0, i), nonce: token.slice(i + 1) };
+}
+
+// U3 C6: read the SlotClaimDO mode flag once per invocation.
+// Absent or any unrecognised value -> "off". A read error ABORTS
+// the slot fail-closed (same discipline as kahwa:off in runSlot
+// step 1: a rejected read must never be mistaken for "no flag set").
+async function readSlotDoMode(env, base) {
+  let flag = null;
+  try {
+    flag = await env.KAHWA_STATE.get(SLOTDO_FLAG_KEY);
+  } catch {
+    log("slot_abort", { ...base, reason: "kahwa:slotdo:worker KV read failed, failing closed" });
+    return { ok: false, reason: "slotdo flag read failed" };
+  }
+  if (flag === "shadow" || flag === "enforce") return { ok: true, mode: flag };
+  return { ok: true, mode: "off" };
+}
+
+// U3 C1: callSlotDo with a bounded wait. callSlotDo imposes no
+// timeout and never throws, so the bound is a race: on expiry the
+// caller sees do_timeout (ambiguous — the claim may have landed,
+// which is why the claim retries once with the same token).
+async function callSlotDoT(env, key, path, body, ms) {
+  let timer = null;
+  try {
+    return await Promise.race([
+      callSlotDo(env, key, path, body),
+      new Promise((resolve) => { timer = setTimeout(() => resolve({ ok: false, error: "do_timeout" }), ms); }),
+    ]);
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+  }
+}
+
+// U3 C1: closed-enum normaliser for DO answers. Anything that does
+// not match a known shape is do_unknown — NEVER a success.
+// Known states (read from SlotClaimDO): claim acquired /
+// already_yours / held_by_other; renew renewed / lost / expired /
+// refused; sync synced; release released / failed / not_found /
+// not_owner. _claim has no lost/expired states and _sync has no
+// held_by_other/lost/expired states — tables claiming them are dead.
+const SLOTDO_KNOWN_STATES = new Set([
+  "acquired", "already_yours", "held_by_other",
+  "renewed", "lost", "expired", "refused",
+  "synced", "released", "failed", "not_found", "not_owner",
+]);
+function classifySlotDo(res) {
+  if (!res || typeof res !== "object" || res.ok !== true) {
+    const failure = res && typeof res.error === "string" && res.error ? res.error : "do_unknown";
+    return {
+      ok: false, failure,
+      status: res && typeof res.status === "number" ? res.status : null,
+      detail: res && typeof res.detail === "string" ? res.detail : null,
+    };
+  }
+  const json = res.json;
+  if (!json || typeof json !== "object" || json.ok !== true) return { ok: false, failure: "do_unknown", status: typeof res.status === "number" ? res.status : null, detail: null };
+  if (typeof json.state !== "string" || !SLOTDO_KNOWN_STATES.has(json.state)) return { ok: false, failure: "do_unknown", status: typeof res.status === "number" ? res.status : null, detail: null };
+  return {
+    ok: true, state: json.state, phase: typeof json.phase === "string" ? json.phase : null,
+    lease_expires_at_ms: typeof json.lease_expires_at_ms === "number" ? json.lease_expires_at_ms : null,
+    record: json.record && typeof json.record === "object" ? json.record : null,
+    kv_write: json.kv_write === true ? true : json.kv_write === false ? false : null,
+    status: typeof res.status === "number" ? res.status : null,
+  };
+}
+
+// U3 C2: DO claim for the publish path. 1 attempt + 1 same-token
+// retry on AMBIGUOUS failure only (do_timeout / do_fetch_failed /
+// do_bad_response — a lost acknowledgement; the retry returns
+// already_yours if the first claim landed). Shadow: the DO verdict
+// is logged (wouldProceed) and the KV put proceeds as today — KV
+// authoritative. Enforce: the DO decides; on ok the DO-echoed
+// record is re-written to KV verbatim (glue parity — a KV failure
+// aborts, exactly as /mark-done answers 503).
+async function slotDoClaim(env, recordKey, claim, ownerToken, base, mode) {
+  const { prefix, nonce } = slotDoTokenParts(ownerToken);
+  const attempt = async () => {
+    const res = await callSlotDoT(env, recordKey, "/claim", { owner_token: ownerToken, ttl_s: 1200, record: claim }, SLOTDO_CLAIM_TIMEOUT_MS);
+    return classifySlotDo(res);
+  };
+  let c = await attempt();
+  if (!c.ok && (c.failure === "do_timeout" || c.failure === "do_fetch_failed" || c.failure === "do_bad_response")) {
+    c = await attempt();
+  }
+  const doState = c.ok ? c.state : c.failure;
+  if (mode === "shadow") {
+    const wouldProceed = c.ok && (c.state === "acquired" || c.state === "already_yours");
+    log("slotdo_shadow_claim", { ...base, doState, wouldProceed, ownerPrefix: prefix, claimNonce: nonce });
+    try {
+      await env.KAHWA_STATE.put(recordKey, JSON.stringify(claim), { expirationTtl: KV_TTL_SLOT_S });
+    } catch {
+      log("slot_abort", { ...base, reason: "KV claim write failed, failing closed" });
+      return { ok: false, reason: "KV claim failed" };
+    }
+    return { ok: true, shadow: true, doState, wouldProceed };
+  }
+  if (!c.ok) {
+    log("slot_abort", { ...base, reason: "DO claim failed: " + c.failure, doFailure: c.failure, ownerPrefix: prefix, claimNonce: nonce });
+    return { ok: false, reason: "DO claim failed: " + c.failure };
+  }
+  if (c.state === "held_by_other") {
+    log("slot_abort", { ...base, reason: "slot held by other owner", doState: c.state, doPhase: c.phase, ownerPrefix: prefix, claimNonce: nonce });
+    return { ok: false, reason: "slot_held_by_other" };
+  }
+  if (c.state !== "acquired" && c.state !== "already_yours") {
+    log("slot_abort", { ...base, reason: "DO claim unexpected state: " + c.state, doState: c.state, ownerPrefix: prefix, claimNonce: nonce });
+    return { ok: false, reason: "DO claim failed: " + c.state };
+  }
+  try {
+    await env.KAHWA_STATE.put(recordKey, JSON.stringify(c.record), { expirationTtl: KV_TTL_SLOT_S });
+  } catch {
+    log("slot_abort", { ...base, reason: "KV claim re-write failed, failing closed" });
+    return { ok: false, reason: "KV claim failed" };
+  }
+  return { ok: true, doState: c.state, leaseUntil: c.lease_expires_at_ms };
+}
+
+// U3 C3: exactly one renew, immediately before publishViaScheduler.
+// The operative effect is the phase transition to `publishing`,
+// which _renew performs itself (exactly-once, DO-enforced: a second
+// renew returns refused / already-renewed). No `phase` field in the
+// payload — _renew ignores it. Shadow: log wouldProceed, proceed
+// regardless. Enforce: anything but `renewed` aborts before the
+// publish + P1 SLOT_LEASE_LOST_PREPUBLISH.
+async function slotDoRenew(env, recordKey, ownerToken, base, mode) {
+  const { prefix, nonce } = slotDoTokenParts(ownerToken);
+  const res = await callSlotDoT(env, recordKey, "/renew", { owner_token: ownerToken, ttl_s: 3300 }, SLOTDO_RENEW_TIMEOUT_MS);
+  const c = classifySlotDo(res);
+  const doState = c.ok ? c.state : c.failure;
+  if (mode === "shadow") {
+    const wouldProceed = c.ok && c.state === "renewed";
+    log("slotdo_shadow_renew", { ...base, doState, wouldProceed, ownerPrefix: prefix, claimNonce: nonce });
+    return { ok: true, shadow: true, doState, wouldProceed, leaseUntil: c.lease_expires_at_ms };
+  }
+  if (!c.ok || c.state !== "renewed") {
+    log("SLOT_LEASE_LOST_PREPUBLISH", { ...base, doState, doPhase: c.ok ? c.phase : null, ownerPrefix: prefix, claimNonce: nonce });
+    log("slot_abort", { ...base, reason: "lease lost before publish: " + doState });
+    return { ok: false, reason: "lease lost before publish: " + doState };
+  }
+  // Best-effort KV re-write of the DO echo (glue renew parity: a
+  // renewal retry answers refused, so a 503 here would strand a
+  // valid lease — log, never abort).
+  try {
+    await env.KAHWA_STATE.put(recordKey, JSON.stringify(c.record), { expirationTtl: KV_TTL_SLOT_S });
+  } catch (e) {
+    log("slot_renew_kv_rewrite_fail", { ...base, error: String((e && e.message) || e || "unknown").slice(0, 120) });
+  }
+  return { ok: true, doState: c.state, leaseUntil: c.lease_expires_at_ms };
+}
+
+// U3 C4/C7: /sync with bounded retries. The DO stores record.phase
+// verbatim and slot_claims.phase is NOT NULL — a phase-less record
+// 503s, so every caller must send a phase. `attempts` is 3 for the
+// publish path (C4) and the sweep downgrade (C7); the marker retry
+// passes 1 (the sweep itself re-runs).
+async function slotDoSyncRecord(env, recordKey, record, ownerToken, attempts = 3) {
+  let last = { ok: false, failure: "do_unknown", status: null, detail: null };
+  for (let i = 0; i < attempts; i++) {
+    if (i > 0) await sleepMs(i === 1 ? 500 : 1500);
+    const res = await callSlotDoT(env, recordKey, "/sync", { owner_token: ownerToken, record }, SLOTDO_SYNC_TIMEOUT_MS);
+    last = classifySlotDo(res);
+    if (last.ok && last.state === "synced") break;
+  }
+  return last;
+}
+
+// U3 C4: the done-sync for the publish path. Shadow: log
+// wouldProceed, KV done write as today. Enforce: on ok the DO
+// echo is re-written to KV verbatim; on failure the post already
+// happened, so the KV done write is mandatory (KV is the read
+// surface for runSlot/sweep) + the do_sync_failed flag + the
+// reconcile marker + the P1 SLOT_DO_DIVERGENCE alarm.
+async function slotDoMarkDone(env, recordKey, doneRecord, ownerToken, base, mode, evidence) {
+  const { prefix, nonce } = slotDoTokenParts(ownerToken);
+  const synced = await slotDoSyncRecord(env, recordKey, doneRecord, ownerToken, 3);
+  const doState = synced.ok ? synced.state : synced.failure;
+  if (mode === "shadow") {
+    const wouldProceed = synced.ok && synced.state === "synced";
+    log("slotdo_shadow_sync", { ...base, doState, wouldProceed, ownerPrefix: prefix, claimNonce: nonce });
+    await env.KAHWA_STATE.put(recordKey, JSON.stringify(doneRecord), { expirationTtl: KV_TTL_SLOT_S }).catch(() => {});
+    return { ok: true, shadow: true, doState, wouldProceed };
+  }
+  if (synced.ok && synced.state === "synced") {
+    try {
+      await env.KAHWA_STATE.put(recordKey, JSON.stringify(synced.record), { expirationTtl: KV_TTL_SLOT_S });
+    } catch (e) {
+      // The DO holds the truth; the sweep's feed check still sees
+      // the post on the Page. Log loudly, never fail the slot —
+      // the post already happened.
+      log("slot_sync_kv_rewrite_fail", { ...base, error: String((e && e.message) || e || "unknown").slice(0, 120) });
+    }
+    return { ok: true, doState: synced.state };
+  }
+  const now = Date.now();
+  const failedRecord = { ...doneRecord, do_sync_failed: true };
+  let kvWritten = false;
+  try {
+    await env.KAHWA_STATE.put(recordKey, JSON.stringify(failedRecord), { expirationTtl: KV_TTL_SLOT_S });
+    kvWritten = true;
+  } catch { /* the alarm below carries kv_written:false */ }
+  const markerKey = SLOTSYNC_FAIL_PREFIX + recordKey;
+  const marker = { kind: "done", record: failedRecord, failed_at: now, attempts: 3, page: base.page, date: evidence.date, slot: base.slot };
+  await env.KAHWA_STATE.put(markerKey, JSON.stringify(marker), { expirationTtl: SLOTSYNC_FAIL_TTL_S }).catch(() => {});
+  log("SLOT_DO_DIVERGENCE", {
+    slot_key: recordKey, page: base.page, date: evidence.date, slot: base.slot,
+    owner_prefix: prefix, claim_nonce: nonce,
+    published: true, published_at: new Date(evidence.publishedAtMs || now).toISOString(), published_at_ms: evidence.publishedAtMs || now,
+    post_ref: evidence.postId || null, publisher: "voholabs", rank: 3,
+    do_result: doState, do_http_status: synced.status ?? null, do_error_message: synced.detail || null, attempts: 3,
+    lease_until: evidence.leaseUntil ?? null, kv_key: recordKey, kv_written: kvWritten,
+    kv_expires_at: now + KV_TTL_SLOT_S * 1000,
+    reconcile_hint: `POST /mark-done {"page":"${base.page}","date":"${evidence.date}","slot":${base.slot},"status":"done","owner_token":"<owner_prefix>:<claim_nonce>","post_id":${evidence.postId ? JSON.stringify(evidence.postId) : "null"}}`,
+  });
+  return { ok: true, doState, diverged: true };
+}
+
+// U3 C5: the dry-run exercise (shadow mode, Haya only). Claim ->
+// renew -> release, so the live DO path is proven in production
+// with zero Facebook posts. Failures are swallowed (log-only, never
+// blocking); the caller re-writes the dry-run-done KV record
+// afterwards (the DO write-throughs overwrite it).
+async function slotDoDryRunExercise(env, recordKey, page, base) {
+  const ownerToken = slotDoOwnerToken(page, base.slot);
+  const { prefix, nonce } = slotDoTokenParts(ownerToken);
+  const fields = { ...base, ownerPrefix: prefix, claimNonce: nonce };
+  try {
+    const claimRes = await callSlotDoT(env, recordKey, "/claim", { owner_token: ownerToken, ttl_s: 1200, record: { page, status: "claimed", phase: "claimed", owner_token: ownerToken, lease_expires_at_ms: Date.now() + SLOT_LEASE_INITIAL_MS, leg: "worker", updated_utc: Date.now() } }, SLOTDO_CLAIM_TIMEOUT_MS);
+    const claim = classifySlotDo(claimRes);
+    if (!claim.ok || (claim.state !== "acquired" && claim.state !== "already_yours")) {
+      log("slotdo_dryrun_exercise", { ...fields, claimState: claim.ok ? claim.state : claim.failure, renewState: null, releaseState: null, exercised: false });
+      return;
+    }
+    const renewRes = await callSlotDoT(env, recordKey, "/renew", { owner_token: ownerToken, ttl_s: 3300 }, SLOTDO_RENEW_TIMEOUT_MS);
+    const renew = classifySlotDo(renewRes);
+    const relRes = await callSlotDoT(env, recordKey, "/release", { owner_token: ownerToken }, SLOTDO_SYNC_TIMEOUT_MS);
+    const rel = classifySlotDo(relRes);
+    log("slotdo_dryrun_exercise", { ...fields, claimState: claim.state, renewState: renew.ok ? renew.state : renew.failure, releaseState: rel.ok ? rel.state : rel.failure, exercised: renew.ok && renew.state === "renewed" && rel.ok });
+  } catch (e) {
+    log("slotdo_dryrun_exercise", { ...fields, claimState: null, renewState: null, releaseState: null, exercised: false, error: String((e && e.message) || e || "unknown").slice(0, 120) });
+  }
+}
+
+// U3 C7: the sweep's unverified downgrade (done -> failed) must go
+// through the DO when a DO row exists — a KV-only downgrade leaves
+// the DO row `publishing`, so the re-run's DO claim returns
+// held_by_other and the F3 backup dies silently. The downgrade
+// re-opens the row (a `failed` row is takeable via the CAS WHERE)
+// and is also the reconcile path for crash-after-renew `publishing`
+// rows (§5). The verified-done write (S-1) stays KV-only: the DO
+// row already says `published`.
+async function sweepDowngradeSlot(env, page, date, slot, state) {
+  const key = slotKey(page, date, slot);
+  const downgraded = { ...state, status: "failed", phase: "failed", reason: "unverified", attempts: (state?.attempts || 0), updated_utc: Date.now() };
+  const doBindingPresent = !!(env && env[SLOT_DO_BINDING]);
+  if (!doBindingPresent) {
+    await env.KAHWA_STATE.put(key, JSON.stringify(downgraded), { expirationTtl: KV_TTL_SLOT_S }).catch((e) => log("sweep_downgrade_write_fail", { date, slot, page, error: String((e && e.message) || e || "unknown").slice(0, 120) }));
+    return { ok: true, via: "kv" };
+  }
+  const synced = await slotDoSyncRecord(env, key, downgraded, state?.owner_token || "", 3);
+  if (synced.ok && synced.state === "synced") {
+    try {
+      await env.KAHWA_STATE.put(key, JSON.stringify(synced.record), { expirationTtl: KV_TTL_SLOT_S });
+    } catch (e) {
+      log("sweep_downgrade_write_fail", { date, slot, page, error: String((e && e.message) || e || "unknown").slice(0, 120) });
+    }
+    return { ok: true, via: "do", doState: synced.state };
+  }
+  // DO sync failed: keep the KV state honest (the KV downgrade is
+  // what runSlot reads) and leave a marker so the sweep retries
+  // the DO sync on a later tick instead of silently stranding the
+  // slot behind a `publishing` DO row.
+  await env.KAHWA_STATE.put(key, JSON.stringify(downgraded), { expirationTtl: KV_TTL_SLOT_S }).catch((e) => log("sweep_downgrade_write_fail", { date, slot, page, error: String((e && e.message) || e || "unknown").slice(0, 120) }));
+  const markerKey = SLOTSYNC_FAIL_PREFIX + key;
+  const marker = { kind: "downgrade", record: downgraded, failed_at: Date.now(), attempts: 3, page, date, slot };
+  await env.KAHWA_STATE.put(markerKey, JSON.stringify(marker), { expirationTtl: SLOTSYNC_FAIL_TTL_S }).catch(() => {});
+  log("sweep_downgrade_do_fail", { date, slot, page, doFailure: synced.failure || synced.state || "unknown" });
+  return { ok: false, via: "do-failed", doState: synced.ok ? synced.state : synced.failure };
+}
+
+// U3 C7: retry a slotsync:fail marker left by a failed done-sync
+// (C4) or downgrade-sync. One attempt per sweep tick (the sweep
+// itself re-runs); clear on success; alert when still failing
+// after 1 hour.
+async function retrySlotSyncMarker(env, page, date, slot) {
+  const key = slotKey(page, date, slot);
+  const markerKey = SLOTSYNC_FAIL_PREFIX + key;
+  let marker = null;
+  try {
+    marker = await env.KAHWA_STATE.get(markerKey, "json");
+  } catch {
+    return { retried: false, reason: "marker read failed" };
+  }
+  if (!marker || typeof marker !== "object" || !marker.record) return { retried: false, reason: "no marker" };
+  const doBindingPresent = !!(env && env[SLOT_DO_BINDING]);
+  if (!doBindingPresent) return { retried: false, reason: "no DO binding" };
+  const synced = await slotDoSyncRecord(env, key, marker.record, marker.record.owner_token || "", 1);
+  if (synced.ok && synced.state === "synced") {
+    try { await env.KAHWA_STATE.put(key, JSON.stringify(synced.record), { expirationTtl: KV_TTL_SLOT_S }); } catch { /* the DO holds the truth; the KV re-write is best-effort here */ }
+    await env.KAHWA_STATE.delete(markerKey).catch(() => {});
+    log("slotsync_marker_repaired", { date, slot, page, kind: marker.kind || null });
+    return { retried: true, cleared: true };
+  }
+  const ageMs = Date.now() - (typeof marker.failed_at === "number" ? marker.failed_at : Date.now());
+  if (ageMs > 60 * 60 * 1000) {
+    log("SLOT_DO_DIVERGENCE", { slot_key: key, page, date, slot, marker_age_ms: ageMs, kind: marker.kind || null, do_result: synced.ok ? synced.state : synced.failure, reconcile_hint: `POST /mark-done {"page":"${page}","date":"${date}","slot":${slot},"status":"${marker.record.status}"}` });
+  }
+  return { retried: true, cleared: false, doState: synced.ok ? synced.state : synced.failure };
+}
+
 async function callSlotDo(env, key, path, body) {
   const binding = env ? env[SLOT_DO_BINDING] : null;
   if (!binding) return { ok: false, error: "do_unavailable" };
@@ -19035,3 +19444,7 @@ export { fotmobMd5Hex, fotmobXmas, fotmobRelUrl, fotmobFetch, fotmobRederiveCons
 // harness (test-wave7-w2-n1-particles-2026-12-06.mjs) only. No runtime
 // behaviour.
 export { extractAwardLatinNames, countNamedSourcePersons, awardNameMatches, awardDedupeNames, awardNameParts, awardUnknownParticles, AWARD_NAME_PARTICLES, AWARD_AR_PARTICLES };
+
+// U3-FIX (2026-12-07): test-only exports for
+// test-u3-worker-claim-do-2026-12-07.mjs. No runtime behaviour.
+export { classifySlotDo, callSlotDoT, slotDoOwnerToken, slotDoTokenParts, slotDoSyncRecord, sweepDowngradeSlot, retrySlotSyncMarker, SLOTDO_FLAG_KEY, SLOTSYNC_FAIL_PREFIX };
