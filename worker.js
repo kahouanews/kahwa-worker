@@ -16897,7 +16897,18 @@ async function espnTeamSchedules(env, latin, opts = {}) {
   const formPath = !!opts.coverageMap;
   const candidateComps = formPath ? formCandidateComps(league) : null;
   let leagues, mapSource = "none";
-  if (formPath && opts.pubTs) {
+  // Q-015 (W7-W5-N2): domestic-only fetch for the legacy "all" narrow
+  // check — the verdict needs only the domestic league. mapSource
+  // "domestic" is deliberately neither "cold" (so no KV coverage map
+  // is written from a partial set — a domestic-only map would poison
+  // later league_euro claims) nor "warm" (so escalate() never
+  // re-fetches on it). The KV map is not even read: the domestic leg
+  // is always fetched, and the per-invocation __espnSched cache in
+  // espnSchedule still lets a later full fetch reuse it.
+  if (formPath && opts.domesticOnly) {
+    leagues = [league];
+    mapSource = "domestic";
+  } else if (formPath && opts.pubTs) {
     const seasonYear = formSeasonYear(opts.pubTs);
     const map = opts.forceCold ? null : await formCoverageMapRead(env, String(id), seasonYear, league);
     if (map) { leagues = map; mapSource = "warm"; }
@@ -17432,13 +17443,33 @@ async function verifyFormClaim(env, f, pubTs) {
   const scopeSet = typeof f.scope === "string" && (f.scope === "league_euro" || f.scope === "league_only" || f.scope === "all");
   const scope = scopeSet ? f.scope : formScopeFromWording(f.clause || "");
   const scopeUnset = !scopeSet;
-  // Phase 2: the form fetch is map-aware (coverageMap) — the
-  // score-claim path keeps the Phase 1 fetch (see espnTeamSchedules).
-  let sched = await espnTeamSchedules(env, latin, { pubTs, coverageMap: true });
-  if (!sched.mapped) return { reason: "result_unresolved", bad: ["form-unmapped:" + f.teamId], facts: null };
-  if (sched.down) return { reason: "result_nodata", bad: ["both-down"], facts: null };
-  const isEuro = ESPN_EURO_LEAGUES.has(sched.league);
+  // Q-015 (W7-W5-N2, option (a) — resolve scope before fetching):
+  // scope and league are both pure table lookups, so every verdict
+  // predetermined by scope alone returns BEFORE any fetch. The old
+  // order paid a full cold fetch (up to 6 ESPN subrequests) for a
+  // claim whose verdict never touches the fetched events.
+  //   struct "all"          -> 0 fetches (strip needs nothing)
+  //   legacy "all"          -> 1 fetch, domestic league only (narrow check)
+  //   non-Euro league_euro  -> 0 fetches (strip needs nothing)
+  //   league_only / league_euro -> full candidate set, as before
+  // The mapped guard moves up with the league lookup (identical key,
+  // same table espnTeamSchedules reads, so the guard is unchanged —
+  // an unmapped team still returns form-unmapped with 0 fetches).
+  // The down guard stays AFTER each fetch that actually runs: the
+  // legacy "all" path keeps result_nodata when the domestic leg is
+  // down, exactly as before. The two no-fetch strips have no down
+  // signal to report; their verdict is scope-determined either way
+  // and grades "C" (re-pick) exactly like result_nodata, so the slot
+  // outcome is identical.
+  const ent = ESPN_TEAM_IDS[espnTeamKey(latin)];
+  if (!ent) return { reason: "result_unresolved", bad: ["form-unmapped:" + f.teamId], facts: null };
+  const [league, espnId] = ent;
+  const isEuro = ESPN_EURO_LEAGUES.has(league);
   const claimTag = f.outcome + "=" + f.count + "/" + f.window;
+  // No-fetch placeholder: logForm reads sched.comps / sched.mapSource,
+  // so a strip log reports the empty set the verdict was taken on
+  // (0 fetches) instead of the 6-comp set the old fetch would have run.
+  let sched = { mapped: true, id: String(espnId), league, comps: [], coveredEvents: [], domesticEvents: [], down: false, mapSource: "none", failedComps: [], candidateComps: formCandidateComps(league) };
   // comps / extra_fetch are read from the CURRENT sched at log time:
   // an escalation replaces sched with the cold set, and the log must
   // describe the set the verdict was actually taken on.
@@ -17446,6 +17477,8 @@ async function verifyFormClaim(env, f, pubTs) {
   // Non-Euro teams fetch the domestic league only: a league_euro
   // claim certifies a window the fetch does not cover, so it strips
   // — never verifies against leagueOnly (Fable's carve-out rejected).
+  // Same ordering defect as "all": the strip is predetermined, so it
+  // now returns before any fetch (was 1 domestic fetch).
   if (!isEuro && scope === "league_euro") {
     logForm("stripped", false, null, "continental_data_unavailable");
     return { reason: "form_window_partial", bad: ["form-window-partial:" + f.teamId + " " + claimTag + " scope:" + scope + " non-euro"], facts: null };
@@ -17456,7 +17489,10 @@ async function verifyFormClaim(env, f, pubTs) {
   // proof and the count are then re-run on the cold set. A cold fetch
   // can only ADD events, so the window never shrinks under us.
   const scopeEvents = () => scope === "league_euro" ? sched.coveredEvents : sched.domesticEvents;
-  let plus = espnLastNPlus(scopeEvents(), pubTs, f.window);
+  // Assigned AFTER the full fetch below: the no-fetch placeholder
+  // sched above has no events, so computing the window here would
+  // always read fewer_than_n and mis-fire Step 1 (Q-015 fix).
+  let plus;
   let escalated = false;
   const escalate = async () => {
     if (escalated || sched.mapSource !== "warm") return false;
@@ -17482,6 +17518,14 @@ async function verifyFormClaim(env, f, pubTs) {
       logForm("stripped", false, null, "cup_data_unavailable");
       return { reason: "form_window_partial", bad: ["form-window-partial:" + f.teamId + " " + claimTag + " scope:all"], facts: null };
     }
+    // Legacy narrow check: domestic league only (1 fetch). domesticOnly
+    // never writes the KV coverage map (see espnTeamSchedules), so the
+    // partial fetch cannot poison a later league_euro claim; the
+    // per-invocation __espnSched cache still lets that later claim
+    // reuse the domestic leg instead of re-paying it. The down guard
+    // is preserved: a down domestic leg still reports result_nodata.
+    sched = await espnTeamSchedules(env, latin, { pubTs, coverageMap: true, domesticOnly: true });
+    if (sched.down) return { reason: "result_nodata", bad: ["both-down"], facts: null };
     const leagueOnlyPlus = espnLastNPlus(sched.domesticEvents, pubTs, f.window);
     if (leagueOnlyPlus.window && espnFormOf(leagueOnlyPlus.window, sched.id)[f.outcome] === f.count) {
       logForm("narrowed", false, espnFormOf(leagueOnlyPlus.window, sched.id), "cup_data_unavailable");
@@ -17490,6 +17534,15 @@ async function verifyFormClaim(env, f, pubTs) {
     logForm("stripped", false, null, "cup_data_unavailable");
     return { reason: "form_claim_stripped", bad: ["form-claim-stripped:" + f.teamId + " " + claimTag + " scope:all legacy"], facts: null };
   }
+  // Phase 2: the form fetch is map-aware (coverageMap) — the
+  // score-claim path keeps the Phase 1 fetch (see espnTeamSchedules).
+  // Only the count-checked scopes (league_only / league_euro) reach
+  // this full candidate-set fetch. The mapped guard is already done
+  // above (pre-fetch table lookup on the identical key); the down
+  // guard stays here, exactly as before.
+  sched = await espnTeamSchedules(env, latin, { pubTs, coverageMap: true });
+  if (sched.down) return { reason: "result_nodata", bad: ["both-down"], facts: null };
+  plus = espnLastNPlus(scopeEvents(), pubTs, f.window);
   // Step 1: the window must exist. fewer_than_n means the team
   // played fewer than N matches in the fetched set — escalate once
   // (a cold fetch can only add events) before deciding.
