@@ -37,7 +37,7 @@ import {
   extractStoryIdentity, tokenOverlap, extractMatchKey,
   storyEventMatches, readStoryEventsWindow, readStoryEventsWindowStrict,
   readStoryEventsForPick, readBreakingEventsWindow, recordStoryEvent,
-  recordBreakingEvent, claimBreakingEvent, fnv1a, pickFreshItem, postPickedItem,
+  recordBreakingEvent, claimBreakingEvent, prevAlgiersDate, fnv1a, pickFreshItem, postPickedItem,
 } from "./worker.js";
 
 let pass = 0, fail = 0;
@@ -61,10 +61,19 @@ function failingEnv() {
     },
   };
 }
-const NOW_MORNING = Date.parse("2026-11-26T11:45:10Z");
-const NOW_NIGHT = Date.parse("2026-11-26T19:30:00Z");
-const DATE = "2026-11-26";
-const YESTERDAY = "2026-11-25";
+// Relative clock: the incident scenario is anchored to the REAL clock,
+// not to 26 Nov 2026 — the 72 h event-age window
+// (STORY_EVENT_MAX_AGE_MS) and the publish-freshness check both
+// measure against real now, so frozen November timestamps expired on
+// 29 Nov (the anchor check re-records over an "expired" entry, and
+// the §12 picks go publish-stale). Night pick 1 h ago, morning
+// breaking 7 h 45 min earlier (the real 26 Nov gap); DATE is the
+// Algiers date of the night pick.
+const NOW_NIGHT = Date.now() - 60 * 60000;
+const NOW_MORNING = NOW_NIGHT - (7 * 3600 + 45 * 60) * 1000;
+const algiersDate = (ms) => new Date(ms + 3600 * 1000).toISOString().slice(0, 10);
+const DATE = algiersDate(NOW_NIGHT);
+const YESTERDAY = prevAlgiersDate(DATE);
 
 // ---------- fixtures: the LIVE duplicate shape ----------
 // Morning breaking pick (AP wire, 11:52Z) and night slot pick
@@ -107,8 +116,8 @@ const NIGHT_ITEM = {
   await claimBreakingEvent(env, DATE, AP_TITLE, morningHash, NOW_MORNING, AP_TITLE + " " + AP_DESC);
   const recOk = await recordBreakingEvent(env, DATE, AP_TITLE, morningHash, AP_TITLE + " " + AP_DESC);
   check("morning breaking record mirrored into the shared set", recOk === true
-    && JSON.parse(env.store.get("story:events:sports:2026-11-26") || "[]").some((e) => e.identity === "fifa|cyberattack"),
-    String(env.store.get("story:events:sports:2026-11-26")));
+    && JSON.parse(env.store.get(`story:events:sports:${DATE}`) || "[]").some((e) => e.identity === "fifa|cyberattack"),
+    String(env.store.get(`story:events:sports:${DATE}`)));
   // Night: the slot candidate is a DIFFERENT article (new hash — the
   // per-article seen list misses it) with a fresh pubDate.
   const nightHash = fnv1a(REUTERS_TITLE);
@@ -117,7 +126,7 @@ const NIGHT_ITEM = {
   const nightId = extractStoryIdentity(REUTERS_TITLE, REUTERS_DESC);
   check("night slot candidate matches the shared set (dropped at pick time)", storyEventMatches(nightId, REUTERS_TITLE, events, NOW_NIGHT),
     JSON.stringify({ nightId, events }));
-  check("night candidate is fresh by ARTICLE age (the old gate passes it)", (NOW_NIGHT - Date.parse("2026-11-26T16:21:00Z")) / 60000 <= 240);
+  check("night candidate is fresh by ARTICLE age (the old gate passes it)", (NOW_NIGHT - Date.parse(NIGHT_ITEM.pubDate)) / 60000 <= 240);
   // Post-time backstop: the same check, as postPickedItem runs it
   // (ownHash = the candidate's own hash — the morning record has a
   // different hash, so it is NOT exempted).
@@ -139,7 +148,7 @@ const NIGHT_ITEM = {
   // the slot read unions the legacy breaking window, so the story is
   // still seen even before any shared-set write.
   const env = fakeEnv();
-  env.store.set("brk:events:sports:2026-11-26", JSON.stringify([{ title: AP_TITLE, hash: fnv1a(AP_TITLE), at: new Date(NOW_MORNING).toISOString() }]));
+  env.store.set(`brk:events:sports:${DATE}`, JSON.stringify([{ title: AP_TITLE, hash: fnv1a(AP_TITLE), at: new Date(NOW_MORNING).toISOString() }]));
   const events = await readStoryEventsForPick(env, "sports", DATE, NOW_NIGHT);
   check("slot pick read unions the legacy breaking key (migration gap closed)",
     storyEventMatches(extractStoryIdentity(REUTERS_TITLE, REUTERS_DESC), REUTERS_TITLE, events, NOW_NIGHT),
@@ -189,10 +198,10 @@ const NIGHT_ITEM = {
 // ---------- (6) yesterday rollover + per-page isolation ----------
 {
   const env = fakeEnv();
-  await recordStoryEvent(env, "sports", YESTERDAY, { title: AP_TITLE, hash: fnv1a(AP_TITLE), identity: "fifa|cyberattack", firstPostedMs: Date.parse("2026-11-25T23:55:00Z") });
-  const events = await readStoryEventsWindow(env, "sports", DATE, Date.parse("2026-11-26T00:20:00Z"));
+  await recordStoryEvent(env, "sports", YESTERDAY, { title: AP_TITLE, hash: fnv1a(AP_TITLE), identity: "fifa|cyberattack", firstPostedMs: Date.parse(DATE + "T00:00:00Z") - 3600e3 - 5 * 60000 }); // 23:55 Algiers, yesterday
+  const events = await readStoryEventsWindow(env, "sports", DATE, Date.parse(DATE + "T00:00:00Z") - 3600e3 + 20 * 60000); // 00:20 Algiers, today
   check("story posted at 23:55 still blocks after midnight (yesterday window)",
-    storyEventMatches(extractStoryIdentity(REUTERS_TITLE, REUTERS_DESC), REUTERS_TITLE, events, Date.parse("2026-11-26T00:20:00Z")) === true);
+    storyEventMatches(extractStoryIdentity(REUTERS_TITLE, REUTERS_DESC), REUTERS_TITLE, events, Date.parse(DATE + "T00:00:00Z") - 3600e3 + 20 * 60000) === true);
 }
 {
   const env = fakeEnv();
@@ -221,7 +230,7 @@ const NIGHT_ITEM = {
     storyEventMatches(extractStoryIdentity(REUTERS_TITLE, REUTERS_DESC), REUTERS_TITLE, events2, NOW_NIGHT) === true);
   // Re-recording the same story must NOT move the anchor.
   await recordStoryEvent(env2, "sports", DATE, { title: REUTERS_TITLE, hash: fnv1a(REUTERS_TITLE), identity: "fifa|cyberattack", firstPostedMs: NOW_NIGHT });
-  const stored = JSON.parse(env2.store.get("story:events:sports:2026-11-26") || "[]");
+  const stored = JSON.parse(env2.store.get(`story:events:sports:${DATE}`) || "[]");
   check("re-recording keeps the ORIGINAL firstPostedMs (anchor never moves)",
     stored.length === 1 && stored[0].firstPostedMs === NOW_NIGHT - 3600 * 1000,
     JSON.stringify(stored));
@@ -342,21 +351,21 @@ installStub();
   await recordStoryEvent(env, "haya", DATE, { title: AP_TITLE, hash: fnv1a(AP_TITLE), identity: "fifa|cyberattack", firstPostedMs: Date.now() - 3600 * 1000 });
   graphPosts = [];
   const picked = { hash: fnv1a(NIGHT_ITEM.title), title: NIGHT_ITEM.title, description: NIGHT_ITEM.description, sourceName: "test", pubDate: NIGHT_ITEM.pubDate };
-  const r = await postPickedItem(env, "haya", DATE, picked, new Set(), "slot:haya:2026-11-26:9",
+  const r = await postPickedItem(env, "haya", DATE, picked, new Set(), `slot:haya:${DATE}:9`,
     { page: "haya", date: DATE, slot: 9 }, 1, {});
   check("post-time backstop drops the dup (story-dup, no publish)", r.ok === false && r.reason === "story-dup", JSON.stringify(r));
   check("no Graph post was attempted for the post-time dup", graphPosts.length === 0, String(graphPosts.length));
-  check("no slot record was written for the dup", ![...env.store.keys()].some((k) => k === "slot:haya:2026-11-26:9"), JSON.stringify([...env.store.keys()]));
+  check("no slot record was written for the dup", ![...env.store.keys()].some((k) => k === `slot:haya:${DATE}:9`), JSON.stringify([...env.store.keys()]));
 }
 {
   // (12b) control: same post, no seeded event -> posts AND records.
   const env = pickEnv();
   graphPosts = [];
   const picked = { hash: fnv1a(NIGHT_ITEM.title), title: NIGHT_ITEM.title, description: NIGHT_ITEM.description, sourceName: "test", pubDate: NIGHT_ITEM.pubDate };
-  const r = await postPickedItem(env, "haya", DATE, picked, new Set(), "slot:haya:2026-11-26:9",
+  const r = await postPickedItem(env, "haya", DATE, picked, new Set(), `slot:haya:${DATE}:9`,
     { page: "haya", date: DATE, slot: 9 }, 1, {});
   check("control post publishes", r.ok === true && r.reason === "posted", JSON.stringify(r));
-  const stored = JSON.parse(env.store.get("story:events:haya:2026-11-26") || "[]");
+  const stored = JSON.parse(env.store.get(`story:events:haya:${DATE}`) || "[]");
   check("control post records the story event", stored.some((e) => e.identity === "fifa|cyberattack" && typeof e.firstPostedMs === "number"),
     JSON.stringify(stored));
 }

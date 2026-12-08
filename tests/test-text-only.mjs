@@ -32,16 +32,33 @@ const PHOTO_URL = "https://example.com/mbappe-photo.jpg";
 // No banned words, no URL, no CTA — passes validLlmText, the Arabic
 // gate and (for breaking) the isTransformed check against the English
 // source.
-const LLM_TEXT = "ريال مدريد يتعاقد مع مبابي رسمياً\n\nأعلن ريال مدريد رسمياً التعاقد مع المهاجم الفرنسي كيليان مبابي بعقد يمتد حتى عام 2029، بعد مفاوضات طويلة مع باريس سان جيرمان انتهت بالاتفاق على كل التفاصيل.";
+// The LLM's transfer-story draft. Worded so it carries NO scoreless
+// result pair: live checkResultHasScore (breaking path, 2026-11-26
+// Lille fix) rejects a draft naming two teams without a score, and
+// "الاتفاق" IS a team name (Al-Ettifaq) — the earlier wording
+// "انتهت بالاتفاق على كل التفاصيل" paired it with باريس سان جيرمان
+// and the breaking tests failed result-no-score. "تفاهم" is not a team.
+const LLM_TEXT = "ريال مدريد يتعاقد مع مبابي رسمياً\n\nأعلن ريال مدريد رسمياً التعاقد مع المهاجم الفرنسي كيليان مبابي بعقد يمتد حتى عام 2029، بعد مفاوضات طويلة مع باريس سان جيرمان انتهت بتفاهم كامل حول كل التفاصيل.";
 
 function loadWorker() {
   const src = readFileSync(new URL(SRC, import.meta.url), "utf8");
   const dir = mkdtempSync(join(tmpdir(), "textonly-test-"));
   const file = join(dir, "worker-under-test.mjs");
   // The worker file is a single ES module with `export default`.
-  // Append named exports for the functions under test; nothing else
-  // in the source is changed.
-  const extra = "\nexport { postPickedItem, pickFreshItem, isTextOnly, LLM_SYSTEM_PROMPT_SPORTS, containsBannedSports };\n";
+  // Append named exports for the functions under test — but ONLY the
+  // ones the live file does not already export. worker.js already
+  // exports postPickedItem, pickFreshItem and LLM_SYSTEM_PROMPT_SPORTS
+  // (line 19682), so re-exporting any of them is a SyntaxError
+  // (Duplicate export). Scan the live export lists and skip the
+  // names that are already there; the rest (isTextOnly,
+  // containsBannedSports) still need appending.
+  const wanted = ["postPickedItem", "pickFreshItem", "isTextOnly", "LLM_SYSTEM_PROMPT_SPORTS", "containsBannedSports"];
+  const already = new Set(
+    [...src.matchAll(/export\s*\{([^}]*)\}/g)]
+      .flatMap((m) => m[1].split(",").map((s) => s.trim()).filter(Boolean)),
+  );
+  const missing = wanted.filter((n) => !already.has(n));
+  const extra = missing.length ? `\nexport { ${missing.join(", ")} };\n` : "";
   writeFileSync(file, src + extra);
   return import(pathToFileURL(file).href);
 }
@@ -92,6 +109,14 @@ function geminiHandler() {
 function graphHandler(postId) {
   return { status: 200, body: { id: postId } };
 }
+
+// F3 (2026-11-21): a Graph leg's acceptance is NOT proof the post is
+// on Facebook — live postPickedItem verifies the returned post id
+// with GET graph.facebook.com/v26.0/<id>?fields=id right after the
+// POST, and fails the slot ("unverified") when that GET does not
+// return the id. The harness must stub the verification GET too.
+const verifyUrl = (postId) => `https://graph.facebook.com/v26.0/${postId}?fields=id&access_token=test-page-token`;
+const verifyHandler = (postId) => ({ status: 200, body: { id: postId } });
 
 // An imageless RSS feed: one fresh, high-scoring soccer item, no
 // <media:content>, no <enclosure>, no <img> — so the item carries no
@@ -169,6 +194,7 @@ test("slot: no-image story posts text-only in TEXT_ONLY (Graph, no photo calls)"
   const calls = installFetch({
     [GEMINI_URL]: geminiHandler(),
     [GRAPH_URL]: graphHandler("fb-post-1"),
+    [verifyUrl("fb-post-1")]: verifyHandler("fb-post-1"),
     default: { status: 404, body: {} },
   });
   const res = await worker.postPickedItem(
@@ -204,6 +230,7 @@ test("slot: story WITH a photo still posts text-only in TEXT_ONLY (photo ignored
   const calls = installFetch({
     [GEMINI_URL]: geminiHandler(),
     [GRAPH_URL]: graphHandler("fb-post-2"),
+    [verifyUrl("fb-post-2")]: verifyHandler("fb-post-2"),
     [VOHO_BASE + "/upload-from-url"]: { status: 201, body: { id: "media-1", path: "https://pub.example.dev/img.jpg", status: "ready" } },
     [VOHO_BASE + "/posts"]: { status: 201, body: [{ postId: "cm-post-must-not-happen", integration: VOHO_CHANNEL_SPORTS }] },
     default: { status: 404, body: {} },
@@ -224,6 +251,7 @@ test("breaking: story with a photo posts text-only in TEXT_ONLY (no upload)", as
   const calls = installFetch({
     [GEMINI_URL]: geminiHandler(),
     [GRAPH_URL]: graphHandler("fb-post-3"),
+    [verifyUrl("fb-post-3")]: verifyHandler("fb-post-3"),
     [VOHO_BASE + "/upload-from-url"]: { status: 201, body: { id: "media-1", path: "https://pub.example.dev/img.jpg", status: "ready" } },
     [VOHO_BASE + "/posts"]: { status: 201, body: [{ postId: "cm-post-must-not-happen", integration: VOHO_CHANNEL_SPORTS }] },
     default: { status: 404, body: {} },

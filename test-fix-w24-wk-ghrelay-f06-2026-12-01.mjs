@@ -9,12 +9,19 @@ import relay from './kahwa-ghrelay.js';
 let pass = 0, fail = 0;
 const check = (name, cond, extra = '') => { console.log((cond ? 'PASS' : 'FAIL') + ' — ' + name + (cond ? '' : ' ' + extra)); cond ? pass++ : fail++; };
 
+// F01 auth gate (kahwa-ghrelay.js:8): header x-kahwa-key must equal
+// env.KAHWA_KEY, fail-closed (an unset key denies every caller).
+// The key below is a clearly-fake test-only value, never a real secret.
+const TEST_KEY = "test-only-fake-kahwa-key";
+const ENV = { KAHWA_KEY: TEST_KEY };
+const authed = (url) => new Request(url, { headers: { "x-kahwa-key": TEST_KEY } });
+
 let upstreamCalls = 0;
 globalThis.fetch = async () => { upstreamCalls++; return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } }); };
 
 const post = (body, extraHeaders = {}) => relay.fetch(new Request('https://relay.example/repos/monobb558-pixel/x/issues', {
-  method: 'POST', headers: { 'content-type': 'application/json', ...extraHeaders }, body,
-}));
+  method: 'POST', headers: { 'content-type': 'application/json', 'x-kahwa-key': TEST_KEY, ...extraHeaders }, body,
+}), ENV);
 
 // Small body: relayed as before.
 upstreamCalls = 0;
@@ -34,8 +41,8 @@ check('content-length 1 MiB+1 -> 413, no upstream call', r.status === 413 && ups
 upstreamCalls = 0;
 const big = new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode('x'.repeat(1048577))); c.close(); } });
 r = await relay.fetch(new Request('https://relay.example/repos/monobb558-pixel/x/issues', {
-  method: 'POST', headers: { 'content-type': 'application/json' }, body: big, duplex: 'half',
-}));
+  method: 'POST', headers: { 'content-type': 'application/json', 'x-kahwa-key': TEST_KEY }, body: big, duplex: 'half',
+}), ENV);
 check('streamed body 1 MiB+1 -> 413, no upstream call', r.status === 413 && upstreamCalls === 0, 'status=' + r.status);
 
 // Exactly at the cap: relayed.
@@ -45,7 +52,7 @@ check('body exactly 1 MiB relays (200)', r.status === 200 && upstreamCalls === 1
 
 // GET is unaffected by the cap logic.
 upstreamCalls = 0;
-r = await relay.fetch(new Request('https://relay.example/repos/monobb558-pixel/x'));
+r = await relay.fetch(authed('https://relay.example/repos/monobb558-pixel/x'), ENV);
 check('GET still relays (200)', r.status === 200 && upstreamCalls === 1, 'status=' + r.status);
 
 console.log(`\n${pass} passed, ${fail} failed`);

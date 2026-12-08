@@ -155,9 +155,25 @@ const sawPing = (env) => env.GOAL.calls.some((c) => c === "/ping");
 }
 
 // --- B. SchedDO.run ----------------------------------------------------------
-// Saturday 2026-12-05 13:00Z = 14:00 Algiers: outside the OTD window (12:00-14:00 Sat)
-// and past the 13:30 fixtures-slot cutoff, so calCheck() passes and a due job fires.
-const NOW = Date.parse("2026-12-05T13:00:00Z");
+// Relative NOW: SchedDO.run() re-reads the real clock on loop
+// iterations after the first (`now = guard === 0 ? now0 :
+// Math.max(now0, Date.now())`), so a frozen NOW in the past makes a
+// held job immediately re-due with its window past — calPlace finds
+// no slot and the job is DROPPED, not held. NOW must therefore be
+// current-or-future at runtime. It is the NEXT 16:05 Algiers: past
+// the OTD window on every weekday (12:00-14:00, Friday 14:00-16:00)
+// and past the 13:30 fixtures-reel cutoff, so calCheck() passes and
+// a due job fires (B1) or is held +5 min inside its window (B2/B3),
+// and the +2 h window still lies ahead of the real clock.
+function nextSlotNow() {
+  const nowMs = Date.now();
+  const dzDay = new Date(nowMs + 3600e3).toISOString().slice(0, 10); // Algiers date
+  let t = Date.parse(`${dzDay}T16:05:00Z`) - 3600e3; // 16:05 Algiers
+  if (t <= nowMs) t += 86400e3; // already past today's 16:05 -> tomorrow
+  return t;
+}
+const NOW = nextSlotNow();
+const JOB_KEY = new Date(NOW + 3600e3).toISOString().slice(0, 10) + "-fixtures";
 function mkDOStorage() {
   const m = new Map();
   let alarm = null;
@@ -176,7 +192,7 @@ function mkDOStorage() {
   };
 }
 function seedJob(storage, { latest } = {}) {
-  const job = { key: "2026-12-05-fixtures", type: "sched", at: NOW, latest: latest ?? NOW + 2 * 3600e3,
+  const job = { key: JOB_KEY, type: "sched", at: NOW, latest: latest ?? NOW + 2 * 3600e3,
     payload: { kind: "video", video: "https://res.cloudinary.com/rilfrzt6/image/upload/v1/test.mp4", title: "t", message: "m" } };
   storage._map.set("jobs", { [job.key]: job });
   storage._map.set("hist", []);
@@ -191,10 +207,10 @@ function seedJob(storage, { latest } = {}) {
   const sdo = new SchedDO({ storage }, env);
   await sdo.run(NOW, true);
   const jobs = storage._map.get("jobs") || {}, hist = storage._map.get("hist") || [], log = storage._map.get("log") || [];
-  check("B1 gate open -> job consumed", !jobs["2026-12-05-fixtures"], "jobs=" + JSON.stringify(jobs));
-  check("B1 gate open -> hist records the fire", hist.some((h) => h.key === "2026-12-05-fixtures"), "hist=" + JSON.stringify(hist));
-  check("B1 gate open -> log status 200 via buffer", log.some((e) => e.key === "2026-12-05-fixtures" && e.status === 200 && e.via === "buffer"), "log=" + JSON.stringify(log));
-  check("B1 gate open -> posted: recorded", env._store.get("posted:2026-12-05-fixtures") === "buffer", "posted=" + env._store.get("posted:2026-12-05-fixtures"));
+  check("B1 gate open -> job consumed", !jobs[JOB_KEY], "jobs=" + JSON.stringify(jobs));
+  check("B1 gate open -> hist records the fire", hist.some((h) => h.key === JOB_KEY), "hist=" + JSON.stringify(hist));
+  check("B1 gate open -> log status 200 via buffer", log.some((e) => e.key === JOB_KEY && e.status === 200 && e.via === "buffer"), "log=" + JSON.stringify(log));
+  check("B1 gate open -> posted: recorded", env._store.get("posted:" + JOB_KEY) === "buffer", "posted=" + env._store.get("posted:" + JOB_KEY));
   check("B1 gate open -> /bulletin called", sawBulletin(env), "calls=" + env.GOAL.calls.join(","));
 }
 {
@@ -206,11 +222,11 @@ function seedJob(storage, { latest } = {}) {
   const sdo = new SchedDO({ storage }, env);
   await sdo.run(NOW, true);
   const jobs = storage._map.get("jobs") || {}, hist = storage._map.get("hist") || [], log = storage._map.get("log") || [];
-  check("B2 gate closed -> job kept, moved +5 min", jobs["2026-12-05-fixtures"] && jobs["2026-12-05-fixtures"].at === NOW + 5 * 60e3, "jobs=" + JSON.stringify(jobs));
+  check("B2 gate closed -> job kept, moved +5 min", jobs[JOB_KEY] && jobs[JOB_KEY].at === NOW + 5 * 60e3, "jobs=" + JSON.stringify(jobs));
   check("B2 gate closed -> hist empty (not marked posted)", hist.length === 0, "hist=" + JSON.stringify(hist));
-  check('B2 gate closed -> log held "sports stopped"', log.some((e) => e.key === "2026-12-05-fixtures" && e.held === "sports stopped" && e.at === NOW + 5 * 60e3), "log=" + JSON.stringify(log));
+  check('B2 gate closed -> log held "sports stopped"', log.some((e) => e.key === JOB_KEY && e.held === "sports stopped" && e.at === NOW + 5 * 60e3), "log=" + JSON.stringify(log));
   check("B2 gate closed -> /bulletin never called", !sawBulletin(env), "calls=" + env.GOAL.calls.join(","));
-  check("B2 gate closed -> no posted: mark", !env._store.has("posted:2026-12-05-fixtures"));
+  check("B2 gate closed -> no posted: mark", !env._store.has("posted:" + JOB_KEY));
   check("B2 gate closed -> alarm re-armed to the moved slot", storage.alarm === NOW + 5 * 60e3, "alarm=" + storage.alarm);
 }
 {
@@ -221,9 +237,9 @@ function seedJob(storage, { latest } = {}) {
   const sdo = new SchedDO({ storage }, env);
   await sdo.run(NOW, true);
   const jobs = storage._map.get("jobs") || {}, hist = storage._map.get("hist") || [], log = storage._map.get("log") || [];
-  check("B3 gate unreachable -> job kept, moved +5 min", jobs["2026-12-05-fixtures"] && jobs["2026-12-05-fixtures"].at === NOW + 5 * 60e3, "jobs=" + JSON.stringify(jobs));
+  check("B3 gate unreachable -> job kept, moved +5 min", jobs[JOB_KEY] && jobs[JOB_KEY].at === NOW + 5 * 60e3, "jobs=" + JSON.stringify(jobs));
   check("B3 gate unreachable -> hist empty", hist.length === 0, "hist=" + JSON.stringify(hist));
-  check('B3 gate unreachable -> log held "sports stopped"', log.some((e) => e.key === "2026-12-05-fixtures" && e.held === "sports stopped"), "log=" + JSON.stringify(log));
+  check('B3 gate unreachable -> log held "sports stopped"', log.some((e) => e.key === JOB_KEY && e.held === "sports stopped"), "log=" + JSON.stringify(log));
   check("B3 gate unreachable -> /bulletin never called", !sawBulletin(env));
 }
 {
@@ -234,9 +250,9 @@ function seedJob(storage, { latest } = {}) {
   const sdo = new SchedDO({ storage }, env);
   await sdo.run(NOW, true);
   const jobs = storage._map.get("jobs") || {}, hist = storage._map.get("hist") || [], log = storage._map.get("log") || [];
-  check("B4 gate closed + window past -> job dropped", !jobs["2026-12-05-fixtures"], "jobs=" + JSON.stringify(jobs));
+  check("B4 gate closed + window past -> job dropped", !jobs[JOB_KEY], "jobs=" + JSON.stringify(jobs));
   check("B4 gate closed + window past -> hist empty", hist.length === 0, "hist=" + JSON.stringify(hist));
-  check('B4 gate closed + window past -> log dropped "sports stopped"', log.some((e) => e.key === "2026-12-05-fixtures" && e.dropped === "sports stopped"), "log=" + JSON.stringify(log));
+  check('B4 gate closed + window past -> log dropped "sports stopped"', log.some((e) => e.key === JOB_KEY && e.dropped === "sports stopped"), "log=" + JSON.stringify(log));
   check("B4 gate closed + window past -> /bulletin never called", !sawBulletin(env));
 }
 

@@ -54,13 +54,28 @@ check("breaking path untouched (no Haya prompt in the breaking branch)",
   !SRC.includes("breakingRewrite ? opts : { ...opts, systemPrompt: LLM_SLOT_PROMPT_HAYA"));
 
 // ---- (3) Extract the real gate functions ----------------------------------
+// parseSlotLlm is a thin wrapper over diagnoseSlotLlm since F2
+// (2026-11-21): extracting parseSlotLlm alone evals to a
+// ReferenceError on every call. Extract the whole dependency
+// closure — diagnoseSlotLlm plus everything it calls (arabicRatio,
+// checkScriptPurity, foreignScriptLetters) and the FILLER_OPENERS
+// list it reads — so the eval'd gate is the real one.
 function extractFn(src, name) {
   const m = src.match(new RegExp("function " + name + "\\([^)]*\\) \\{[\\s\\S]*?\\n\\}"));
   if (!m) throw new Error("function not found: " + name);
   return m[0];
 }
-const fns = extractFn(SRC, "arabicRatio") + "\n" + extractFn(SRC, "validArabicText") + "\n" + extractFn(SRC, "parseSlotLlm");
-const gate = new Function(fns + "\nreturn { arabicRatio, validArabicText, parseSlotLlm };")();
+function extractConstDecl(src, name) {
+  const i = src.indexOf(`const ${name} =`);
+  if (i < 0) throw new Error("const not found: " + name);
+  const j = src.indexOf(";", i);
+  if (j < 0) throw new Error("const not terminated: " + name);
+  return src.slice(i, j + 1);
+}
+const fns = extractFn(SRC, "arabicRatio") + "\n" + extractFn(SRC, "validArabicText") + "\n"
+  + extractFn(SRC, "foreignScriptLetters") + "\n" + extractFn(SRC, "checkScriptPurity") + "\n"
+  + extractFn(SRC, "diagnoseSlotLlm") + "\n" + extractFn(SRC, "parseSlotLlm");
+const gate = new Function(extractConstDecl(SRC, "FILLER_OPENERS") + "\n" + fns + "\nreturn { arabicRatio, validArabicText, parseSlotLlm };")();
 const { arabicRatio, validArabicText, parseSlotLlm } = gate;
 
 // Sanity: the extracted gate is the real one.
