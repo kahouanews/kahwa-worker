@@ -12861,13 +12861,19 @@ function deskMessageOk(message) {
   return { ok: true };
 }
 
-async function runBurst(env, page, date, planned) {
+async function runBurst(env, page, date, planned, planCount = null) {
   // Runs AFTER the /burst response (ctx.waitUntil). Posts up to
   // `planned` fresh text posts for the page, then STOPS at the first
   // failure (backoff — never hammer a failing leg), the first empty
   // pick (no more fresh stories), or a dry-run (nothing to post).
   // Haya is check-only: the burst refuses to post for it, same as
   // runSlot (GLUE.md §1.2).
+  //
+  // `planCount` (Wave 7 W5-N3): the /burst endpoint's already-verified
+  // STRICT plan count, carried in as the floor for the day total. The
+  // endpoint proved this number seconds earlier with
+  // getDailyTextCountStrict, so a lenient re-read can never write
+  // below it.
   //
   // KV WRITE BUDGET (see the CAPACITY note above): free KV allows
   // 1,000 writes/day. Per-post record writes are SKIPPED (KV
@@ -12905,7 +12911,31 @@ async function runBurst(env, page, date, planned) {
     return { posted: 0, reason: "sports-no-publish" };
   }
   const cap = dailyTextCap(env);
-  const startCount = await getDailyTextCount(env, page, date);
+  // Wave 7 W5-N3 (residual of W5-F3): the start-of-burst count is read
+  // STRICTLY. The old lenient read failed open to 0 on a KV rejection
+  // or a corrupt value, so a blip hitting startCount itself poisoned
+  // the end-write floor (Math.max(0, 0 + posted) = posted) and the day
+  // counter was stored BELOW the true total, eroding the cap for later
+  // bursts. On a strict-read failure there are exactly two safe moves:
+  // fall back to the endpoint's proven plan count (it was verified
+  // seconds earlier, and max() keeps a concurrent burst's newer posts),
+  // or — with no proven floor (direct runBurst callers) — abort BEFORE
+  // posting anything and leave the counter untouched. A corrupt value
+  // is treated exactly like a rejected get: the strict reader throws
+  // on both, and a corrupt counter stays fail-closed until repaired.
+  let startCount;
+  try {
+    startCount = await getDailyTextCountStrict(env, page, date);
+    if (Number.isInteger(planCount) && planCount >= 0) startCount = Math.max(startCount, planCount);
+  } catch (e) {
+    if (Number.isInteger(planCount) && planCount >= 0) {
+      startCount = planCount;
+      log("burst_count_fallback", { ...base, reason: String(e?.message || e), planCount });
+    } else {
+      log("burst_abort", { ...base, reason: "daily count unavailable" });
+      return { posted: 0, reason: "count-unavailable" };
+    }
+  }
   const postedHashes = new Set(); // hashes posted by THIS call (not yet in KV)
   const postedMatchKeys = new Set(); // match pairs posted by THIS call (batched like the hashes)
   let posted = 0;
@@ -12959,8 +12989,28 @@ async function runBurst(env, page, date, planned) {
         if (added > 0) await savePostedMatches(env, page, mergedM);
       }
     }
-    const fresh = await getDailyTextCount(env, page, date);
-    await env.KAHWA_STATE.put(countKey(page, date), String(Math.max(fresh, startCount + posted)), { expirationTtl: KV_TTL_SLOT_S }).catch(() => {});
+    // Wave 7 W5-N3: the end-write re-read is STRICT too, and its
+    // failure can no longer poison the write. When `fresh` is
+    // unreadable, the floor is our own proven total (startCount +
+    // posted) — the posts just published are still counted exactly.
+    // Residual, bounded: a concurrent burst whose posts land inside
+    // the same blip window can be under-counted by at most its
+    // per-call max (2) for the rest of the day; the sequential case
+    // (the overwhelmingly common one) is exact, and the old
+    // Math.max(fresh, startCount + posted) merge rule is preserved
+    // whenever `fresh` reads cleanly, so concurrent posts are never
+    // lost then.
+    let fresh;
+    try {
+      fresh = await getDailyTextCountStrict(env, page, date);
+    } catch (e) {
+      log("burst_count_fresh_unavailable", { ...base, posted, reason: String(e?.message || e) });
+      fresh = startCount + posted;
+    }
+    // The end-write put stays best-effort, but no longer silent: a
+    // failing put leaves the counter at its old value (stale-high,
+    // the safe direction) and is now logged loudly.
+    await env.KAHWA_STATE.put(countKey(page, date), String(Math.max(fresh, startCount + posted)), { expirationTtl: KV_TTL_SLOT_S }).catch(() => { log("burst_count_write_failed", { ...base, posted }); });
   }
   log("burst_done", { ...base, posted, planned });
   return { posted, reason: posted === planned ? "complete" : "stopped early" };
@@ -19222,9 +19272,10 @@ export default {
       // Wave 6 W5-F3: plan from the fail-closed count read. A KV
       // rejection / corrupt value is a 503 — the endpoint refuses to
       // plan blind instead of answering burst-started with
-      // posted_today:0 during an outage. runBurst's internal re-reads
-      // stay on the lenient reader: they are bounded by the
-      // already-computed planned count and cannot overshoot it.
+      // posted_today:0 during an outage. Wave 7 W5-N3: the proven
+      // plan count is carried into runBurst as its floor, and
+      // runBurst's internal re-reads are strict too — a blip hitting
+      // startCount can no longer write a counter below the true total.
       let count;
       try {
         count = await getDailyTextCountStrict(env, page, date);
@@ -19236,7 +19287,7 @@ export default {
       if (planned <= 0) {
         return Response.json({ page, date, status: "cap-reached", cap, posted_today: count, requested: wanted, planned: 0 });
       }
-      ctx.waitUntil(runBurst(env, page, date, planned));
+      ctx.waitUntil(runBurst(env, page, date, planned, count));
       return Response.json({ page, date, status: "burst-started", cap, posted_today: count, requested: wanted, planned });
     }
 
