@@ -8344,10 +8344,37 @@ function decidePhotoOutcome(legsTried, photoAttempt, firstAttemptAt, nowMs) {
     return { state: "failed_photo", decision: "blocked_ambiguous" };
   }
   if (verdicts.every((v) => v === "skipped_config" || v === "fail_terminal")) {
-    // Retrying a config fault is spinning: terminal on pass 1.
-    return { state: "failed_photo", decision: "blocked_no_photo_leg" };
+    // Q-013 (W7-W3-N1): a skip is not one thing. noteSkip records the
+    // reason, and two reasons are TRANSIENT, not config faults:
+    // breaker_open (a 15-min cooldown, SCHED_BREAKER_OPEN_MS) and
+    // queue_full (drains as posts publish — this post only). A leg
+    // that is only cooling down can serve the slot again inside the
+    // 60-min freshness window, so while ANY leg is transiently
+    // skipped the photo HOLDS for the retry budget instead of failing
+    // terminally on pass 1 — even mixed with a genuine fail_terminal
+    // (e.g. one leg daily-exhausted) or a permanent skip (one leg
+    // flag-off): the cooling leg is the live chance, and the terminal
+    // verdict is deferred, not lost — at budget exhaustion the branch
+    // below returns photo_undeliverable, which logs apart from
+    // blocked_no_photo_leg ("no leg exists") because this slot HAD
+    // legs, they just never recovered in time. Only a set of purely
+    // permanent skips (flag_off, manual, no_key, no_channel,
+    // page_unsupported, unhandled_kind) — or fail_terminal caps such
+    // as daily-exhausted, which do not reset inside the budget — is
+    // terminal on pass 1. An unknown skip reason defaults to
+    // permanent (today's behaviour, fail-closed).
+    const TRANSIENT_SKIP_REASONS = new Set(["breaker_open", "queue_full"]);
+    const hasTransientSkip = (legsTried || []).some(
+      (t) => t.verdict === "skipped_config" && TRANSIENT_SKIP_REASONS.has(t.reason)
+    );
+    if (!hasTransientSkip) {
+      // Retrying a config fault is spinning: terminal on pass 1.
+      return { state: "failed_photo", decision: "blocked_no_photo_leg" };
+    }
+    // Else: fall through to the budget check below — a transiently
+    // skipped leg is retryable exactly like a fail_transient leg.
   }
-  // At least one fail_transient: retryable — unless the budget or the
+  // At least one fail_transient (or transient skip): retryable — unless the budget or the
   // freshness deadline is exhausted.
   if (photoAttempt >= PHOTO_MAX_ATTEMPTS || nowMs - firstAttemptAt > PHOTO_FRESHNESS_MS) {
     return { state: "failed_photo", decision: "photo_undeliverable" };
