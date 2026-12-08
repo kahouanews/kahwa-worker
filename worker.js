@@ -10763,17 +10763,18 @@ function extractFbObjectId(externalLink) {
   return m ? m[1] : null;
 }
 
-const bufferLedgerCache = new Map(); // org+channels+status -> {at, result}
+const bufferLedgerCache = new Map(); // org+channels+status+sort+after -> {at, result} (Q-014: sort/cursor are part of the key, so a paged re-call inside 60 s is never served page 1 again)
 function backstopResetLedgerCache() { bufferLedgerCache.clear(); } // test-only: the cache is module-level, so the node harness resets it between sections
-function bufferLedgerCacheKey(orgId, channelIds, statuses) {
-  return [orgId, [...channelIds].sort().join(","), [...statuses].sort().join(",")].join("|");
+function bufferLedgerCacheKey(orgId, channelIds, statuses, sort, after) {
+  const sortKey = (Array.isArray(sort) ? sort : []).map((s) => `${s?.field || ""}:${s?.direction || ""}`).join(",");
+  return [orgId, [...channelIds].sort().join(","), [...statuses].sort().join(","), sortKey, typeof after === "string" ? after : ""].join("|");
 }
 
 // Buffer ledger read (§4.1): GraphQL posts() — the endpoint verified
 // live 4 Dec. One combined query for the requested channels. Never
 // returns a negative on a failed read: any failure is E0
 // (ledger_unreachable / budget_exhausted) and the evaluator holds.
-async function bufferLedgerRead(env, { channelIds, statuses = ["sent", "error"], first = 50, fetchFn = null } = {}) {
+async function bufferLedgerRead(env, { channelIds, statuses = ["sent", "error"], first = 50, sort = null, after = null, fetchFn = null } = {}) {
   const empty = (reason, detail) => ({ ok: false, reason, detail: detail || null, nodes: [], pageInfo: null, channelsQueried: 0, channelsHealthy: 0, coverageProven: false, rateBudget: null });
   const fetchImpl = fetchFn || globalThis.fetch;
   if (!env.BUFFER_API_KEY) return empty("ledger_unreachable", "no_buffer_key");
@@ -10802,13 +10803,32 @@ async function bufferLedgerRead(env, { channelIds, statuses = ["sent", "error"],
   if (ids.length === 0) return empty("ledger_unreachable", "no_channel");
   const safeStatuses = (Array.isArray(statuses) ? statuses : []).filter((s) => s === "sent" || s === "error");
   if (safeStatuses.length === 0) return empty("ledger_unreachable", "no_status");
-  const cacheKey = bufferLedgerCacheKey(orgId, ids, safeStatuses);
+  // Q-014 (W7-W3-N2): explicit sort. PostSortableKey lists ONLY dueAt
+  // and createdAt — sentAt is NOT sortable and must never be sent (an
+  // invalid key fails LOUD here instead of silently paging unsorted).
+  const SORTABLE_FIELDS = new Set(["dueAt", "createdAt"]);
+  const SORT_DIRECTIONS = new Set(["asc", "desc"]);
+  let safeSort = [];
+  if (sort !== null && sort !== undefined) {
+    if (!Array.isArray(sort)) return empty("ledger_unreachable", "sort_rejected:not_array");
+    for (const s of sort) {
+      if (!s || !SORTABLE_FIELDS.has(s.field) || !SORT_DIRECTIONS.has(s.direction)) {
+        return empty("ledger_unreachable", "sort_rejected:" + String(s?.field ?? s).slice(0, 40));
+      }
+      safeSort.push({ field: s.field, direction: s.direction });
+    }
+  }
+  const safeAfter = (typeof after === "string" && after) ? after : null;
+  const cacheKey = bufferLedgerCacheKey(orgId, ids, safeStatuses, safeSort, safeAfter);
   const cached = bufferLedgerCache.get(cacheKey);
   if (cached && Date.now() - cached.at < BACKSTOP_LEDGER_CACHE_MS) return cached.result;
   // Query shape byte-identical to the live probe (4 Dec): channelIds
   // live INSIDE filter, not at input level. Only fields proven to
   // exist by live introspection are requested.
-  const q = `query { posts(first: ${Math.max(1, Math.min(100, first | 0))}, input: { organizationId: ${JSON.stringify(orgId)}, filter: { status: [${safeStatuses.join(", ")}], channelIds: [${ids.map((c) => JSON.stringify(String(c))).join(", ")}] } }) { edges { node { id status sentAt dueAt externalLink text channelId createdAt updatedAt metricsUpdatedAt } } pageInfo { hasNextPage endCursor } } }`;
+  const postArgs = [`first: ${Math.max(1, Math.min(100, first | 0))}`];
+  if (safeAfter) postArgs.push(`after: ${JSON.stringify(safeAfter)}`);
+  if (safeSort.length) postArgs.push(`sort: [${safeSort.map((s) => `{field: ${s.field}, direction: ${s.direction}}`).join(", ")}]`);
+  const q = `query { posts(${postArgs.join(", ")}, input: { organizationId: ${JSON.stringify(orgId)}, filter: { status: [${safeStatuses.join(", ")}], channelIds: [${ids.map((c) => JSON.stringify(String(c))).join(", ")}] } }) { edges { node { id status sentAt dueAt externalLink text channelId createdAt updatedAt metricsUpdatedAt } } pageInfo { hasNextPage endCursor } } }`;
   let res;
   try {
     const ctrl = new AbortController();
@@ -10850,7 +10870,13 @@ async function bufferLedgerRead(env, { channelIds, statuses = ["sent", "error"],
       log("backstop_circuit_30d", { used30d: rateBudget.used30d, until });
     }
   }
-  const result = { ok: true, reason: null, detail: null, nodes, pageInfo, channelsQueried: ids.length, channelsHealthy: ids.length, coverageProven: true, rateBudget };
+  // Q-014: coverageProven is HONEST — true only when this page proves
+  // there is no next page (hasNextPage === false). The old unconditional
+  // `true` let any caller treat a truncated ledger as fully covered.
+  // (backstopEvaluate never read this field — it computes its own E1
+  // coverage from pageInfo — so no caller behaviour changes.)
+  const coverageProven = pageInfo ? pageInfo.hasNextPage === false : false;
+  const result = { ok: true, reason: null, detail: null, nodes, pageInfo, channelsQueried: ids.length, channelsHealthy: ids.length, coverageProven, rateBudget };
   bufferLedgerCache.set(cacheKey, { at: Date.now(), result });
   return result;
 }
@@ -11086,16 +11112,22 @@ async function backstopSweepEvaluate(env, { page, date, slot, state, nowMs }) {
 //   - Cadence: called from scheduled() (existing hourly cron — the
 //     account is at 5/5 triggers, no new one is added) and from
 //     /debug/backstop?leak=1. Internally throttled to 1 scan/hour via
-//     KV; one combined ledger read per scan (stopped channels only).
+//     KV; paged ledger reads per scan (stopped channels only, Q-014):
+//     sort createdAt desc + page through endCursor until coverage is
+//     PROVEN (see backstopGateLeakScan) or BACKSTOP_GATE_LEAK_MAX_PAGES
+//     is hit — then the scan fails loud, never clean.
 //     The ledger's own daily cap (80) and circuit breaker guard it.
 //   - Dedup: alerted node ids per page in KV (30 d TTL); a node
 //     alarms once. A failed ledger read alarms NOTHING (E0 ≠ leak)
-//     and does not advance the throttle.
+//     and does not advance the throttle; an unproven scan (sort
+//     rejected, page cap hit, ledger error, rate cap hit) reports
+//     reason coverage_unproven and is indistinguishable from no scan.
 //   - Observe-only: no re-dispatch, no drop, no slot-record touch.
 //     The sweep's decisions are unchanged.
 // ------------------------------------------------------------------
 const BACKSTOP_GATE_LEAK_STOP_MS = Date.parse("2026-12-04T00:54:00+01:00"); // bulletin stop (D1 window start)
 const BACKSTOP_GATE_LEAK_SCAN_MIN_MS = 60 * 60 * 1000; // at most 1 scan/hour
+const BACKSTOP_GATE_LEAK_MAX_PAGES = 5; // Q-014: per-scan page cap — 5 x first:50 = 250 nodes max. Each extra page is one ledger read against the shared 80/day cap (BACKSTOP_RATE_HARD_CAP_DAY), enforced per read inside bufferLedgerRead; hitting the cap mid-scan fails loud (coverage_unproven), never clean.
 const BACKSTOP_GATE_LEAK_LAST_KEY = "backstop:gate_leak:last_scan";
 const BACKSTOP_GATE_LEAK_ALERTED_PREFIX = "backstop:gate_leak:alerted:";
 const BACKSTOP_GATE_LEAK_ALERTED_MAX = 200; // cap the id list per page
@@ -11172,7 +11204,9 @@ async function backstopFindRecordForNode(env, page, node) {
   return { record: null, error: null };
 }
 
-// D1 gate-leak scan. Returns { scanned, throttled, pages, leaks }.
+// D1 gate-leak scan. Returns { scanned, throttled, pages, leaks,
+// ledger_ok, reason, coverage_proven, pages_scanned, nodes_seen }.
+// Q-014 (W7-W3-N2, option (c) SORT + PAGE + FAIL LOUD).
 // Never throws for the scheduled caller (it catches); the debug
 // caller reports the thrown error as a 502 instead.
 async function backstopGateLeakScan(env, { nowMs, force, fetchFn } = {}) {
@@ -11203,59 +11237,126 @@ async function backstopGateLeakScan(env, { nowMs, force, fetchFn } = {}) {
     return summary({ scanned: true, reason: stopped.length === 0 ? "no_stopped_pages" : "no_channel" });
   }
   const channelIds = channels.map((c) => c.channelId);
-  const ledger = await bufferLedgerRead(env, { channelIds, statuses: ["sent"], first: 50, fetchFn: fetchFn || null });
-  if (!ledger.ok) {
-    // A failed read alarms NOTHING and does not advance the throttle
-    // — the next hourly invocation retries.
-    log("gate_leak_scan", { pages_scanned: stopped, channels_queried: 0, nodes_seen: 0, leaks_found: 0, ledger_ok: false, reason: ledger.reason || "ledger_unreachable", detail: ledger.detail || null, rate_budget: ledger.rateBudget || null });
-    return summary({ scanned: false, ledger_ok: false, reason: ledger.reason || "ledger_unreachable" });
-  }
-  const nodes = Array.isArray(ledger.nodes) ? ledger.nodes : [];
   const channelToPage = new Map(channels.map((c) => [c.channelId, c.page]));
   const leaks = [];
+  const seenIds = new Set();
   let nodesSeen = 0;
-  for (const node of nodes) {
-    if (!node || node.status !== "sent") continue;
-    const sentMs = node.sentAt ? Date.parse(node.sentAt) : NaN;
-    if (!Number.isFinite(sentMs) || sentMs <= BACKSTOP_GATE_LEAK_STOP_MS) continue; // pre-stop history: never a leak
-    const page = channelToPage.get(node.channelId) || null;
-    if (!page) continue; // node on a channel we did not ask about (should not happen)
-    nodesSeen++;
-    const { ids: alerted, error: alertedError } = await backstopGateLeakReadAlerted(env, page);
-    if (!alertedError && alerted.includes(node.id)) continue; // already alarmed
-    const { record, error: lookupError, fingerprint_match } = await backstopFindRecordForNode(env, page, node);
-    let origin;
-    let alarm = true;
-    if (lookupError) {
-      origin = "unverified";
-    } else if (!record) {
-      origin = "external";
-    } else if (typeof record.dispatched_at === "number" && record.dispatched_at > BACKSTOP_GATE_LEAK_STOP_MS) {
-      origin = "worker";
-    } else {
-      origin = "legitimate_pre_stop"; // pre-stop dispatch, late send: NOT a leak
-      alarm = false;
+  let pagesScanned = 0;
+  let coverageProven = false;
+  let coverageFailure = null; // { detail } — set when the window cannot be proven covered
+  let lastRateBudget = null;
+  let after = null;
+  // Q-014 (W7-W3-N2): one page is never enough to claim "clean".
+  // Buffer documents NO default order for posts(), so the old single
+  // first:50 read alarmed a fresh leak only if the vendor happened to
+  // return newest-first. The scan now (1) asks explicitly for
+  // createdAt desc — the only newest-first key in PostSortableKey
+  // (sentAt is NOT sortable, never send it); (2) pages through
+  // endCursor until coverage is PROVEN by EXHAUSTION — hasNextPage
+  // false, i.e. every sent node on the stopped channels was seen.
+  // The E1-style sentAt rule (oldest seen sentAt at/older than the
+  // stop) is DELIBERATELY NOT a coverage proof here: pages are
+  // ordered by createdAt, not sentAt, so a post created before the
+  // stop but sent after it sorts by creation and can sit on a later
+  // page below a page whose oldest sentAt is already <= stop — the
+  // harness (cases 1-2) disproves the sentAt rule with a FALSE clean
+  // on exactly that shape. Only exhaustion is order-independent;
+  // (3) fails LOUD
+  // otherwise: scanned:false / ledger_ok:false / reason
+  // coverage_unproven, throttle NOT advanced, never a clean log line.
+  // A boundary node seen twice (cursor overlap) is deduped by id.
+  // Leaks found on pages fetched before a failure are still alarmed
+  // (a real leak is never swallowed) but the scan still reports
+  // coverage_unproven so the next hourly run retries the unseen rest.
+  // COST / LIMIT (honest, not hidden): exhaustion costs one ledger
+  // read per 50 sent nodes per scan (normal case: the stopped pages'
+  // sent history is short, 1-2 pages). A ledger too big to exhaust
+  // within BACKSTOP_GATE_LEAK_MAX_PAGES (250 nodes) fails loud with
+  // page_cap_5 instead of claiming clean — and the shared 80/day cap
+  // bounds the worst case (a cap hit mid-scan also fails loud). If
+  // the live ledger is big, scans will fail loud every hour until
+  // the cap is raised or the ledger shrinks; pages_scanned /
+  // nodes_seen on the gate_leak_scan log line show the live size on
+  // resume. Any leak CREATED post-stop (worker gate failure,
+  // external post) is on page 1 by construction of the sort.
+  for (let pageNo = 0; pageNo < BACKSTOP_GATE_LEAK_MAX_PAGES; pageNo++) {
+    const ledger = await bufferLedgerRead(env, { channelIds, statuses: ["sent"], first: 50, sort: [{ field: "createdAt", direction: "desc" }], after, fetchFn: fetchFn || null });
+    if (!ledger.ok) {
+      // Sort rejected by the schema, budget exhausted, ledger down —
+      // all indistinguishable from "did not see the window". NEVER
+      // retry without the sort: that would silently reintroduce the
+      // defect this fix removes.
+      coverageFailure = { detail: `${ledger.reason || "ledger_unreachable"}${ledger.detail ? ":" + String(ledger.detail).slice(0, 120) : ""}` };
+      break;
     }
-    if (!alarm) continue;
-    const leak = {
-      page, channel_id: node.channelId, node_id: node.id,
-      object_id: extractFbObjectId(node.externalLink),
-      sent_at: node.sentAt, origin,
-      story_id: record?.story_id || null, leg: record?.leg || null,
-      dispatched_at: typeof record?.dispatched_at === "number" ? new Date(record.dispatched_at).toISOString() : null,
-      fingerprint_match: !!fingerprint_match,
-      lookup_error: lookupError || null,
-      no_kv: !env.KAHWA_STATE,
-    };
-    leaks.push(leak);
-    log("gate_leak", leak);
-    if (!alertedError) {
-      await backstopGateLeakWriteAlerted(env, page, [...alerted, node.id]);
+    pagesScanned++;
+    if (ledger.rateBudget) lastRateBudget = ledger.rateBudget;
+    const nodes = Array.isArray(ledger.nodes) ? ledger.nodes : [];
+    for (const node of nodes) {
+      if (!node || typeof node.id !== "string") continue;
+      if (seenIds.has(node.id)) continue; // page-boundary overlap: seen twice, alarmed once
+      seenIds.add(node.id);
+      const nodeSentMs = node.sentAt ? Date.parse(node.sentAt) : NaN;
+      if (node.status !== "sent") continue;
+      if (!Number.isFinite(nodeSentMs) || nodeSentMs <= BACKSTOP_GATE_LEAK_STOP_MS) continue; // pre-stop history: never a leak
+      const page = channelToPage.get(node.channelId) || null;
+      if (!page) continue; // node on a channel we did not ask about (should not happen)
+      nodesSeen++;
+      const { ids: alerted, error: alertedError } = await backstopGateLeakReadAlerted(env, page);
+      if (!alertedError && alerted.includes(node.id)) continue; // already alarmed
+      const { record, error: lookupError, fingerprint_match } = await backstopFindRecordForNode(env, page, node);
+      let origin;
+      let alarm = true;
+      if (lookupError) {
+        origin = "unverified";
+      } else if (!record) {
+        origin = "external";
+      } else if (typeof record.dispatched_at === "number" && record.dispatched_at > BACKSTOP_GATE_LEAK_STOP_MS) {
+        origin = "worker";
+      } else {
+        origin = "legitimate_pre_stop"; // pre-stop dispatch, late send: NOT a leak
+        alarm = false;
+      }
+      if (!alarm) continue;
+      const leak = {
+        page, channel_id: node.channelId, node_id: node.id,
+        object_id: extractFbObjectId(node.externalLink),
+        sent_at: node.sentAt, origin,
+        story_id: record?.story_id || null, leg: record?.leg || null,
+        dispatched_at: typeof record?.dispatched_at === "number" ? new Date(record.dispatched_at).toISOString() : null,
+        fingerprint_match: !!fingerprint_match,
+        lookup_error: lookupError || null,
+        no_kv: !env.KAHWA_STATE,
+      };
+      leaks.push(leak);
+      log("gate_leak", leak);
+      if (!alertedError) {
+        await backstopGateLeakWriteAlerted(env, page, [...alerted, node.id]);
+      }
     }
+    // Coverage verdict: EXHAUSTION ONLY (see the design comment
+    // above — the sentAt rule is unsound under createdAt order).
+    if (ledger.pageInfo && ledger.pageInfo.hasNextPage === false) coverageProven = true;
+    else if (!ledger.pageInfo && nodes.length === 0) coverageProven = true; // empty ledger, no pagination info: absence stands (E1 precedent)
+    if (coverageProven) break;
+    const nextCursor = ledger.pageInfo ? ledger.pageInfo.endCursor : null;
+    if (ledger.pageInfo && ledger.pageInfo.hasNextPage === true && typeof nextCursor === "string" && nextCursor) {
+      after = nextCursor;
+      continue;
+    }
+    coverageFailure = { detail: ledger.pageInfo && ledger.pageInfo.hasNextPage === true ? "has_next_page_without_cursor" : "page_info_missing" };
+    break;
+  }
+  if (!coverageProven && !coverageFailure) coverageFailure = { detail: `page_cap_${BACKSTOP_GATE_LEAK_MAX_PAGES}` };
+  if (!coverageProven) {
+    // Fail loud: no throttle advance (next hourly run retries), no
+    // clean result anywhere. Leaks already alarmed above stay alarmed.
+    log("gate_leak_scan", { pages_scanned: stopped, channels_queried: channelIds.length, nodes_seen: nodesSeen, leaks_found: leaks.length, ledger_ok: false, reason: "coverage_unproven", detail: coverageFailure ? coverageFailure.detail : null, pages_fetched: pagesScanned, coverage_proven: false, rate_budget: lastRateBudget });
+    return summary({ scanned: false, ledger_ok: false, reason: "coverage_unproven", detail: coverageFailure ? coverageFailure.detail : null, leaks, coverage_proven: false, pages_scanned: pagesScanned, nodes_seen: nodesSeen });
   }
   if (env.KAHWA_STATE) { try { await env.KAHWA_STATE.put(BACKSTOP_GATE_LEAK_LAST_KEY, JSON.stringify({ at: now }), { expirationTtl: 2 * 3600 }); } catch { /* best effort */ } }
-  log("gate_leak_scan", { pages_scanned: stopped, channels_queried: channelIds.length, nodes_seen: nodesSeen, leaks_found: leaks.length, ledger_ok: true, reason: leaks.length > 0 ? "leaks_found" : "clean", rate_budget: ledger.rateBudget || null });
-  return { scanned: true, throttled: false, pages: stopped, leaks, ledger_ok: true, reason: leaks.length > 0 ? "leaks_found" : "clean" };
+  log("gate_leak_scan", { pages_scanned: stopped, channels_queried: channelIds.length, nodes_seen: nodesSeen, leaks_found: leaks.length, ledger_ok: true, reason: leaks.length > 0 ? "leaks_found" : "clean", pages_fetched: pagesScanned, coverage_proven: true, rate_budget: lastRateBudget });
+  return { scanned: true, throttled: false, pages: stopped, leaks, ledger_ok: true, reason: leaks.length > 0 ? "leaks_found" : "clean", coverage_proven: true, pages_scanned: pagesScanned, nodes_seen: nodesSeen };
 }
 
 // W3-F07-TOKENFREE test surface (2026-12-04): named exports for the
@@ -11264,7 +11365,7 @@ async function backstopGateLeakScan(env, { nowMs, force, fetchFn } = {}) {
 // tests (w40-F02 pattern) copy worker.js to a temp file and append
 // `export { publishViaScheduler };` — exporting it twice is a
 // SyntaxError. Tests that need it use that same append pattern.
-export { backstopNormalizeText, backstopFingerprint, backstopIdempotencyKey, backstopEvaluate, backstopSweepEvaluate, bufferLedgerRead, extractFbObjectId, checkBackstopDuplicate, recordBackstopDispatch, backstopResetLedgerCache, BACKSTOP_T_EARLY_MS, BACKSTOP_T_ESCALATE_MS, BACKSTOP_RATE_HARD_CAP_DAY, backstopGateLeakScan, pagePostEnabled, pageStopped, BACKSTOP_GATE_LEAK_STOP_MS };
+export { backstopNormalizeText, backstopFingerprint, backstopIdempotencyKey, backstopEvaluate, backstopSweepEvaluate, bufferLedgerRead, extractFbObjectId, checkBackstopDuplicate, recordBackstopDispatch, backstopResetLedgerCache, BACKSTOP_T_EARLY_MS, BACKSTOP_T_ESCALATE_MS, BACKSTOP_RATE_HARD_CAP_DAY, backstopGateLeakScan, pagePostEnabled, pageStopped, BACKSTOP_GATE_LEAK_STOP_MS, BACKSTOP_GATE_LEAK_MAX_PAGES };
 export { verifyFbPostId, pageFeedHasStory, checkFeedForStory, newFeedSnapshot, ensureCoverage, sweepFeedNullKey, sweepHoldEscalatedKey, sweepRecover, checkKillSwitches };
 
 // ------------------------------------------------------------------
