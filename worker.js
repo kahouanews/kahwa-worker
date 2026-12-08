@@ -15299,24 +15299,36 @@ function fotmobXmas(relUrl, nowMs = Date.now()) {
 // (each occurs exactly once in the bundle; verified against the
 // 3 Dec 2026 saved bundle). Returns the new constants, or null when
 // any step fails (callers then keep the old constants, no retry).
+// Q-042: every attempt logs its outcome (fotmob_rederive_ok /
+// fotmob_rederive_fail) with the age of the constants being replaced,
+// so a re-derive failure on resume is visible in `wrangler tail`
+// instead of surfacing only as a silent null.
 async function fotmobRederiveConstants(fetchFn = fetch) {
+  const prev = { ...fotmobXmasConsts };
+  const prevBuildMs = Number(prev.buildTime);
+  const ageMs = Number.isFinite(prevBuildMs) ? Date.now() - prevBuildMs : null;
+  const fail = (stage, detail) => {
+    log("fotmob_rederive_fail", { stage, oldBuildTime: prev.buildTime, ageMs, ...(detail || {}) });
+    return null;
+  };
   try {
     const home = await fetchFn("https://www.fotmob.com/", { headers: { "user-agent": FMUA.headers["user-agent"], "accept": "text/html" } });
-    if (!home || !home.ok) return null;
+    if (!home || !home.ok) return fail("homepage", { status: home ? home.status : null });
     const html = await home.text();
     const m = html.match(/src="(https:[^"]*_app-[0-9a-f]+\.js)"/) || html.match(/(https:\/\/static\.fotmob\.com\/[^"'\s]*_app-[0-9a-f]+\.js)/);
-    if (!m) return null;
+    if (!m) return fail("app_chunk_not_found");
     const appRes = await fetchFn(m[1], { headers: { "user-agent": FMUA.headers["user-agent"] } });
-    if (!appRes || !appRes.ok) return null;
+    if (!appRes || !appRes.ok) return fail("app_chunk_fetch", { status: appRes ? appRes.status : null });
     const js = await appRes.text();
     const foo = js.match(/foo:"(production:[0-9a-f]+)"/)?.[1];
     const buildTime = js.match(/buildTime:"([0-9]+)"/)?.[1];
     const salt = js.match(/\$\{JSON\.stringify\(n\)\}([0-9a-f]{64})/)?.[1];
-    if (!foo || !buildTime || !salt) return null;
+    if (!foo || !buildTime || !salt) return fail("constants_not_found", { hasFoo: !!foo, hasBuildTime: !!buildTime, hasSalt: !!salt });
     fotmobXmasConsts = { foo, buildTime, salt };
+    log("fotmob_rederive_ok", { oldBuildTime: prev.buildTime, newBuildTime: buildTime, ageMs });
     return { ...fotmobXmasConsts };
-  } catch {
-    return null;
+  } catch (e) {
+    return fail("exception", { error: String(e?.name || e).slice(0, 80) });
   }
 }
 // FotMob fetch wrapper — EVERY FotMob /api/data/* fetch goes through
