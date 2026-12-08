@@ -6880,7 +6880,40 @@ function checkNameSpelling(headline, body) {
 // not the same story as "CAF approves Zamalek"). A newer update
 // counts only when it is >= 5 min newer (same-wire re-posts share a
 // timestamp), not future-dated, and itself within the slot age limit.
-const DEV_STORY_EN_STOP = new Set(["the", "a", "an", "and", "or", "of", "to", "in", "on", "at", "for", "with", "after", "before", "over", "from", "into", "ahead", "amid", "says", "say", "said", "new", "latest", "breaking", "live", "report", "reports", "confirms", "confirmed", "announces", "announced", "caf", "uefa", "fifa", "premier", "league", "cup", "champions", "الدوري"]);
+// W7-W2-N2 (Q-012): generic announcement words are not distinctive story
+// tokens — two different stories from one org shared only "يعلن"+"موعد"
+// and matched as the same developing story. The English half of this rule
+// already existed (announces/announced, confirms/confirmed, report/reports,
+// new/latest...); the Arabic half was missing. Arabic entries are stored
+// normArKey-FOLDED (أ/إ/آ->ا, ة->ه, ى->ي, س/ص/ز/ظ/ذ/ث->س — so تفاصيل is
+// stored as "تفاسيل", يصدر as "يسدر") and the check folds the token, so
+// spelling variants match; a leading ال is stripped for the check, so the
+// definite forms (الموعد, الإعلان, التفاصيل) match without listing every
+// ال-variant. The ال-strip is meaning-safe: ال never turns a generic word
+// distinctive, and the set holds only generic words. Verb forms with other
+// prefixes (سيعلن "will announce") are NOT covered — known residual: one
+// unlisted generic alone can never reach the shared>=2 threshold, so the
+// residual needs TWO unlisted generics as the only shared tokens.
+// "موعد" never counts, even when the story IS a date announcement
+// ("موعد الكلاسيكو" vs "موعد الجولة" -> false): the date is the substance
+// only when the rest of the title agrees, and then the tokenOverlap>=0.7
+// branch or >=2 distinctive tokens still match. Short titles are protected
+// by the untouched overlap>=0.7 branch. Threshold stays shared>=2.
+const DEV_STORY_STOP = new Set(["the", "a", "an", "and", "or", "of", "to", "in", "on", "at", "for", "with", "after", "before", "over", "from", "into", "ahead", "amid", "says", "say", "said", "new", "latest", "breaking", "live", "report", "reports", "confirms", "confirmed", "announces", "announced", "caf", "uefa", "fifa", "premier", "league", "cup", "champions", "الدوري",
+  // Arabic generic announcement words (normArKey-folded forms; raw in comment):
+  "يعلن", "اعلن", "تعلن", "اعلنت", "اعلان", "يعلنان", // يعلن/أعلن/تعلن/أعلنت/إعلان (+dual)
+  "يكشف", "كشف", "تكشف", "كشفت", // يكشف/كشف/تكشف/كشفت (reveal)
+  "موعد", // موعد (date; الموعد via ال-strip)
+  "تفاسيل", // تفاصيل (details)
+  "يحدد", "حدد", "تحدد", // يحدد/حدد/تحدد (determine/set)
+  "يقرر", "قرر", // يقرر/قرر (decide)
+  "رسميا", "رسمي", // رسميا/رسمي (officially)
+  "يؤكد", "اكد", "تاكيد", // يؤكد/أكد/تأكيد (confirm; lockstep with confirms/confirmed)
+  "ينشر", "نشر", // ينشر/نشر (publish; lockstep with report/reports)
+  "يسدر", "اسدر", // يصدر/أصدر (issue)
+  "يوضح", "اوضح", // يوضح/أوضح (clarify)
+  "جديد", "جديده", // جديد/جديدة (new; lockstep with new/latest)
+]);
 // w6w29: competition/organisation tokens are not distinctive story tokens —
 // "CAF Champions League: Zamalek appeal accepted" vs "...sign new striker"
 // shared caf/champions/league (3 >= 2) and was refused as a newer update.
@@ -6914,7 +6947,7 @@ function sameDevelopingStory(a, b) {
       }
     }
   }
-  const toks = (t) => new Set(normTokens(t).filter((w) => !DEV_STORY_EN_STOP.has(w) && !entToks.has(w) && !entToks.has(normArKey(w))));
+  const toks = (t) => new Set(normTokens(t).filter((w) => !DEV_STORY_STOP.has(w) && !DEV_STORY_STOP.has(normArKey(w)) && !DEV_STORY_STOP.has(normArKey(w).replace(/^ال/, "")) && !entToks.has(w) && !entToks.has(normArKey(w))));
   const ta = toks(a.title || ""), tb = toks(b.title || "");
   let shared = 0;
   for (const w of ta) if (tb.has(w)) shared++;
