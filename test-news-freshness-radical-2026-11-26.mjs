@@ -312,7 +312,16 @@ const DEAF_ITEM = {
 const BREAK_BODY = "أعلن نادي ليفربول تعيين مدرب جديد للفريق الأول استعدادا للموسم المقبل، وأكدت إدارة النادي أن القرار جاء بعد دراسة شاملة للمرشحين.";
 const BREAK_ITEM = {
   title: "Liverpool appoint new head coach",
-  description: "Liverpool have appointed a new head coach ahead of next season.",
+  // The appointment gate (checkAppointmentRecency) runs on the
+  // breaking path BEFORE the publish check: a "new coach" draft
+  // needs an announcement in the source. The live order is
+  // checkBreakingText -> checkWriterMeaning/appointment gate ->
+  // checkPublishFreshness, so 12d/12e can only exercise the publish
+  // check if the fixture carries the announcement the gate requires.
+  // The announcement below is the Arabic form of what the English
+  // source already says ("have appointed"); worded to stay under the
+  // isTransformed caps (jaccard < 0.45, no 8-word run vs the draft).
+  description: "Liverpool have appointed a new head coach ahead of next season. أعلنت إدارة ليفربول رسميا تعيين مدرب جديد.",
   sourceName: "BBC",
 };
 async function runPost({ page, picked, llmText, breaking = false }) {

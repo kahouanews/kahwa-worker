@@ -7,8 +7,10 @@
 // or omit the date entirely (today's Algiers date is used).
 //
 // Runs against the real fetch() handler with a mock KV + mock glue key:
-// no network, no real secrets, nothing is posted (Haya slot-checks are
-// check-only; /slot-state is read-only, so no runSlot is ever started).
+// no network, no real secrets, nothing is posted (/slot-state is
+// read-only; /slot-check runs DRY_RUN=true, so the backup it starts
+// is a dry-run — the per-page Haya refusal was removed, runSlot
+// step 3b is the single gate).
 //   node test-slot-params-ts.mjs   (exit 0 = all pass)
 import worker from "./worker.js";
 
@@ -103,20 +105,28 @@ function check(name, cond, detail = "") {
   const r = await call("/slot-state?date=11-08-2026&slot=3&page=news");
   check("bad date format -> 400", r.status === 400, JSON.stringify(r));
 }
-// 9. Slot/page validation is unchanged.
+// 9. Slot/page validation is unchanged. SLOT_COUNT is 12 live
+// (worker.js:92), so slot 9 is valid — the boundary is now 13.
 {
   const r = await call("/slot-state?date=2026-11-08&slot=9&page=news");
-  check("slot 9 -> 400", r.status === 400, JSON.stringify(r));
+  check("slot 9 valid (SLOT_COUNT=12)", r.status === 200 && r.body.slot === 9, JSON.stringify(r));
+}
+{
+  const r = await call("/slot-state?date=2026-11-08&slot=13&page=news");
+  check("slot 13 -> 400", r.status === 400, JSON.stringify(r));
 }
 {
   const r = await call("/slot-state?date=2026-11-08&slot=3&page=foo");
   check("bad page -> 400", r.status === 400, JSON.stringify(r));
 }
-// 10. The check-job path itself: /slot-check with ts only (Haya is
-//     check-only, so this returns without starting any post).
+// 10. The check-job path itself: /slot-check with ts only (Haya).
+// The Haya refusal was removed (worker.js:18660-18673: "No per-page
+// skip here: runSlot step 3b (HAYA_POST_ENABLED) is the single
+// gate"), so with DRY_RUN=true the check starts a backup dry-run
+// instead of returning backup-skipped-haya-no-publish.
 {
   const r = await call(`/slot-check?ts=${TS_2026_11_13_0830_CET}&slot=3&page=haya`);
-  check("slot-check ts-only (haya)", r.status === 200 && r.body.date === "2026-11-13" && r.body.status === "backup-skipped-haya-no-publish", JSON.stringify(r));
+  check("slot-check ts-only (haya)", r.status === 200 && r.body.date === "2026-11-13" && r.body.status === "backup-dry-run-started", JSON.stringify(r));
 }
 // 11. The check-job path with no date at all defaults to today.
 {

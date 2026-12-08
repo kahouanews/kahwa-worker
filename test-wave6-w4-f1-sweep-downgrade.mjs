@@ -10,7 +10,13 @@
 // No network, no keys, no secrets. Exit 0 = pass, 1 = fail.
 import { sweepRecover, runSlot } from "./worker.js";
 
-const DATE = "2026-12-01";
+// Relative slot date: sweepRecover refuses slots older than
+// SWEEP_STALE_SLOT_MS (72 h, worker.js:353). A frozen 2026-12-01 slot
+// is 171 h old at the 8 Dec run, so no downgrade ever happens and the
+// backup runSlot never runs. Yesterday's Algiers date is 17–41 h
+// old — fresh enough to run, old enough that slot 1 has certainly started.
+const algiersToday = () => new Date(Date.now() + 3600 * 1000).toISOString().slice(0, 10);
+const DATE = new Date(Date.parse(algiersToday() + "T00:00:00Z") - 24 * 3600 * 1000).toISOString().slice(0, 10);
 const TITLE = "FIFA victim of cyber attack, files related to World Cup stake selloff unaffected";
 const SLOT_KEY = `slot:sports:${DATE}:1`;
 

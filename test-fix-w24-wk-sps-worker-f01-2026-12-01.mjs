@@ -4,6 +4,9 @@
 // database_ready:true. Readiness now requires exactly one row per tier
 // (verified/1000 AND unverified/100), each checked separately.
 // Same one-line fix applied to the byte-identical twin kahwa-source-push-staging.js.
+// (That twin is now a re-export shim for this canonical file — w25 F03 +
+// srcpush-F02 — so the twin checks at the end of this file assert the
+// canonical check + the shim, not byte-identity.)
 // Run: node test-fix-w24-wk-sps-worker-f01-2026-12-01.mjs
 import { DatabaseSync } from 'node:sqlite';
 import { handle } from './source-push-staging/worker.mjs';
@@ -53,10 +56,17 @@ h = await healthz();
 check('extra duplicate verified row does not break readiness', h.status === 200 && h.body.database_ready === true, 'status=' + h.status);
 
 // Twin file keeps the same fix (the two files were byte-identical before).
+// 8 Dec 2026 (w25 F03 + srcpush-F02): the twin is now a 542-byte
+// re-export shim — "every fix lands in the canonical file so the
+// copies cannot drift" — so the per-tier check is asserted against
+// the CANONICAL source-push-staging/worker.mjs, and the shim is
+// asserted to re-export it (not to be byte-identical: the old root
+// copy imported ./atom.mjs and ./store.mjs, which do not exist at
+// the repo root — only the canonical file is deployable as written).
 const twin = readFileSync('./kahwa-source-push-staging.js', 'utf8');
 const main = readFileSync('./source-push-staging/worker.mjs', 'utf8');
-check('twin file carries the same per-tier check', twin.includes("bind('verified',1000)") && twin.includes("bind('unverified',100)") && !twin.includes('COUNT(*) AS n FROM capacity'));
-check('twin file is byte-identical to worker.mjs again', twin === main);
+check('canonical file carries the same per-tier check', main.includes("bind('verified',1000)") && main.includes("bind('unverified',100)") && !main.includes('COUNT(*) AS n FROM capacity'));
+check('twin file is a re-export shim for the canonical file', twin.includes('export { topicFor, digest, handle, default } from "./source-push-staging/worker.mjs"'));
 
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

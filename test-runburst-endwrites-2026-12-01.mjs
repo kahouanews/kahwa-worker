@@ -162,21 +162,56 @@ const burstOk = (d) => d.res.status === 200 && d.body.status === "burst-started"
 
 installStub();
 
-// ---------- (a) F01: burst posting a NEW match key completes the end-writes ----------
+// ---------- (a) F01: a sports burst is SKIPPED by the fail-closed Sports stop gate ----------
+// The env sets no SPORTS_POST_ENABLED, and the live gate (owner order
+// 30 Nov, worker.js runBurst: `if (page === "sports" &&
+// !pagePostEnabled(env, "sports"))` -> burst_skip sports-no-publish,
+// posted 0) fires before any end-write — so the sports case can no
+// longer prove the F01 end-writes. It now proves the skip itself:
+// the burst fulfils (no ReferenceError — the F01 crash is still
+// absent), returns posted 0 / sports-no-publish, and writes NOTHING
+// (no counter bump, no registry entry, no seen hash). The F01
+// end-writes on a match burst are proved by (a2) below, with the
+// gate explicitly enabled in the harness env.
 {
   stubCfg = { feeds: "match", llm: "match", graph: "ok" };
   const env = makeEnv();
   const d = await driveBurst(env, "sports", "2026-11-26", 1);
-  check("a F01 match burst: POST /burst starts (planned 1)", burstOk(d), JSON.stringify(d.body));
-  check("a F01 match burst: waitUntil runBurst fulfils (no ReferenceError)", d.settled.length === 1 && d.settled[0].status === "fulfilled",
+  check("a sports burst: POST /burst starts (planned 1)", burstOk(d), JSON.stringify(d.body));
+  check("a sports burst: waitUntil runBurst fulfils (no ReferenceError)", d.settled.length === 1 && d.settled[0].status === "fulfilled",
     JSON.stringify(d.settled.map((s) => s.status + ":" + (s.reason ? String(s.reason.message || s.reason) : ""))));
-  check("a F01 match burst: counter bumped to 1", env.KAHWA_STATE.store.get("kahwa:count:sports:2026-11-26") === "1",
+  check("a sports burst: skipped by the Sports stop gate (posted 0, sports-no-publish)",
+    d.settled[0].status === "fulfilled" && d.settled[0].value && d.settled[0].value.posted === 0 && d.settled[0].value.reason === "sports-no-publish",
+    JSON.stringify(d.settled[0].value));
+  check("a sports burst: counter NOT bumped (no end-write)", env.KAHWA_STATE.store.get("kahwa:count:sports:2026-11-26") === undefined,
+    String(env.KAHWA_STATE.store.get("kahwa:count:sports:2026-11-26")));
+  check("a sports burst: match registry stays empty (no end-write)", env.KAHWA_STATE.store.get("kahwa:matches:sports") === undefined,
+    String(env.KAHWA_STATE.store.get("kahwa:matches:sports")));
+  check("a sports burst: seen list stays empty (no end-write)", env.KAHWA_STATE.store.get("kahwa:seen:2026-11-26") === undefined,
+    String(env.KAHWA_STATE.store.get("kahwa:seen:2026-11-26")));
+}
+
+// ---------- (a2) F01: sports burst WITH the gate enabled completes the end-writes ----------
+// Same match burst as (a), but SPORTS_POST_ENABLED="true" in the
+// harness env — the stubbed Graph/FotMob/ESPN legs post nothing
+// real — so the F01 fix (ts: Date.now() in the match-dedup merge)
+// is still proved on the sports path: counter, registry and seen
+// list are all written.
+{
+  stubCfg = { feeds: "match", llm: "match", graph: "ok" };
+  const env = makeEnv();
+  env.SPORTS_POST_ENABLED = "true";
+  const d = await driveBurst(env, "sports", "2026-11-26", 1);
+  check("a2 F01 match burst: POST /burst starts (planned 1)", burstOk(d), JSON.stringify(d.body));
+  check("a2 F01 match burst: waitUntil runBurst fulfils (no ReferenceError)", d.settled.length === 1 && d.settled[0].status === "fulfilled",
+    JSON.stringify(d.settled.map((s) => s.status + ":" + (s.reason ? String(s.reason.message || s.reason) : ""))));
+  check("a2 F01 match burst: counter bumped to 1", env.KAHWA_STATE.store.get("kahwa:count:sports:2026-11-26") === "1",
     String(env.KAHWA_STATE.store.get("kahwa:count:sports:2026-11-26")));
   const reg = (() => { try { return JSON.parse(env.KAHWA_STATE.store.get("kahwa:matches:sports") || "null"); } catch { return null; } })();
-  check("a F01 match burst: match registry holds the new pair with numeric ts",
+  check("a2 F01 match burst: match registry holds the new pair with numeric ts",
     Array.isArray(reg) && reg.length === 1 && reg[0].m === "برشلونه|ريال مدريد" && typeof reg[0].ts === "number",
     JSON.stringify(reg));
-  check("a F01 match burst: seen list holds the posted hash", (() => { try { return JSON.parse(env.KAHWA_STATE.store.get("kahwa:seen:2026-11-26") || "[]").length === 1; } catch { return false; } })(),
+  check("a2 F01 match burst: seen list holds the posted hash", (() => { try { return JSON.parse(env.KAHWA_STATE.store.get("kahwa:seen:2026-11-26") || "[]").length === 1; } catch { return false; } })(),
     String(env.KAHWA_STATE.store.get("kahwa:seen:2026-11-26")));
 }
 

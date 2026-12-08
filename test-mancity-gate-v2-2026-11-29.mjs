@@ -74,8 +74,19 @@ CITY_LIV.matchKey = extractMatchKey(CITY_LIV.title, "en");
 // Undated variant (test 8): the month error must reach the RC gate,
 // and the event-date guard refuses a November claim when the source
 // itself dates the event to October — so the source dates nothing.
+// Fixture-relative pubDate: the RC gate pins the claimed month to
+// the FIXTURE month (October 2026), while the fact check pins "last
+// month" to the pubDate's PREVIOUS month — so the item's pubDate
+// must sit in the month AFTER the fixture (November), or the
+// corrected "October" draft can never pass both gates. A fresh
+// (today) pubDate makes October "two months ago" in December and
+// older after that, so the draft months alone cannot fix test 8.
+// Derived from the real Liverpool–Man City fixture (11 Oct 2026),
+// not from today: the test is anchored to that fixture.
+const FIXTURE_MS = Date.UTC(2026, 9, 11, 20, 0, 0); // Liverpool 0-3 Man City, 11 Oct 2026
 const CITY_LIV_UNDATED = {
   ...CITY_LIV,
+  pubDate: new Date(FIXTURE_MS + 35 * 24 * 3600 * 1000).toUTCString(), // 15 Nov 2026: October is "last month"
   description: "Manchester City beat Liverpool 3-0 at Anfield. Erling Haaland scored twice and Phil Foden added a third as City returned to winning ways.",
   link: "https://example.com/city-liv-undated",
   guid: "city-liv-undated-1",

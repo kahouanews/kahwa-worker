@@ -1,9 +1,14 @@
 // Functional test for the kahwa-worker LLM leg table (llmLegs()).
-// Usage: node test_worker_legs.mjs [path-to-worker.js ...]
+// Usage: node test_worker_legs.mjs <path-to-worker.js> [...]
+// (At least one path is REQUIRED: with no argument the check loop
+// runs zero times and prints "ALL CHECKS PASSED" while asserting
+// nothing — the vacuous pass the first Q-071 pass recorded.)
 // Extracts llmLegs() from the file, runs it against a fake env with every
 // key/flag/var set, and asserts the reordered chain (2026-11-13 llm-chain audit):
-//   - head unchanged: gemini-gemma, gemini-flashlite
-//   - NIM + Cohere demoted to the last two positions (terms-barred from production)
+//   - head: gemini-flashlite (rank 0), fanar (rank 2) — gemini-gemma
+//     was REMOVED 2026-11-18 (owner order, cancelled)
+//   - nim demoted to the LAST position (rank 26, legacy); cohere was
+//     REMOVED 2026-11-14 (dormant-legs package) — "ranks are not renumbered"
 //   - no Groq Llama leg (llama-3.1/llama-3.3 moved to Enterprise 2026-08-16)
 //   - no retiring Cloudflare Workers AI model (20 Nov 2026 retirement list)
 //   - all 20 legs present, ranks unique
@@ -22,7 +27,9 @@ const RETIRING_CF = [
 ];
 
 function extractLlmsLegs(src) {
-  const start = src.indexOf("function llmLegs(env)");
+  // Signature carries the overrides param (llmLegs(env, overrides));
+  // match the function name + open paren, not a fixed parameter list.
+  const start = src.indexOf("function llmLegs(");
   if (start < 0) throw new Error("llmLegs() not found");
   let i = src.indexOf("{", start);
   let depth = 0;
@@ -56,6 +63,11 @@ function check(name, cond, detail = "") {
   if (!cond) failures.push(name);
 }
 
+if (process.argv.length < 3) {
+  console.error("usage: node test_worker_legs.mjs <path-to-worker.js> [...]");
+  console.error("refusing to run with no worker.js path: zero checks would pass vacuously.");
+  process.exit(1);
+}
 for (const path of process.argv.slice(2)) {
   console.log(`\n== ${path} ==`);
   const src = readFileSync(path, "utf8");
@@ -65,14 +77,17 @@ for (const path of process.argv.slice(2)) {
   const byId = Object.fromEntries(legs.map((l) => [l.id, l]));
 
   check("20 legs", legs.length === 20, `got ${legs.length}: ${ids.join(",")}`);
-  check("head is gemini-gemma, gemini-flashlite", ids[0] === "gemini-gemma" && ids[1] === "gemini-flashlite",
-    `got ${ids.slice(0, 2).join(",")}`);
+  check("head is gemini-flashlite, fanar", ids[0] === "gemini-flashlite" && ids[1] === "fanar"
+    && byId["gemini-flashlite"]?.rank === 0 && byId.fanar?.rank === 2,
+    `got ${ids.slice(0, 2).join(",")} ranks=${byId["gemini-flashlite"]?.rank},${byId.fanar?.rank}`);
+  check("gemini-gemma is gone (removed 2026-11-18, owner order)", !ids.includes("gemini-gemma"),
+    `got ${ids.join(",")}`);
   check("ranks unique", new Set(legs.map((l) => l.rank)).size === legs.length,
     `ranks: ${legs.map((l) => l.rank).join(",")}`);
-  check("nim is second-last (rank 26, legacy)", ids[ids.length - 2] === "nim" && byId.nim?.rank === 26 && byId.nim?.status === "legacy",
+  check("nim is last (rank 26, legacy)", ids[ids.length - 1] === "nim" && byId.nim?.rank === 26 && byId.nim?.status === "legacy",
     `got ${ids.slice(-2).join(",")} rank=${byId.nim?.rank} status=${byId.nim?.status}`);
-  check("cohere is last (rank 27, legacy)", ids[ids.length - 1] === "cohere" && byId.cohere?.rank === 27 && byId.cohere?.status === "legacy",
-    `got ${ids.slice(-1)} rank=${byId.cohere?.rank} status=${byId.cohere?.status}`);
+  check("cohere is gone (removed 2026-11-14, dormant-legs package)", !ids.includes("cohere"),
+    `got ${ids.slice(-2).join(",")}`);
   check("no Groq Llama leg", !legs.some((l) => /llama-3\.[13]/i.test(l.model || "")),
     `models: ${legs.map((l) => l.model || "").filter(Boolean).join(" | ")}`);
   const cfModels = legs.map((l) => l.model || "").filter((m) => m.startsWith("@cf/"));

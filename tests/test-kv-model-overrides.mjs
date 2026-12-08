@@ -4,7 +4,7 @@
 // ESM (.mjs, repo test convention) and reading ../worker.js.
 // Extracts llmLegs + loadModelOverrides from ../worker.js and tests them
 // against a stubbed env/KV. No network, no live state.
-// Run: node tests/test-kv-model-overrides.mjs   (expect "=== DONE: 23 passed, 0 failed ===")
+// Run: node tests/test-kv-model-overrides.mjs   (expect "=== DONE: 24 passed, 0 failed ===")
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -56,7 +56,9 @@ const BASE_VARS = {
   LLM_OVH_MODEL: "Qwen3.8-27B",
   LLM_OPENROUTER_MODEL: "baidu/ernie-5.5-flash-preview:free",
   LLM_GEMINI_FLASHLITE_MODEL: "gemini-3.5-flash-lite",
-  LLM_GEMINI_GEMMA_MODEL: "gemma-4-31b-it",
+  // No LLM_GEMINI_GEMMA_MODEL: the gemini-gemma leg was REMOVED
+  // 2026-11-18 (owner order — cancelled, weaker than the main brain,
+  // no automatic role), so no var feeds it anymore.
   LLM_FANAR_MODEL: "Fanar-C-2-27B",
   LLM_ZAI_MODEL: "glm-4.7-flash",
   LLM_WORKERS_AI_MODEL: "@cf/openai/gpt-oss-120b",
@@ -69,7 +71,8 @@ const BASE_VARS = {
 const modelOf = (legs, id) => (legs.find((l) => l.id === id) || {}).model;
 const EXPECTED_DEFAULTS = {
   "gemini-flashlite": "gemini-3.5-flash-lite",
-  "gemini-gemma": "gemma-4-31b-it",
+  // No "gemini-gemma": the leg was REMOVED 2026-11-18 (owner order);
+  // live llmLegs has 20 legs and no gemini-gemma (T13 pins the removal).
   "fanar": "Fanar-C-2-27B",
   "zai": "glm-4.7-flash",
   "workers-ai": "@cf/openai/gpt-oss-120b",
@@ -95,14 +98,14 @@ function t(name, cond, extra) {
 function eq(a, b) { return JSON.stringify(a) === JSON.stringify(b); }
 
 (async () => {
-  // T1: no KV binding -> pinned defaults for all 16 legs.
+  // T1: no KV binding -> pinned defaults for all 15 legs.
   {
     const env = { ...BASE_VARS }; // no KAHWA_STATE
     const ov = await loadModelOverrides(env);
     t("T1 loadModelOverrides no-KV -> {}", eq(ov, {}));
     const legs = llmLegs(env, ov);
     const bad = Object.entries(EXPECTED_DEFAULTS).filter(([id, m]) => modelOf(legs, id) !== m);
-    t("T1 llmLegs no-KV -> all 16 pinned defaults", bad.length === 0, JSON.stringify(bad));
+    t("T1 llmLegs no-KV -> all 15 pinned defaults", bad.length === 0, JSON.stringify(bad));
   }
   // T2: KV present but key missing -> pinned defaults.
   {
@@ -122,7 +125,7 @@ function eq(a, b) { return JSON.stringify(a) === JSON.stringify(b); }
     t("T3 ovh switched", modelOf(legs, "ovh") === "Qwen4-27B");
     const others = Object.entries(EXPECTED_DEFAULTS).filter(([id]) => id !== "groq-qwen" && id !== "ovh");
     const bad = others.filter(([id, m]) => modelOf(legs, id) !== m);
-    t("T3 other 14 legs unchanged", bad.length === 0, JSON.stringify(bad));
+    t("T3 other 13 legs unchanged", bad.length === 0, JSON.stringify(bad));
   }
   // T4: malformed JSON -> {} -> defaults.
   {
@@ -193,6 +196,15 @@ function eq(a, b) { return JSON.stringify(a) === JSON.stringify(b); }
     const env = makeEnv(BASE_VARS, { [KEY]: "{}" });
     const ov = await loadModelOverrides(env);
     t("T12 {} -> {}", eq(ov, {}));
+  }
+  // T13: gemini-gemma is GONE from the live table (REMOVED 2026-11-18,
+  // owner order — cancelled, weaker than the main brain, no automatic
+  // role). A KV override naming it must stay inert: no leg carries it.
+  {
+    const env = makeEnv(BASE_VARS, { [KEY]: JSON.stringify({ "gemini-gemma": "gemma-4-31b-it" }) });
+    const legs = llmLegs(env, await loadModelOverrides(env));
+    t("T13 gemini-gemma removed: no such leg", !legs.some((l) => l.id === "gemini-gemma"),
+      legs.map((l) => l.id).join(","));
   }
 
   console.log(`=== DONE: ${passed} passed, ${failed} failed ===`);

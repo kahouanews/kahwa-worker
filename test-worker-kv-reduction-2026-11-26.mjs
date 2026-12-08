@@ -155,13 +155,19 @@ installStub();
     JSON.stringify(putKeys(env.KAHWA_STATE)));
 }
 
-// ---------- (b) empty slot: ZERO puts ----------
+// ---------- (b) empty slot: ONE put (the youcom-day claim) ----------
+// Live runSlot claims the Youcom attempt UP FRONT (budgetClaim,
+// worker.js:11783-11795, key = YOUCOM_DAY_KEY + utcDayKey() = today's
+// UTC date) even when the slot finds nothing — so an empty slot
+// writes exactly one put, the youcom-day claim, and no `empty` record.
 {
   stubCfg = { feeds: "empty", llm: "slot", graph: "ok" };
   const env = makeEnv();
   const r = await runSlot(env, "haya", 9, "cron", "2026-11-26");
   check("b empty slot: returns no fresh clean item", r.ok === false && r.reason === "no fresh clean item", JSON.stringify(r));
-  check("b empty slot: zero puts (no `empty` record)", putKeys(env.KAHWA_STATE).length === 0,
+  const utcToday = new Date().toISOString().slice(0, 10);
+  check("b empty slot: exactly one put, the youcom-day claim (no `empty` record)",
+    JSON.stringify(putKeys(env.KAHWA_STATE)) === JSON.stringify(["kahwa:youcom-day:" + utcToday]),
     JSON.stringify(putKeys(env.KAHWA_STATE)));
 }
 
@@ -201,7 +207,11 @@ installStub();
   check("d breaking: posted", res.status === 200 && body.ok === true && body.posted === true, JSON.stringify(body));
   const keys = putKeys(env.KAHWA_STATE);
   const recKey = keys.find((k) => k.startsWith("brk:sports:"));
-  const laneKey = keys.find((k) => /^brk:(count:sports:2026-11-26:b\d|flex:sports:2026-11-26|major:sports:2026-11-26)$/.test(k));
+  // Relative date: runBreaking derives its keys from the REAL current
+  // date (algiersDate, worker.js runBreaking) — not from any date
+  // parameter — so the breaking keys carry today, never 2026-11-26.
+  const algiersToday = new Date(Date.now() + 3600 * 1000).toISOString().slice(0, 10);
+  const laneKey = keys.find((k) => new RegExp(`^brk:(count:sports:${algiersToday}:b\\d|flex:sports:${algiersToday}|major:sports:${algiersToday})$`).test(k));
   // SHARED STORY-EVENT DEDUPE (fix 2026-11-26): a breaking post now
   // writes 8 puts, not 5 (the 5-count was already stale on main —
   // the claim + record each wrote brk:events, i.e. 6). The 8 are:
@@ -213,13 +223,13 @@ installStub();
   // W3-F07-TOKENFREE (4 Dec 2026): +1 backstop dispatch-evidence
   // record — total 9 puts.
   check("d breaking: exactly 9 puts", keys.length === 9, JSON.stringify(keys));
-  check("d breaking: shared story key written (claim + record)", keys.filter((k) => k === "story:events:sports:2026-11-26").length === 2, JSON.stringify(keys));
+  check("d breaking: shared story key written (claim + record)", keys.filter((k) => k === `story:events:sports:${algiersToday}`).length === 2, JSON.stringify(keys));
   check("d breaking: record key written claim -> done",
     !!recKey && JSON.stringify(putStatuses(env.KAHWA_STATE, recKey)) === JSON.stringify(["claimed", "done"]),
     JSON.stringify(keys));
-  check("d breaking: seen list written once", keys.filter((k) => k === "kahwa:seen:2026-11-26").length === 1, JSON.stringify(keys));
+  check("d breaking: seen list written once", keys.filter((k) => k === `kahwa:seen:${algiersToday}`).length === 1, JSON.stringify(keys));
   check("d breaking: lane counter written", !!laneKey, JSON.stringify(keys));
-  check("d breaking: events list written", keys.includes("brk:events:sports:2026-11-26"), JSON.stringify(keys));
+  check("d breaking: events list written", keys.includes(`brk:events:sports:${algiersToday}`), JSON.stringify(keys));
 }
 
 // ---------- (e) failed slot: claim + failed (record puts) ----------

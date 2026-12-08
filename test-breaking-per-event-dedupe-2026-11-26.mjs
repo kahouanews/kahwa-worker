@@ -47,7 +47,11 @@ function failingEnv() {
     },
   };
 }
-const NOW = Date.parse("2026-11-26T10:00:00Z");
+const NOW = Date.now(); // relative: loadPostedMatches prunes registry
+// entries older than the 72 h window (KV_TTL_MATCH_S), so a frozen
+// 26 Nov seed expired on 29 Nov. Seeding at the real clock keeps the
+// seed inside the window on any run; every other timestamp in this
+// file is already derived from NOW.
 
 // ---------- fixtures: the LIVE duplicate shape ----------
 // Leeds 4-1 Chelsea, 21 Nov (same pair as test-match-dup-2026-11-23
