@@ -3426,7 +3426,22 @@ function validLlmText(t, bannedCheck) {
   // template. Only imperative CTA phrases are rejected now: share THIS
   // post / give your opinion, press the link, subscribe to the channel.
   // The verbs on their own are ordinary reporting vocabulary.
-  if (/ما رأيكم|ما رايكم|شارك(?:وا|ونا)?\s+(?:هذا\s+|هذه\s+)?(?:المنشور|المقال|الخبر|الفيديو|برأيك|برأيكم|برايك|برايكم|مع\s+أصدقائك)|تفاعل(?:وا)?\s+مع\s+(?:المنشور|المقال|الخبر|الفيديو|هذا)|اضغط(?:وا)?\s+(?:على|هنا)|اشترك(?:وا)?\s+(?:في\s+(?:القناة|قناتنا)|الآن|الان|ليصلك|معنا)/i.test(t)) return false;
+  // W7-W1-N2 (Wave 7 Round 2, Q-011, 8 Dec 2026): the W1-F2 fix still left
+  // two bare alternatives — "الآن/الان" after "اشترك" (fired on reporting
+  // "اشترك الآن في المعسكر التدريبي" = joined the camp now) and "على"
+  // after "اضغط" (fired on the sports verb "اضغط على الخصم" = press the
+  // opponent). Both are now narrowed by object, option (a) of the trio
+  // brief: "اشترك الآن" rejects only before a channel/subscribe object
+  // ("في القناة/قناتنا"، "ليصلك"، "معنا") or sentence-final (bare
+  // end-of-text "اشترك الآن" is the CTA — reporting "joined now" always
+  // takes a complement); "اضغط على" rejects only before a link/button/
+  // media object ("(ال)رابط/لينك/زر/صورة/فيديو", incl. "زر الاشتراك").
+  // Every other object after either verb passes (reporting vocabulary:
+  // "في المعسكر/التدريبات/المباراة"، "على الخصم/حامل الكرة"). The other
+  // alternatives were checked and need no change: "ما رأيكم" is a
+  // complete interrogative phrase, "شارك…" and "تفاعل…مع" are already
+  // object-qualified.
+  if (/ما رأيكم|ما رايكم|شارك(?:وا|ونا)?\s+(?:هذا\s+|هذه\s+)?(?:المنشور|المقال|الخبر|الفيديو|برأيك|برأيكم|برايك|برايكم|مع\s+أصدقائك)|تفاعل(?:وا)?\s+مع\s+(?:المنشور|المقال|الخبر|الفيديو|هذا)|اضغط(?:وا)?\s+(?:على\s+(?:ال)?(?:رابط|لينك|زر|صورة|فيديو)|هنا)|اشترك(?:وا)?\s+(?:في\s+(?:القناة|قناتنا)|(?:الآن|الان)(?:\s+(?:في\s+(?:القناة|قناتنا)|ليصلك|معنا)|(?=\s*[.!؟…]|$))|ليصلك|معنا)/i.test(t)) return false;
   // 2026-11-25 (Sports post 122114067741518080): a draft with a
   // foreign-script letter is rejected outright — the chain tries the
   // next leg instead of posting garbled text (see foreignScriptLetters).
