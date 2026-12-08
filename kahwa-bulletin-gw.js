@@ -76,6 +76,17 @@ const same = (a, b) => String(a || "").trim() === String(b || "").trim();
 // correct fallback; env.BUFFER_CHANNEL still overrides when set.
 const BUFFER_CHANNEL_FALLBACK = "6b083dab8541f09ecbb01000";
 
+// Live-verified WoopSocial project + Sports account (tffh account,
+// dashboard-verified 2026-12-08). The previous fallbacks were monobb558-era
+// ids (migration commit 6999a8bce1, 9 Nov 2026): the project does not exist
+// in this key's org (WoopSocial 404 "project not found"), so the woop leg
+// failed on every probe/post. Gateway serves Sports only, so the Sports
+// account is the correct fallback; env.WOOP_PROJECT / env.WOOP_ACCOUNT
+// still override when set. No Haya page is connected on this WoopSocial
+// account — do not add a Haya id here.
+const WOOP_PROJECT_FALLBACK = "191216853639495680";
+const WOOP_ACCOUNT_FALLBACK = "193159089465851904";
+
 // Buffer: was this text created on the channel in the last 15 min? -> {ok, why}; list unreachable -> assumed published
 // The org id comes from env.BUFFER_ORG_ID (live plain var, same as
 // kahwa-worker). The previous hardcoded id was a STALE org (Buffer:
@@ -226,7 +237,7 @@ async function woopPost(env, text, image, video, fbType) {
   if (fbType === "story") return { ok: false, why: "woop story = instagram only" };
   if (await G(env).get("wskip")) return { ok: false, why: "wskip" };
   const media = video || image, base = "https://api.woopsocial.com/v1";
-  const acct = env.WOOP_ACCOUNT || "188444449943060480", proj = env.WOOP_PROJECT || "188444136934735872";
+  const acct = env.WOOP_ACCOUNT || WOOP_ACCOUNT_FALLBACK, proj = env.WOOP_PROJECT || WOOP_PROJECT_FALLBACK;
   const ptype = fbType === "reel" ? "REEL" : video ? "VIDEO" : image ? "IMAGE" : "TEXT_ONLY";
   const A = { authorization: "Bearer " + env.WOOP_KEY.trim(), "user-agent": "kahwa-bulletin-gw" };
   const call = async (url, init = {}) => { for (let i = 0; i < 3; i++) { const r = await fetch(url, { ...init, headers: { ...A, ...(init.headers || {}) } }); if (r.status !== 429) return r; await sleep(1500); } return fetch(url, { ...init, headers: { ...A, ...(init.headers || {}) } }); };
@@ -598,7 +609,7 @@ export default {
       const o = {};
       try { const r = await fetch("https://api.buffer.com", { method: "POST", signal: T(10000), headers: { "content-type": "application/json", authorization: "Bearer " + (env.BUFFER_KEY || "").trim() }, body: JSON.stringify({ query: `query { channel(input:{id:"${BUFFER_CHANNEL_FALLBACK}"}) { id isDisconnected isLocked } }` }) }); o.buffer = { http: r.status, body: (await r.text()).slice(0, 200) }; } catch (e) { o.buffer = String(e); }
       try { const r = await fetch("https://zernio.com/api/v1/accounts", { signal: T(10000), headers: { authorization: "Bearer " + (env.ZERNIO_KEY || "").trim(), "user-agent": "kahwa-bulletin-gw" } }); const j = await r.json().catch(() => ({})); o.zernio = { http: r.status, n: (j.accounts || []).length, fb: (j.accounts || []).filter((a) => a.platform === "facebook").map((a) => ({ id: a._id, active: a.isActive, st: a.platformStatus })) }; } catch (e) { o.zernio = String(e); }
-      try { const r = await fetch(`https://api.woopsocial.com/v1/social-accounts?projectId=188444136934735872`, { signal: T(10000), headers: { authorization: "Bearer " + (env.WOOP_KEY || "").trim(), "user-agent": "kahwa-bulletin-gw" } }); o.woop = { http: r.status, body: (await r.text()).slice(0, 160) }; } catch (e) { o.woop = String(e); }
+      try { const r = await fetch(`https://api.woopsocial.com/v1/social-accounts?projectId=${env.WOOP_PROJECT || WOOP_PROJECT_FALLBACK}`, { signal: T(10000), headers: { authorization: "Bearer " + (env.WOOP_KEY || "").trim(), "user-agent": "kahwa-bulletin-gw" } }); o.woop = { http: r.status, body: (await r.text()).slice(0, 160) }; } catch (e) { o.woop = String(e); }
       try { o.quota = await goal(env, "/quota"); } catch (e) { o.quota = String(e); }
       o.gs = { bskip: await G(env).get("bskip"), zskip: await G(env).get("zskip") };
       return J(o);
