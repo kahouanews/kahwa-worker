@@ -16,7 +16,7 @@ import { pathToFileURL } from "node:url";
 import workerDefault, {
   postPickedItem, runSlot, schedulerLegs,
   normalisePhotoMediaUrl, photoLegMedia, photoLegVerdict,
-  decidePhotoOutcome, photoIdempotencyKey,
+  decidePhotoOutcome, photoIdempotencyKey, publishIdempotencyKey,
   PHOTO_MAX_ATTEMPTS, PHOTO_FRESHNESS_MS,
 } from "../worker.js";
 
@@ -475,7 +475,37 @@ test("W3-F04 idempotency: leg success + failed state write, re-run tick -> no se
   assert.equal(r2.postId, "shap-1", "reconciled tick returns the recorded remote post id");
   assert.equal(calls.filter((u) => u.includes("shapelessai.com")).length, shapelessCalls1,
     "no second publish: Shapeless fetch count must not grow");
-  assert.ok(logEvents(lines2).includes("photo_idem_hit"), "photo_idem_hit must fire on reconcile");
+  // P7-14c: the first tick now writes BOTH the photo record and the
+  // publish-call idempotency record, and the P7-14c pre-send check
+  // runs before the photo walk — so the re-run reconciles via
+  // publish_idem_hit, not photo_idem_hit. The safety property is
+  // unchanged (same post id, no second publish); only which layer
+  // reconciles first moved.
+  assert.ok(logEvents(lines2).includes("publish_idem_hit"), "publish_idem_hit must fire on reconcile (P7-14c layer)");
+});
+
+test("W3-F04 idempotency fallback: photo record only (no P7-14c record) -> photo_idem_hit still reconciles", async () => {
+  const kv = makeKv({});
+  const calls = installFetch(null, chain(shapelessOk));
+  const env = photoEnv(kv);
+  delete env.VOHO_CHANNEL_ID_SPORTS;
+  const { r: r1 } = await captureLogs(() =>
+    worker.publishViaScheduler(env, "sports", "sports", MSG, "hash-idem-1", PHOTO, { slotKey: SLOT_KEY }));
+  assert.equal(r1.ok, true, JSON.stringify(r1));
+  assert.equal(r1.reconciled, undefined, "first tick is a real publish, not a reconcile");
+  // Simulate a first tick that predates P7-14c (or a failed pubidem
+  // write): only the photo-path record exists.
+  kv.store.delete(publishIdempotencyKey("sports", SLOT_KEY, "hash-idem-1"));
+  const shapelessCalls1 = calls.filter((u) => u.includes("shapelessai.com")).length;
+  assert.ok(shapelessCalls1 > 0, "first tick must call Shapeless");
+  const { r: r2, lines: lines2 } = await captureLogs(() =>
+    worker.publishViaScheduler(env, "sports", "sports", MSG, "hash-idem-1", PHOTO, { slotKey: SLOT_KEY }));
+  assert.equal(r2.ok, true, "reconciled tick must report done: " + JSON.stringify(r2));
+  assert.equal(r2.reconciled, true, "second tick must reconcile, not re-publish");
+  assert.equal(r2.postId, "shap-1", "reconciled tick returns the recorded remote post id");
+  assert.equal(calls.filter((u) => u.includes("shapelessai.com")).length, shapelessCalls1,
+    "no second publish: Shapeless fetch count must not grow");
+  assert.ok(logEvents(lines2).includes("photo_idem_hit"), "photo_idem_hit must fire on reconcile when no P7-14c record exists");
 });
 
 test("W3-F04 malformed URL: photo_media_invalid, zero leg fetches; 'undefined' counts as absent", async () => {

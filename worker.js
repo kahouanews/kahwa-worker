@@ -8326,6 +8326,7 @@ function normalisePhotoMediaUrl(value) {
 const PHOTO_MAX_ATTEMPTS = 3;
 const PHOTO_FRESHNESS_MS = 60 * 60 * 1000;
 const PHOTO_IDEM_PREFIX = "photo:idem:";
+const PUBLISH_IDEM_PREFIX = "pubidem:"; // P7-14c: publish-call idempotency record namespace
 const PHOTO_DOWNGRADE_PREFIX = "photo:downgraded:";
 // Codes that name an ASSET fault (the media itself is bad), whatever
 // HTTP status rides with them: a malformed URL, a non-image origin,
@@ -8441,6 +8442,35 @@ async function photoIdempotencyKey(slotId, message, mediaUrl) {
   return PHOTO_IDEM_PREFIX + (slotId || "") + ":" + hex;
 }
 
+// P7-14c publish-call idempotency key (Opus, adopted in the P7-14 trio
+// comparison §2.8): deterministic `{publisher}:{slot_id}:{content_hash}`
+// on the publish call. Publisher is the page (the publishing pipeline
+// is per page); slot_id is the threaded slot key (opts.slotKey, as
+// derived inside publishViaScheduler); content_hash is the story hash.
+// Stored under PUBLISH_IDEM_PREFIX in KAHWA_STATE (TTL KV_TTL_SLOT_S).
+// A prior attempt that recorded a remote post id reconciles to done
+// instead of re-publishing. This is the call-site wiring only — the
+// external-leg idempotency question (BrightBean/Voholabs/Buffer) is a
+// separate trio-brief item, untouched here.
+function publishIdempotencyKey(page, slotId, storyHash) {
+  if (typeof page !== "string" || !page) return null;
+  if (typeof slotId !== "string" || !slotId) return null;
+  if (typeof storyHash !== "string" || !storyHash) return null;
+  return `${PUBLISH_IDEM_PREFIX}${page}:${slotId}:${storyHash}`;
+}
+
+// Record a successful publish under the P7-14c key. A failed write is
+// logged, never fails the dispatch — the post already landed and the
+// slot record is the authority (photo-path + backstop precedent).
+async function recordPublishIdempotency(env, page, key, postId, leg) {
+  if (!env.KAHWA_STATE || !key) return;
+  try {
+    await env.KAHWA_STATE.put(key, JSON.stringify({ postId, leg: leg || null, at: Date.now() }), { expirationTtl: KV_TTL_SLOT_S });
+  } catch {
+    log("publish_idem_write_fail", { page, leg: leg || null });
+  }
+}
+
 // Walk the ordered scheduler legs top→bottom and return the first
 // successful publish, or { ok: false }. Rules (research report §5.2):
 // - 401/403 → key expired/revoked: OPEN immediately (probe hourly),
@@ -8526,6 +8556,31 @@ async function publishViaScheduler(env, page, category, message, storyHash, medi
     if (backstopDup.duplicate) {
       log("duplicate_suppressed", { page, category, storyHash, leg: backstopDup.record?.leg || null, verdict: backstopDup.record?.verdict || null });
       return { ok: false, reason: "duplicate_suppressed" };
+    }
+  }
+  // P7-14c: publish-call idempotency — pre-send existence check on the
+  // deterministic `{publisher}:{slot_id}:{content_hash}` key (the spec's
+  // own alternative to native leg support). Runs before ANY walk, text
+  // or photo. A prior attempt that recorded a remote post id reconciles
+  // to done — no second publish. A KV read failure fails CLOSED
+  // (photo-path + backstop precedent): refuse the dispatch as an
+  // ordinary failure; the slot retries through its normal failed path.
+  // No hash → no stable identity: the check is skipped, exactly like
+  // the backstop check above.
+  let publishIdemKey = null;
+  if (storyHash !== undefined && storyHash !== null && String(storyHash) !== "") {
+    publishIdemKey = publishIdempotencyKey(page, slotId, storyHash);
+    if (publishIdemKey && env.KAHWA_STATE) {
+      let prior = null;
+      try {
+        prior = await env.KAHWA_STATE.get(publishIdemKey, "json");
+      } catch {
+        return { ok: false, reason: "publish idempotency check unavailable" };
+      }
+      if (prior && typeof prior.postId === "string" && prior.postId) {
+        log("publish_idem_hit", { page, category, storyHash, leg: prior.leg || null });
+        return { ok: true, postId: prior.postId, leg: prior.leg || null, reconciled: true };
+      }
     }
   }
   const legs = schedulerLegs(env);
@@ -8806,6 +8861,7 @@ async function publishViaScheduler(env, page, category, message, storyHash, medi
       // (leg_post_id, fingerprint, attempted set). A failed record
       // write never fails the dispatch — the post already landed.
       try { await recordBackstopDispatch(env, { page, date: backstopDate, storyId: storyHash, message, leg: w.leg, legPostId: w.postId, legsAttempted: w.attemptedLegs, channelId: env["BUFFER_CHANNEL_ID_" + page.toUpperCase()] || null, dispatchMode: backstopDispatchMode(w.leg), dueAtMs }); } catch { log("backstop_record_fail", { page, leg: w.leg }); }
+      if (publishIdemKey) await recordPublishIdempotency(env, page, publishIdemKey, w.postId, w.leg);
       return { ok: true, postId: w.postId, leg: w.leg };
     }
     if (w.status === "blocked") return { ok: false, isBlock: true, code: w.code, detail: w.detail };
@@ -8852,6 +8908,7 @@ async function publishViaScheduler(env, page, category, message, storyHash, medi
     // W3-F07-TOKENFREE STEP 1: dispatch evidence record (see the
     // text path — same guarantee, same failure rule).
     try { await recordBackstopDispatch(env, { page, date: backstopDate, storyId: storyHash, message, leg: w.leg, legPostId: w.postId, legsAttempted: w.attemptedLegs, channelId: env["BUFFER_CHANNEL_ID_" + page.toUpperCase()] || null, dispatchMode: backstopDispatchMode(w.leg), dueAtMs }); } catch { log("backstop_record_fail", { page, leg: w.leg }); }
+    if (publishIdemKey) await recordPublishIdempotency(env, page, publishIdemKey, w.postId, w.leg);
     log("photo_published", { slot: slotId || null, category, page, leg: w.leg, postId: w.postId });
     return { ok: true, postId: w.postId, leg: w.leg, photoOutcome: { state: "done", decision: "posted_with_media", leg: w.leg, postId: w.postId, legsTried: w.legsTried } };
   }
@@ -8890,6 +8947,7 @@ async function publishViaScheduler(env, page, category, message, storyHash, medi
       // W3-F07-TOKENFREE STEP 1: dispatch evidence record for the
       // downgraded text post (same guarantee, same failure rule).
       try { await recordBackstopDispatch(env, { page, date: backstopDate, storyId: storyHash, message, leg: tw.leg, legPostId: tw.postId, legsAttempted: tw.attemptedLegs, channelId: env["BUFFER_CHANNEL_ID_" + page.toUpperCase()] || null, dispatchMode: backstopDispatchMode(tw.leg), dueAtMs }); } catch { log("backstop_record_fail", { page, leg: tw.leg }); }
+      if (publishIdemKey) await recordPublishIdempotency(env, page, publishIdemKey, tw.postId, tw.leg);
       log("done_text_downgraded", { slot: slotId || null, category, page, leg: tw.leg, postId: tw.postId });
       return { ok: true, postId: tw.postId, leg: tw.leg, photoOutcome: { state: "done", decision: "done_text_downgraded", droppedMediaUrl: photoMedia, photoLegsTried: legsTried, caller: downgradeRecord.caller, slotId: slotId || null, remotePostId: tw.postId, leg: tw.leg } };
     }
@@ -11440,7 +11498,7 @@ async function backstopGateLeakScan(env, { nowMs, force, fetchFn } = {}) {
 // tests (w40-F02 pattern) copy worker.js to a temp file and append
 // `export { publishViaScheduler };` — exporting it twice is a
 // SyntaxError. Tests that need it use that same append pattern.
-export { backstopNormalizeText, backstopFingerprint, backstopIdempotencyKey, backstopEvaluate, backstopSweepEvaluate, bufferLedgerRead, extractFbObjectId, checkBackstopDuplicate, recordBackstopDispatch, backstopResetLedgerCache, BACKSTOP_T_EARLY_MS, BACKSTOP_T_ESCALATE_MS, BACKSTOP_RATE_HARD_CAP_DAY, backstopGateLeakScan, pagePostEnabled, pageStopped, BACKSTOP_GATE_LEAK_STOP_MS, BACKSTOP_GATE_LEAK_MAX_PAGES };
+export { backstopNormalizeText, backstopFingerprint, backstopIdempotencyKey, backstopEvaluate, backstopSweepEvaluate, bufferLedgerRead, extractFbObjectId, checkBackstopDuplicate, recordBackstopDispatch, backstopResetLedgerCache, publishIdempotencyKey, recordPublishIdempotency, BACKSTOP_T_EARLY_MS, BACKSTOP_T_ESCALATE_MS, BACKSTOP_RATE_HARD_CAP_DAY, backstopGateLeakScan, pagePostEnabled, pageStopped, BACKSTOP_GATE_LEAK_STOP_MS, BACKSTOP_GATE_LEAK_MAX_PAGES };
 export { verifyFbPostId, pageFeedHasStory, checkFeedForStory, newFeedSnapshot, ensureCoverage, sweepFeedNullKey, sweepHoldEscalatedKey, sweepRecover, checkKillSwitches };
 
 // ------------------------------------------------------------------
