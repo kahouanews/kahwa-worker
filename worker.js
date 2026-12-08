@@ -15214,9 +15214,9 @@ const FMUA = { headers: { "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x6
 // only when the drift vs the current skew exceeds 1 h (also mirroring
 // the site's own client). Any other 401 gets no retry.
 // ------------------------------------------------------------------
-const FOTMOB_XMAS_FOO_DEFAULT = "production:edf0a35fc44505537e6c0141bc19582a03ffb240";
-const FOTMOB_XMAS_BUILD_TIME_DEFAULT = "1796391363542";
-const FOTMOB_XMAS_SALT_DEFAULT = "b0373f4d0743707732472d658ccc12ff7577eca80b90710e21b9b814883c99ea";
+const FOTMOB_XMAS_FOO_DEFAULT = "production:9a47a1b4825bceab94bd49a27e2d4cefcdd4ed57";
+const FOTMOB_XMAS_BUILD_TIME_DEFAULT = "1796729323500";
+const FOTMOB_XMAS_SALT_DEFAULT = "16b0c28d93610bf2773000d1131f82c662910894dc9296732ad906e8648a9b86";
 let fotmobXmasConsts = { foo: FOTMOB_XMAS_FOO_DEFAULT, buildTime: FOTMOB_XMAS_BUILD_TIME_DEFAULT, salt: FOTMOB_XMAS_SALT_DEFAULT };
 let fotmobXmasSkewMs = 0; // server-client clock-skew offset (ms), normally 0
 function fotmobXmasConstsNow() { return { ...fotmobXmasConsts }; }
