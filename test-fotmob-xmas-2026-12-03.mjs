@@ -224,7 +224,9 @@ async function runAsyncTests() {
     fotmobResetXmasState();
     let apiCalls = 0;
     const mock = async (url) => {
-      if (url === "https://www.fotmob.com/") return resp(404, null);
+      // Cache-busted homepage (?xmascb=) is still the homepage: the
+      // re-derive retries a failed homepage fetch once with no-store.
+      if (url === "https://www.fotmob.com/" || url.startsWith("https://www.fotmob.com/?")) return resp(404, null);
       apiCalls++;
       return resp(401, null, { "x-mas-rejected": "bad-signature" });
     };

@@ -15194,13 +15194,13 @@ function buildBreakingMessage(category, body, sourceName) {
 
 // FotMob league news timeline (JSON, no key). Item shape mapped to the
 // RSS item shape pickBreakingItem expects. link = the FotMob news page.
-async function fetchFotMobNews(league) {
+async function fetchFotMobNews(league, env = null) {
   const url = `https://www.fotmob.com/api/data/tlnews?id=${league.id}&type=league&startIndex=0`;
   // FotMob API: same x-mas-signed fetch as fmFetchJson (via fotmobFetch),
   // keeping this caller's own User-Agent / Accept (not FMUA).
   let text = null;
   try {
-    const res = await fotmobFetch(url, { headers: { "User-Agent": "KahwaWorker/1.0 (text-only backup)", Accept: "application/rss+xml, application/atom+xml, application/xml, text/xml, application/json;q=0.9" } }, fetchWithTimeout);
+    const res = await fotmobFetch(url, { headers: { "User-Agent": "KahwaWorker/1.0 (text-only backup)", Accept: "application/rss+xml, application/atom+xml, application/xml, text/xml, application/json;q=0.9" } }, fetchWithTimeout, env);
     if (res && res.ok && res.body) text = await readCappedText(res, MAX_FEED_BYTES);
   } catch { text = null; }
   if (!text) return [];
@@ -15282,6 +15282,14 @@ function fotmobXmasConstsNow() { return { ...fotmobXmasConsts }; }
 function fotmobResetXmasState() {
   fotmobXmasConsts = { foo: FOTMOB_XMAS_FOO_DEFAULT, buildTime: FOTMOB_XMAS_BUILD_TIME_DEFAULT, salt: FOTMOB_XMAS_SALT_DEFAULT };
   fotmobXmasSkewMs = 0;
+  fotmobXmasMem = null;
+  fotmobXmasBuildId = null;
+  fotmobXmasKvCache = null;
+  fotmobXmasRederiveAt = new Map();
+  fotmobXmasWriteAt = new Map();
+  fotmobXmasLastRefreshAt = 0;
+  fotmobXmasSuspect = new Set();
+  fotmobXmasSuccessLogged = false;
 }
 // Pure-JS MD5 (RFC 1321), lowercase hex. Input is UTF-8 encoded, so
 // non-ASCII URLs hash exactly like the site's TextEncoder-based code.
@@ -15346,50 +15354,596 @@ function fotmobRelUrl(url) {
 }
 // Build one x-mas header value for a relative URL. nowMs is injectable
 // for tests (defaults to Date.now()); the live clock-skew offset applies.
-function fotmobXmas(relUrl, nowMs = Date.now()) {
-  const body = { url: relUrl, code: nowMs + fotmobXmasSkewMs, foo: fotmobXmasConsts.foo, buildTime: fotmobXmasConsts.buildTime };
-  const sig = fotmobMd5Hex(JSON.stringify(body) + fotmobXmasConsts.salt).toUpperCase();
+// Build one x-mas header value for a relative URL, signing with an
+// explicit constants set (the candidate under validation, or the
+// working set). nowMs is injectable for tests (defaults to
+// Date.now()); the live clock-skew offset applies.
+function fotmobXmasFor(relUrl, set, nowMs = Date.now()) {
+  const body = { url: relUrl, code: nowMs + fotmobXmasSkewMs, foo: set.foo, buildTime: set.buildTime };
+  const sig = fotmobMd5Hex(JSON.stringify(body) + set.salt).toUpperCase();
   const payload = JSON.stringify({ body, signature: sig });
   return btoa(Array.from(new TextEncoder().encode(payload), (c) => String.fromCharCode(c)).join(""));
 }
+// Build one x-mas header value for a relative URL. nowMs is injectable
+// for tests (defaults to Date.now()); the live clock-skew offset applies.
+function fotmobXmas(relUrl, nowMs = Date.now()) {
+  return fotmobXmasFor(relUrl, fotmobXmasConsts, nowMs);
+}
+// ------------------------------------------------------------------
+// FotMob x-mas live-constants store (systemic fix, 9 Dec 2026 —
+// unified design §§2–7; worker leg, phases 5–6).
+// Authority for "what constants are current" moves out of the frozen
+// bundle into a validated, multi-candidate store in the existing KV
+// binding (env.KAHWA_STATE — the worker binds ONLY KAHWA_STATE;
+// Opus's env.STATE swap is refuted live). Baked defaults stay the
+// permanent fallback floor; the old path stays intact as the inner
+// fallback (failure-matrix rule F6); logging never blocks signing
+// (rule F8). Kill switch: fotmob:xmas:mode = off skips KV entirely.
+// Phases 5 (read validated candidates) + 6 (write after validation)
+// ship in this one change; the phase split is enforced at merge /
+// deploy order (goalbot PR first, worker PR second), not by a flag.
+// No publishing-gate, secret or timeout change. No manual KV writes:
+// the code writes at runtime only, after a signed 200.
+// ------------------------------------------------------------------
+const FOTMOB_XMAS_KV_CANDIDATES = "fotmob:xmas:candidates";
+const FOTMOB_XMAS_KV_LAST_GOOD = "fotmob:xmas:last_good:worker";
+const FOTMOB_XMAS_KV_MODE = "fotmob:xmas:mode";
+const FOTMOB_XMAS_MAX_CANDIDATES = 5;
+const FOTMOB_XMAS_RETENTION_TTL_S = 7 * 86400; // 7 days
+const FOTMOB_XMAS_KV_CACHE_TTL_S = 60;
+const FOTMOB_XMAS_TRUST_MS = 24 * 3600000; // 24 h trust window
+const FOTMOB_XMAS_REPROOF_MS = 6 * 3600000; // re-proof when last_200_at older than 6 h
+const FOTMOB_XMAS_WRITEBACK_MS = 30 * 60000; // write-back / refresh throttle
+const FOTMOB_XMAS_REDERIVE_MIN_MS = 600000; // 10 min per isolate per rejected buildId (system-wide policy value)
+const FOTMOB_XMAS_WRITE_MIN_MS = 600000; // bounded write: 1 per runtime per candidate per 10 min
+const FOTMOB_XMAS_FOO_RE = /^production:[0-9a-f]{40}$/;
+const FOTMOB_XMAS_SALT_RE = /^[0-9a-f]{64}$/;
+const FOTMOB_XMAS_API_BASE = "https://www.fotmob.com";
+
+// Module memory (this isolate only). fotmobXmasMem tracks the working
+// set: where it came from and when it last produced a 200.
+let fotmobXmasMem = null; // { set, source: "baked"|"kv"|"rederived", last200At: ms|null }
+let fotmobXmasBuildId = null; // buildId of the working set (null = baked/unknown)
+let fotmobXmasKvCache = null; // { mode, override, candidates, lastGoodId } — one bulk KV read per isolate
+let fotmobXmasRederiveAt = new Map(); // rejected buildId/buildTime -> last attempt ms (10-min throttle)
+let fotmobXmasWriteAt = new Map(); // buildId -> last KV write ms (bounded write)
+let fotmobXmasLastRefreshAt = 0; // last last_200_at refresh ms (1 per 30 min per runtime)
+let fotmobXmasSuspect = new Set(); // buildIds this isolate saw 401 with (F12, in-memory)
+let fotmobXmasSuccessLogged = false; // F-1 sampling: first success per isolate always logs
+// Random 8-char id, generated once at module load, reused for every
+// later call in this isolate; the spread of timestamps per id measures
+// churn and tax incidence without observing isolate lifetime directly.
+const fotmobXmasIsolateId = Math.random().toString(36).slice(2, 10).padEnd(8, "0").slice(0, 8);
+
+// F-1 structured log (§7): single-line JSON, truncated constants only
+// (first 8 hex), never full foo/salt. Logging never throws (F8).
+function fmLog(event, fields = {}) {
+  try {
+    console.log(JSON.stringify({ evt: "xmas", isolate: fotmobXmasIsolateId, runtime: "worker", event, ts: new Date().toISOString(), ...fields }));
+  } catch { /* logging never blocks the signing path */ }
+}
+// Success-selection events are sampled 1/20 after the first success
+// per isolate; rejections, re-derives, gate decisions and degradations
+// always log.
+function fotmobXmasSampleSuccess() {
+  if (!fotmobXmasSuccessLogged) { fotmobXmasSuccessLogged = true; return true; }
+  return Math.random() < 0.05;
+}
+const fotmobXmasFoo8 = (foo) => String(foo || "").replace(/^production:/, "").slice(0, 8);
+const fotmobXmasSalt8 = (salt) => String(salt || "").slice(0, 8);
+
+// Canonical parser (§5) — one spec, shared by all legs. Anchored pass
+// first (current worker shape: foo is production:<hex> of any length,
+// exactly as the legacy regex and the probe use it — the exactly-40
+// rule lives in the §3 shape gate, which guards KV writes, not the
+// parser); loose pass on rename (bare-64-hex salt
+// scan + production foo + 13-digit buildTime, ranked by member spread —
+// the tuple whose members sit nearest each other wins; a tie is
+// ambiguous and never writes). buildId comes from the homepage
+// __NEXT_DATA__ buildId field — the ONLY source. The _app chunk URL
+// carries NO buildId segment live (verified by curl 9 Dec 14:47 CET;
+// §5.4 as written is wrong on this point), so there is deliberately no
+// URL fallback: a homepage without buildId yields null, and the §3
+// write gate then refuses the candidate (no_build_id). Never logs or
+// returns full constants.
+function fotmobParseXmasConstants(html, js, chunkUrl) {
+  const text = String(js || "");
+  let buildId = null;
+  const htmlId = typeof html === "string" ? html.match(/"buildId":"([A-Za-z0-9_-]+)"/)?.[1] : null;
+  if (htmlId) buildId = htmlId;
+  const fooA = text.match(/foo:"(production:[0-9a-f]+)"/)?.[1];
+  const btA = text.match(/buildTime:"([0-9]+)"/)?.[1];
+  const saltA = text.match(/\$\{JSON\.stringify\(n\)\}([0-9a-f]{64})/)?.[1];
+  if (fooA && btA && saltA) return { foo: fooA, buildTime: btA, salt: saltA, buildId, confidence: "exact_tuple" };
+  const foos = [...text.matchAll(/production:[0-9a-f]+/g)].map((m) => ({ v: m[0], i: m.index }));
+  const bts = [...text.matchAll(/buildTime["']?\s*[:=]\s*["']?([0-9]{13})["']?/g)].map((m) => ({ v: m[1], i: m.index }));
+  const salts = [...text.matchAll(/(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])/g)].map((m) => ({ v: m[0], i: m.index }));
+  if (!foos.length || !bts.length || !salts.length) return { foo: null, buildTime: null, salt: null, buildId, confidence: "none" };
+  let best = null, bestScore = Infinity, tied = false;
+  for (const f of foos) for (const b of bts) for (const s of salts) {
+    const score = Math.max(f.i, b.i, s.i) - Math.min(f.i, b.i, s.i);
+    if (score < bestScore) { bestScore = score; best = { foo: f.v, buildTime: b.v, salt: s.v }; tied = false; }
+    else if (score === bestScore) tied = true;
+  }
+  if (!best || tied) return { foo: null, buildTime: null, salt: null, buildId, confidence: "ambiguous" };
+  return { ...best, buildId, confidence: "ranked_tuple" };
+}
+
+// Validity gate, shape part (§3.2): foo production:<40 hex>, salt
+// 64 hex, buildTime a 13-digit ms epoch, at most 90 days in the past
+// and 7 days in the future. Applies to KV WRITES (and KV reads), never
+// to in-memory re-derive adoption — the legacy path keeps working with
+// whatever the live chunk carries (existing tests pin synthetic
+// far-future buildTimes through re-derive).
+function fotmobXmasShapeOk(set) {
+  if (!set || typeof set !== "object") return false;
+  if (!FOTMOB_XMAS_FOO_RE.test(set.foo || "")) return false;
+  if (!FOTMOB_XMAS_SALT_RE.test(set.salt || "")) return false;
+  if (!/^[0-9]{13}$/.test(String(set.buildTime || ""))) return false;
+  const bt = Number(set.buildTime);
+  const now = Date.now();
+  if (bt < now - 90 * 86400000 || bt > now + 7 * 86400000) return false;
+  return true;
+}
+// Read-side gate (§3): a KV candidate is trusted only if it parses,
+// is schema 1, passes the shape gate, is valid/suspect, carries
+// validated_at and a buildId string. Malformed entries are skipped,
+// never trusted, never deleted by a consumer.
+function fotmobXmasReadGate(c) {
+  if (!c || typeof c !== "object" || Array.isArray(c)) return false;
+  if (c.schema !== 1) return false;
+  if (c.status !== "valid" && c.status !== "suspect") return false;
+  if (!c.validated_at) return false;
+  if (typeof c.buildId !== "string" || !c.buildId) return false;
+  return fotmobXmasShapeOk(c);
+}
+function fotmobXmasModeOf(raw) {
+  if (raw == null || String(raw).trim() === "") return { on: true, override: null };
+  const s = String(raw).trim();
+  if (s === "off") return { on: false, override: null };
+  if (s.startsWith("regress:")) return { on: true, override: s.slice("regress:".length) || null };
+  return { on: true, override: null };
+}
+function fotmobXmasParseJson(raw) {
+  if (typeof raw !== "string" || !raw) return null;
+  try { return JSON.parse(raw); } catch { return null; }
+}
+
+// fotmobLoadConstants(env) — §2.4 layers 1→3 against env.KAHWA_STATE.
+// Returns { set, source } with source memory|kv|baked|disabled.
+// Layer 1: module memory (a KV/re-derived set that last 200'd within
+// the 24 h trust window) costs 0 subrequests. Layer 2: one bulk KV get
+// (candidates + last_good:worker + mode, cacheTtl 60), cached per
+// isolate. Layer 3: baked defaults. If mode is off, KV is skipped
+// entirely after the mode is known. Never throws: any KV failure lands
+// on baked + resolve_kv_error (F3).
+async function fotmobLoadConstants(env) {
+  const current = { ...fotmobXmasConsts };
+  // Layer 1 — module memory (a validated set only; a baked working set
+  // always consults KV so it can be upgraded).
+  if (fotmobXmasMem && fotmobXmasMem.source !== "baked" && fotmobXmasMem.last200At && Date.now() - fotmobXmasMem.last200At < FOTMOB_XMAS_TRUST_MS) {
+    return { set: current, source: "memory" };
+  }
+  const kv = env && env.KAHWA_STATE;
+  if (!kv || typeof kv.get !== "function") return { set: current, source: "baked" };
+  // One bulk read per isolate; the snapshot is cached in module memory.
+  if (!fotmobXmasKvCache) {
+    let rawCands = null, rawGood = null, rawMode = null, kvErr = null;
+    try {
+      [rawCands, rawGood, rawMode] = await Promise.all([
+        kv.get(FOTMOB_XMAS_KV_CANDIDATES, { cacheTtl: FOTMOB_XMAS_KV_CACHE_TTL_S }),
+        kv.get(FOTMOB_XMAS_KV_LAST_GOOD, { cacheTtl: FOTMOB_XMAS_KV_CACHE_TTL_S }),
+        kv.get(FOTMOB_XMAS_KV_MODE, { cacheTtl: FOTMOB_XMAS_KV_CACHE_TTL_S }),
+      ]);
+    } catch (e) {
+      kvErr = e;
+    }
+    if (kvErr) {
+      fmLog("resolve_kv_error", { foo8: fotmobXmasFoo8(current.foo), salt8: fotmobXmasSalt8(current.salt), reason: String(kvErr?.name || kvErr).slice(0, 80) });
+      return { set: current, source: "baked" };
+    }
+    const mode = fotmobXmasModeOf(rawMode);
+    // Kill switch: when mode is off the store is skipped ENTIRELY —
+    // the cached list is left empty so the §4 ladder cannot pick a
+    // KV candidate either; the fetch is served by the legacy path.
+    if (!mode.on) {
+      fotmobXmasKvCache = { mode: false, override: null, candidates: [], lastGoodId: null };
+    } else {
+      const listRaw = fotmobXmasParseJson(rawCands);
+      const candidates = Array.isArray(listRaw) ? listRaw.filter((c) => fotmobXmasReadGate(c)) : [];
+      let lastGoodId = null;
+      const g = fotmobXmasParseJson(rawGood);
+      if (typeof g === "string") lastGoodId = g;
+      else if (g && typeof g.buildId === "string") lastGoodId = g.buildId;
+      else if (typeof rawGood === "string" && /^[A-Za-z0-9_-]+$/.test(rawGood.trim())) lastGoodId = rawGood.trim();
+      fotmobXmasKvCache = { mode: true, override: mode.override, candidates, lastGoodId };
+    }
+  }
+  const cache = fotmobXmasKvCache;
+  if (!cache.mode) {
+    fmLog("resolve_disabled", { foo8: fotmobXmasFoo8(current.foo), salt8: fotmobXmasSalt8(current.salt) });
+    return { set: current, source: "disabled" };
+  }
+  // Layer 2 — pick: last_good first (if present, gated, within trust,
+  // and not suspect in this isolate), else latest last_200_at, then
+  // latest validated_at, then highest buildTime. A suspect candidate is
+  // still picked when it is the only (or best remaining) option.
+  const byLast200 = (c) => Date.parse(c.last_200_at || "") || 0;
+  const byVal = (c) => Date.parse(c.validated_at || "") || 0;
+  const sorted = [...cache.candidates].sort((a, b) =>
+    (byLast200(b) - byLast200(a)) || (byVal(b) - byVal(a)) || (Number(b.buildTime) - Number(a.buildTime)));
+  let pick = null;
+  if (cache.lastGoodId) {
+    const lg = sorted.find((c) => c.buildId === cache.lastGoodId);
+    if (lg && Date.now() - byLast200(lg) < FOTMOB_XMAS_TRUST_MS && !fotmobXmasSuspect.has(lg.buildId)) pick = lg;
+  }
+  if (!pick) pick = sorted.find((c) => !fotmobXmasSuspect.has(c.buildId)) || sorted[0] || null;
+  if (!pick) {
+    fmLog("resolve_store_miss", { foo8: fotmobXmasFoo8(current.foo), salt8: fotmobXmasSalt8(current.salt), kv_hit: false });
+    return { set: current, source: "baked" };
+  }
+  if (Date.now() - byLast200(pick) >= FOTMOB_XMAS_TRUST_MS) {
+    fmLog("resolve_store_stale", { buildId: pick.buildId, foo8: fotmobXmasFoo8(pick.foo), salt8: fotmobXmasSalt8(pick.salt), kv_hit: false });
+    return { set: current, source: "baked" };
+  }
+  // Adopt only if it does not regress this isolate: module baked, or
+  // the pick is at least as new as the working set.
+  if (fotmobXmasMem && Number(pick.buildTime) < Number(current.buildTime)) {
+    return { set: current, source: "memory" };
+  }
+  fotmobXmasConsts = { foo: pick.foo, buildTime: pick.buildTime, salt: pick.salt };
+  fotmobXmasBuildId = pick.buildId;
+  fotmobXmasMem = { set: { ...fotmobXmasConsts }, source: "kv", last200At: byLast200(pick) || null };
+  if (fotmobXmasSampleSuccess()) {
+    fmLog("resolve_store_hit", { buildId: pick.buildId, foo8: fotmobXmasFoo8(pick.foo), salt8: fotmobXmasSalt8(pick.salt), kv_hit: true, outcome: "200" });
+  }
+  return { set: { ...fotmobXmasConsts }, source: "kv" };
+}
+
+// Step 1 of the §4 ladder: the best other validated candidate already
+// in module memory (the cached KV list), excluding the rejected buildId
+// and any candidate this isolate already saw 401 with.
+function fotmobXmasPickAlternate(rejectedBuildId) {
+  const cache = fotmobXmasKvCache;
+  if (!cache) return null;
+  const sorted = [...cache.candidates].sort((a, b) =>
+    (Date.parse(b.last_200_at || "") - Date.parse(a.last_200_at || "")) ||
+    (Date.parse(b.validated_at || "") - Date.parse(a.validated_at || "")) ||
+    (Number(b.buildTime) - Number(a.buildTime)));
+  return sorted.find((c) => c.buildId !== rejectedBuildId && !fotmobXmasSuspect.has(c.buildId)) || null;
+}
+
+// Re-proof refresh (§2.3): after a 200 signed with a KV candidate
+// whose stored last_200_at is older than 6 h, refresh last_200_at (and
+// the last_good pointer when the candidate differs). Throttled: at most
+// one refresh per runtime per 30 min. Best-effort, never throws.
+async function fotmobXmasRefreshLast200(env, buildId) {
+  try {
+    if (!env || !env.KAHWA_STATE || typeof env.KAHWA_STATE.get !== "function") return;
+    if (Date.now() - fotmobXmasLastRefreshAt < FOTMOB_XMAS_WRITEBACK_MS) return;
+    const kv = env.KAHWA_STATE;
+    const raw = await kv.get(FOTMOB_XMAS_KV_CANDIDATES, { cacheTtl: FOTMOB_XMAS_KV_CACHE_TTL_S }).catch(() => null);
+    const parsed = fotmobXmasParseJson(raw);
+    if (!Array.isArray(parsed)) return;
+    const nowIso = new Date().toISOString();
+    let changed = false;
+    const next = parsed.map((c) => {
+      if (c && c.buildId === buildId) {
+        const last = Date.parse(c.last_200_at || "") || 0;
+        if (Date.now() - last < FOTMOB_XMAS_WRITEBACK_MS) return c; // fresh enough already
+        changed = true;
+        return { ...c, last_200_at: nowIso };
+      }
+      return c;
+    });
+    if (!changed) return;
+    await kv.put(FOTMOB_XMAS_KV_CANDIDATES, JSON.stringify(next), { expirationTtl: FOTMOB_XMAS_RETENTION_TTL_S });
+    await kv.put(FOTMOB_XMAS_KV_LAST_GOOD, JSON.stringify({ buildId, at: nowIso }), { expirationTtl: FOTMOB_XMAS_RETENTION_TTL_S }).catch(() => {});
+    fotmobXmasLastRefreshAt = Date.now();
+    if (fotmobXmasKvCache) fotmobXmasKvCache.candidates = next.filter((c) => fotmobXmasReadGate(c));
+  } catch { /* best-effort only */ }
+}
+// Called after a 200 signed with a KV candidate: refresh only when the
+// stored last_200_at is older than the 6 h re-proof trigger.
+async function fotmobXmasMaybeRefresh(env) {
+  const cache = fotmobXmasKvCache;
+  if (!cache || !fotmobXmasBuildId) return;
+  const rec = cache.candidates.find((c) => c.buildId === fotmobXmasBuildId);
+  if (!rec) return;
+  const last = Date.parse(rec.last_200_at || "") || 0;
+  if (Date.now() - last < FOTMOB_XMAS_REPROOF_MS) return;
+  await fotmobXmasRefreshLast200(env, fotmobXmasBuildId);
+}
+
+// fotmobValidateAndStore(candidate, { env, fetchFn }) — §3 gate.
+// candidate: a fotmobParseXmasConstants result (with confidence +
+// buildId). Writes to fotmob:xmas:candidates + last_good:worker only
+// if ALL hold: parse exact/ranked + shape + signed-fetch 200 on a
+// fresh date from this runtime + advance-only monotonicity (unless a
+// regress:<buildId> override names this buildId) + bounded write
+// (1 per runtime per candidate per 10 min, unless first-ever).
+// Returns { ok, wrote, reason }: ok = the signed-fetch proof passed
+// (the caller may retry with the candidate); wrote = the KV write
+// landed. Never throws (F6: a writer throw falls back to the old path).
+async function fotmobValidateAndStore(candidate, opts = {}) {
+  const env = opts.env || null;
+  const fetchFn = opts.fetchFn || fetch;
+  const fail = (reason, extra = {}) => {
+    fmLog("gate_refuse", { reason, buildId: candidate?.buildId || null, foo8: fotmobXmasFoo8(candidate?.foo), salt8: fotmobXmasSalt8(candidate?.salt), ...extra });
+    return { ok: false, wrote: false, reason };
+  };
+  try {
+    if (!env || !env.KAHWA_STATE || typeof env.KAHWA_STATE.get !== "function") return fail("no_kv");
+    if (!candidate || (candidate.confidence !== "exact_tuple" && candidate.confidence !== "ranked_tuple")) return fail("parse_confidence");
+    if (!fotmobXmasShapeOk(candidate)) return fail("shape");
+    if (typeof candidate.buildId !== "string" || !candidate.buildId) return fail("no_build_id");
+    // Mode (kill switch + regression override) + current store, one bulk read.
+    const kv = env.KAHWA_STATE;
+    let rawCands = null, rawMode = null, rawGood = null;
+    try {
+      [rawCands, rawMode, rawGood] = await Promise.all([
+        kv.get(FOTMOB_XMAS_KV_CANDIDATES, { cacheTtl: FOTMOB_XMAS_KV_CACHE_TTL_S }),
+        kv.get(FOTMOB_XMAS_KV_MODE, { cacheTtl: FOTMOB_XMAS_KV_CACHE_TTL_S }),
+        kv.get(FOTMOB_XMAS_KV_LAST_GOOD, { cacheTtl: FOTMOB_XMAS_KV_CACHE_TTL_S }),
+      ]);
+    } catch (e) {
+      return fail("kv_read_failed");
+    }
+    const mode = fotmobXmasModeOf(rawMode);
+    if (!mode.on) return fail("disabled");
+    const parsed = fotmobXmasParseJson(rawCands);
+    const stored = Array.isArray(parsed) ? parsed.filter((c) => c && typeof c === "object") : [];
+    const g = fotmobXmasParseJson(rawGood);
+    const lastGoodId = (typeof g === "string") ? g : (g && typeof g.buildId === "string" ? g.buildId : null);
+    // Advance-only monotonicity: refuse when the candidate is older
+    // than the newest stored candidate — or than the baked floor when
+    // the store is empty — unless a regress:<buildId> override names it.
+    const newest = stored.reduce((m, c) => Math.max(m, Number(c.buildTime) || 0), 0);
+    const floor = Math.max(Number(FOTMOB_XMAS_BUILD_TIME_DEFAULT), newest);
+    if (Number(candidate.buildTime) < floor && mode.override !== candidate.buildId) return fail("monotonicity");
+    // Signed-fetch proof on a fresh date (tomorrow), signed with the
+    // candidate constants. 200 only; anything else refuses the write.
+    const freshDate = fmDateStr(new Date(Date.now() + 86400000));
+    const validationUrl = FOTMOB_XMAS_API_BASE + "/api/data/matches?date=" + freshDate;
+    const rel = fotmobRelUrl(validationUrl);
+    let vRes = null;
+    try {
+      vRes = await fetchFn(validationUrl, { headers: { ...FMUA.headers, "x-mas": fotmobXmasFor(rel, candidate) } });
+    } catch (e) {
+      return fail("validation_error");
+    }
+    if (!vRes || vRes.status !== 200) {
+      fmLog("rederive_rejected", { buildId: candidate.buildId, status: vRes ? vRes.status : null, foo8: fotmobXmasFoo8(candidate.foo), salt8: fotmobXmasSalt8(candidate.salt) });
+      return fail("validation_" + (vRes ? vRes.status : "none"));
+    }
+    // Bounded write: 1 per runtime per candidate per 10 min, unless
+    // first-ever. The proof already passed, so a throttled write still
+    // returns ok:true — the caller retries; only the write is skipped.
+    const lastWrite = fotmobXmasWriteAt.get(candidate.buildId) || 0;
+    if (stored.length > 0 && Date.now() - lastWrite < FOTMOB_XMAS_WRITE_MIN_MS) {
+      fmLog("write_conflict_refused", { buildId: candidate.buildId, foo8: fotmobXmasFoo8(candidate.foo), salt8: fotmobXmasSalt8(candidate.salt) });
+      fmLog("gate_pass", { buildId: candidate.buildId, validated: true, wrote: false, reason: "write_throttled", foo8: fotmobXmasFoo8(candidate.foo), salt8: fotmobXmasSalt8(candidate.salt) });
+      return { ok: true, wrote: false, reason: "write_throttled" };
+    }
+    const nowIso = new Date().toISOString();
+    const record = {
+      schema: 1, foo: candidate.foo, buildTime: candidate.buildTime, salt: candidate.salt, buildId: candidate.buildId,
+      derived_from: "homepage_app_chunk", observed_at: nowIso, validated_at: nowIso, validated_by: "worker",
+      validation_route: "api-data-matches-date", status: "valid", last_200_at: nowIso, last_reject_at: null, reject_reason: null,
+    };
+    const deduped = [record, ...stored.filter((c) => c.buildId !== candidate.buildId)];
+    let trimmed = deduped.slice(0, FOTMOB_XMAS_MAX_CANDIDATES);
+    if (lastGoodId && !trimmed.some((c) => c.buildId === lastGoodId) && deduped.some((c) => c.buildId === lastGoodId)) {
+      trimmed[trimmed.length - 1] = deduped.find((c) => c.buildId === lastGoodId);
+    }
+    try {
+      await kv.put(FOTMOB_XMAS_KV_CANDIDATES, JSON.stringify(trimmed), { expirationTtl: FOTMOB_XMAS_RETENTION_TTL_S });
+      await kv.put(FOTMOB_XMAS_KV_LAST_GOOD, JSON.stringify({ buildId: candidate.buildId, at: nowIso }), { expirationTtl: FOTMOB_XMAS_RETENTION_TTL_S });
+    } catch (e) {
+      // F11: keep the candidate in module memory for this isolate;
+      // future isolates may pay the tax. The proof passed, so retry.
+      fmLog("kv_write_failed", { buildId: candidate.buildId, reason: String(e?.name || e).slice(0, 80) });
+      fmLog("gate_pass", { buildId: candidate.buildId, validated: true, wrote: false, reason: "kv_write_failed", foo8: fotmobXmasFoo8(candidate.foo), salt8: fotmobXmasSalt8(candidate.salt) });
+      return { ok: true, wrote: false, reason: "kv_write_failed" };
+    }
+    fotmobXmasWriteAt.set(candidate.buildId, Date.now());
+    if (fotmobXmasKvCache) fotmobXmasKvCache.candidates = trimmed.filter((c) => fotmobXmasReadGate(c));
+    if (fotmobXmasKvCache) fotmobXmasKvCache.lastGoodId = candidate.buildId;
+    if (fotmobXmasMem) fotmobXmasMem.last200At = Date.now();
+    fmLog("gate_pass", { buildId: candidate.buildId, validated: true, wrote: true, foo8: fotmobXmasFoo8(candidate.foo), salt8: fotmobXmasSalt8(candidate.salt) });
+    return { ok: true, wrote: true, reason: null };
+  } catch (e) {
+    // F6: a writer throw never breaks the fetch — the old path serves it.
+    try { fmLog("gate_refuse", { reason: "exception", buildId: candidate?.buildId || null, error: String(e?.name || e).slice(0, 80) }); } catch { /* ignore */ }
+    return { ok: false, wrote: false, reason: "exception" };
+  }
+}
+
+// §4 ladder (KV path only, called from fotmobFetch on 401
+// build-too-old / bad-signature). At most 3 signed API attempts after
+// the initial 401 (alternate candidate, re-derived retry, baked) + 1
+// validation request. Degrades to missing data, never wrong data.
+async function fotmobFetchLadder(url, init, fetchFn, env, firstRes) {
+  const headersFor = () => ({ ...(init.headers || {}), "x-mas": fotmobXmas(fotmobRelUrl(url)) });
+  const rejectedBuildId = fotmobXmasBuildId || fotmobXmasConsts.buildTime;
+  const rejectedReason = firstRes?.headers?.get?.("x-mas-rejected") || null;
+  let res = firstRes;
+  const tried = new Set([fotmobXmasConsts.buildTime]);
+  // Mark the rejected set suspect in this isolate (F12): it is still
+  // tried again only when no better candidate exists. The KV-side mark
+  // is piggybacked on the next write-back, not an extra write here.
+  if (fotmobXmasKvCache) {
+    const hit = fotmobXmasKvCache.candidates.find((c) => c.buildId === rejectedBuildId);
+    if (hit) { fotmobXmasSuspect.add(rejectedBuildId); hit.status = "suspect"; hit.last_reject_at = new Date().toISOString(); hit.reject_reason = rejectedReason; }
+  }
+  // Step 1 — one alternate validated candidate from memory (no KV read).
+  const alt = fotmobXmasPickAlternate(rejectedBuildId);
+  if (alt) {
+    fotmobXmasConsts = { foo: alt.foo, buildTime: alt.buildTime, salt: alt.salt };
+    fotmobXmasBuildId = alt.buildId;
+    tried.add(alt.buildTime);
+    res = await fetchFn(url, { ...init, headers: headersFor() });
+    if (res && res.status === 200) {
+      fotmobXmasMem = { set: { ...fotmobXmasConsts }, source: "kv", last200At: Date.now() };
+      fmLog("resolve_store_hit", { buildId: alt.buildId, via: "alternate", foo8: fotmobXmasFoo8(alt.foo), salt8: fotmobXmasSalt8(alt.salt), kv_hit: true, outcome: "200" });
+      return res;
+    }
+    fotmobXmasSuspect.add(alt.buildId);
+    const cached = fotmobXmasKvCache.candidates.find((c) => c.buildId === alt.buildId);
+    if (cached) { cached.status = "suspect"; cached.last_reject_at = new Date().toISOString(); cached.reject_reason = res?.headers?.get?.("x-mas-rejected") || null; }
+  }
+  // Steps 2–4 — re-derive (with its cache-busted second attempt) +
+  // validate + write-back. Returns false on identical constants (no
+  // retry — the live bug fix), null on failure, or the new constants
+  // (+ _validation when env was passed).
+  const rd = await fotmobRederiveConstants(fetchFn, { env });
+  if (rd) {
+    tried.add(rd.buildTime);
+    const v = rd._validation;
+    if (v && v.ok === false && v.reason && String(v.reason).startsWith("validation_")) {
+      // New constants, but the signed-fetch proof failed: do not retry
+      // with a candidate the edge just rejected. Fall through to baked.
+      fmLog("rederive_rejected", { buildId: fotmobXmasBuildId, reason: v.reason, foo8: fotmobXmasFoo8(rd.foo), salt8: fotmobXmasSalt8(rd.salt) });
+    } else {
+      res = await fetchFn(url, { ...init, headers: headersFor() });
+      if (res && res.status === 200) {
+        if (fotmobXmasMem) fotmobXmasMem.last200At = Date.now();
+        fmLog("sign_401_after_rederive", { buildId: fotmobXmasBuildId, foo8: fotmobXmasFoo8(rd.foo), salt8: fotmobXmasSalt8(rd.salt), outcome: "200" });
+        return res;
+      }
+      fmLog("sign_401_after_rederive", { buildId: fotmobXmasBuildId, foo8: fotmobXmasFoo8(rd.foo), salt8: fotmobXmasSalt8(rd.salt), outcome: String(res ? res.status : "none") });
+    }
+  }
+  // Step 5 — baked defaults if untried in this call.
+  const baked = { foo: FOTMOB_XMAS_FOO_DEFAULT, buildTime: FOTMOB_XMAS_BUILD_TIME_DEFAULT, salt: FOTMOB_XMAS_SALT_DEFAULT };
+  if (!tried.has(baked.buildTime)) {
+    fotmobXmasConsts = { ...baked };
+    fotmobXmasBuildId = null;
+    fotmobXmasMem = { set: { ...baked }, source: "baked", last200At: null };
+    res = await fetchFn(url, { ...init, headers: headersFor() });
+    if (res && res.status === 200) {
+      if (fotmobXmasMem) fotmobXmasMem.last200At = Date.now();
+      return res;
+    }
+  }
+  // Step 6 — degrade: missing data, never wrong data.
+  fmLog("fotmob_xmas_degraded", { buildId_before: rejectedBuildId, outcome: "degrade-miss", foo8: fotmobXmasFoo8(fotmobXmasConsts.foo), salt8: fotmobXmasSalt8(fotmobXmasConsts.salt) });
+  return res;
+}
+
 // Re-derive foo / buildTime / SALT from the live _app chunk:
-// homepage -> _app-*.js URL -> fetch it -> regex the three constants
-// (each occurs exactly once in the bundle; verified against the
-// 3 Dec 2026 saved bundle). Returns the new constants, or null when
-// any step fails (callers then keep the old constants, no retry).
-// Q-042: every attempt logs its outcome (fotmob_rederive_ok /
-// fotmob_rederive_fail) with the age of the constants being replaced,
-// so a re-derive failure on resume is visible in `wrangler tail`
-// instead of surfacing only as a silent null.
-async function fotmobRederiveConstants(fetchFn = fetch) {
+// homepage -> _app-*.js URL -> fetch it -> canonical parser (§5) ->
+// replace module state, return new consts, or null when any step fails
+// (callers then keep the old constants, no retry).
+// Returns:
+//   - the new constants object (+ _validation when env was passed) when
+//     the chunk yielded CHANGED constants (truthy: the caller retries);
+//   - false when the re-derived constants are IDENTICAL to the ones
+//     just rejected (goalbot behaviour — the live worker bug fix: no
+//     retry on identical constants);
+//   - null on any failure (homepage/chunk/parse/exception), or when the
+//     10-min per-isolate per-rejected-buildId throttle suppresses the
+//     attempt (the worker previously had NO throttle).
+// With env, a changed set is validated + written back via
+// fotmobValidateAndStore (phase 6); validation never blocks the
+// in-memory adoption. Without env this is exactly the legacy path
+// (no KV, no fmLog — Q-042 pins the legacy log shape).
+// Q-042: every attempt logs exactly one legacy outcome line
+// (fotmob_rederive_ok / fotmob_rederive_fail) with the age of the
+// constants being replaced, so a re-derive failure on resume is
+// visible in `wrangler tail` instead of surfacing only as a silent null.
+async function fotmobRederiveConstants(fetchFn = fetch, opts = {}) {
+  const env = opts.env || null;
   const prev = { ...fotmobXmasConsts };
+  const prevKey = fotmobXmasBuildId || prev.buildTime;
   const prevBuildMs = Number(prev.buildTime);
   const ageMs = Number.isFinite(prevBuildMs) ? Date.now() - prevBuildMs : null;
   const fail = (stage, detail) => {
     log("fotmob_rederive_fail", { stage, oldBuildTime: prev.buildTime, ageMs, ...(detail || {}) });
     return null;
   };
-  try {
-    const home = await fetchFn("https://www.fotmob.com/", { headers: { "user-agent": FMUA.headers["user-agent"], "accept": "text/html" } });
-    if (!home || !home.ok) return fail("homepage", { status: home ? home.status : null });
-    const html = await home.text();
-    const m = html.match(/src="(https:[^"]*_app-[0-9a-f]+\.js)"/) || html.match(/(https:\/\/static\.fotmob\.com\/[^"'\s]*_app-[0-9a-f]+\.js)/);
-    if (!m) return fail("app_chunk_not_found");
-    const appRes = await fetchFn(m[1], { headers: { "user-agent": FMUA.headers["user-agent"] } });
-    if (!appRes || !appRes.ok) return fail("app_chunk_fetch", { status: appRes ? appRes.status : null });
-    const js = await appRes.text();
-    const foo = js.match(/foo:"(production:[0-9a-f]+)"/)?.[1];
-    const buildTime = js.match(/buildTime:"([0-9]+)"/)?.[1];
-    const salt = js.match(/\$\{JSON\.stringify\(n\)\}([0-9a-f]{64})/)?.[1];
-    if (!foo || !buildTime || !salt) return fail("constants_not_found", { hasFoo: !!foo, hasBuildTime: !!buildTime, hasSalt: !!salt });
-    fotmobXmasConsts = { foo, buildTime, salt };
-    log("fotmob_rederive_ok", { oldBuildTime: prev.buildTime, newBuildTime: buildTime, ageMs });
-    return { ...fotmobXmasConsts };
-  } catch (e) {
-    return fail("exception", { error: String(e?.name || e).slice(0, 80) });
+  // 10-min per-isolate per-rejected-buildId throttle (system-wide
+  // policy value, same as the goalbot's FM_XMAS_REDERIVE_MIN_MS).
+  const lastAttempt = fotmobXmasRederiveAt.get(prevKey) || 0;
+  if (Date.now() - lastAttempt < FOTMOB_XMAS_REDERIVE_MIN_MS) {
+    if (env) fmLog("rederive_rejected", { reason: "throttle", buildId: prevKey, foo8: fotmobXmasFoo8(prev.foo), salt8: fotmobXmasSalt8(prev.salt) });
+    return fail("throttled");
   }
+  fotmobXmasRederiveAt.set(prevKey, Date.now());
+  const attempt = async (cacheBusted) => {
+    try {
+      const homeUrl = cacheBusted ? "https://www.fotmob.com/?xmascb=" + Date.now() : "https://www.fotmob.com/";
+      const homeInit = { headers: { "user-agent": FMUA.headers["user-agent"], "accept": "text/html" }, ...(cacheBusted ? { cache: "no-store" } : {}) };
+      const home = await fetchFn(homeUrl, homeInit);
+      if (!home || !home.ok) return { error: "homepage", status: home ? home.status : null };
+      const html = await home.text();
+      const m = html.match(/src="(https:[^"]*_app-[0-9a-f]+\.js)"/) || html.match(/(https:\/\/static\.fotmob\.com\/[^"'\s]*_app-[0-9a-f]+\.js)/);
+      if (!m) return { error: "app_chunk_not_found" };
+      const chunkUrl = m[1];
+      const appRes = await fetchFn(chunkUrl, { headers: { "user-agent": FMUA.headers["user-agent"] }, ...(cacheBusted ? { cache: "no-store" } : {}) });
+      if (!appRes || !appRes.ok) return { error: "app_chunk_fetch", status: appRes ? appRes.status : null };
+      const js = await appRes.text();
+      const parsed = fotmobParseXmasConstants(html, js, chunkUrl);
+      if (parsed.confidence === "none" || parsed.confidence === "ambiguous") {
+        return {
+          error: "constants_not_found", confidence: parsed.confidence,
+          hasFoo: /foo:"production:[0-9a-f]+"/.test(js), hasBuildTime: /buildTime:"[0-9]+"/.test(js),
+          hasSalt: /\$\{JSON\.stringify\(n\)\}[0-9a-f]{64}/.test(js) || /[0-9a-f]{64}/.test(js),
+        };
+      }
+      if (parsed.confidence === "ranked_tuple" && env) {
+        fmLog("rederive_parse_warn", { confidence: "ranked_tuple", buildId: parsed.buildId, foo8: fotmobXmasFoo8(parsed.foo), salt8: fotmobXmasSalt8(parsed.salt) });
+      }
+      return { parsed, homepageAge: home.headers?.get?.("age") || null, chunkBytes: js.length };
+    } catch (e) {
+      return { error: "exception", message: String(e?.name || e).slice(0, 80) };
+    }
+  };
+  const sameAsCurrent = (p) => p.foo === prev.foo && p.buildTime === prev.buildTime && p.salt === prev.salt;
+  let r = await attempt(false);
+  // Step 4: one cache-busted second attempt when the first attempt
+  // failed at the homepage/chunk fetch, or yielded the identical
+  // constants that were just rejected (the homepage edge is behind the
+  // API edge — a no-store re-fetch may see the newer build). A parse
+  // failure does not retry: the chunk shape changed, not the cache.
+  if (r.error === "homepage" || r.error === "app_chunk_fetch" || (r.parsed && sameAsCurrent(r.parsed))) {
+    const r2 = await attempt(true);
+    if (!r2.error) r = r2;
+    else if (!r.parsed) r = r2; // first also failed: report the cache-busted failure
+    // else: first parsed (identical) but the second failed — keep first.
+  }
+  if (r.error) {
+    const detail = { ...(r.status != null ? { status: r.status } : {}), ...(r.confidence ? { confidence: r.confidence } : {}),
+      ...(r.hasFoo !== undefined ? { hasFoo: r.hasFoo, hasBuildTime: r.hasBuildTime, hasSalt: r.hasSalt } : {}),
+      ...(r.message ? { error: r.message } : {}) };
+    return fail(r.error, detail);
+  }
+  const parsed = r.parsed;
+  if (sameAsCurrent(parsed)) {
+    // Parse succeeded but nothing is new: the caller must NOT retry
+    // with the same rejected constants. Log ok (parse succeeded) and
+    // return false, exactly like the goalbot's fmXmasRederive.
+    log("fotmob_rederive_ok", { oldBuildTime: prev.buildTime, newBuildTime: parsed.buildTime, ageMs });
+    if (env) fmLog("rederive_ok", { changed: false, reason: "identical", buildId: parsed.buildId || prevKey, foo8: fotmobXmasFoo8(parsed.foo), salt8: fotmobXmasSalt8(parsed.salt) });
+    return false;
+  }
+  fotmobXmasConsts = { foo: parsed.foo, buildTime: parsed.buildTime, salt: parsed.salt };
+  fotmobXmasBuildId = parsed.buildId || null;
+  fotmobXmasMem = { set: { ...fotmobXmasConsts }, source: "rederived", last200At: null };
+  log("fotmob_rederive_ok", { oldBuildTime: prev.buildTime, newBuildTime: parsed.buildTime, ageMs });
+  if (env) {
+    fmLog("rederive_ok", { changed: true, buildId: parsed.buildId, foo8: fotmobXmasFoo8(parsed.foo), salt8: fotmobXmasSalt8(parsed.salt), homepage_age: r.homepageAge, chunk_bytes: r.chunkBytes });
+  }
+  // Phase 6: validate + store (KV write only after a signed 200).
+  // A validation failure never blocks the in-memory adoption; the
+  // result rides on the returned object for the ladder to decide.
+  let validation = null;
+  if (env) {
+    try { validation = await fotmobValidateAndStore({ ...parsed }, { env, fetchFn }); } catch { validation = null; }
+  }
+  return { ...fotmobXmasConsts, _validation: validation };
 }
-// FotMob fetch wrapper — EVERY FotMob /api/data/* fetch goes through
+// FotMob fetch wrapper — EVERY FotMob data fetch goes through
 // here. Adds a freshly computed x-mas header per request (code = now)
 // on top of the caller's headers (UA / Accept untouched), then retries
 // ONCE on the two recoverable 401s, mirroring FotMob's own client:
@@ -15397,15 +15951,34 @@ async function fotmobRederiveConstants(fetchFn = fetch) {
 //    drift vs the current skew exceeds 1 h, then retry once. (When the
 //    drift is <= 1 h the client does NOT retry — the retry would carry
 //    the same header — so neither do we.)
-//  - build-too-old / bad-signature: re-derive the constants from the
-//    live _app chunk, then retry once (only when re-derivation worked).
+//  - build-too-old / bad-signature: WITHOUT env, the legacy path —
+//    re-derive the constants from the live _app chunk, then retry once
+//    (only when re-derivation worked AND the constants actually
+//    changed). WITH env, the §4 ladder (fotmobFetchLadder): alternate
+//    validated candidate → re-derive + validate + write-back → baked
+//    defaults → degrade to missing data, never wrong data.
 // Any other 401 (missing / malformed / url-mismatch) gets no retry.
 // fetchFn defaults to global fetch; callers pass fetchWithTimeout for
 // the standard 8 s timeout. Transport errors propagate to the caller.
-async function fotmobFetch(url, init = {}, fetchFn = fetch) {
+// env is optional (4th arg) so every existing caller keeps working;
+// fmFetchJson / fetchFotMobNews thread the request env through.
+async function fotmobFetch(url, init = {}, fetchFn = fetch, env = null) {
   const rel = fotmobRelUrl(url);
   const headersFor = () => ({ ...(init.headers || {}), "x-mas": fotmobXmas(rel) });
+  // Resolve constants first when the KV store is available (phases
+  // 5–6). Without env this is exactly the legacy path (no KV, no
+  // fmLog — Q-042 pins the legacy log shape).
+  let resolved = null;
+  if (env) {
+    try { resolved = await fotmobLoadConstants(env); } catch { resolved = null; }
+  }
   let res = await fetchFn(url, { ...init, headers: headersFor() });
+  if (res && res.status === 200 && env && resolved && resolved.source === "kv") {
+    // The signing candidate proved itself again: re-proof refresh when
+    // its stored last_200_at is older than 6 h (throttled 1/30 min).
+    try { await fotmobXmasMaybeRefresh(env); } catch { /* best-effort */ }
+    if (fotmobXmasMem) fotmobXmasMem.last200At = Date.now();
+  }
   if (res && res.status === 401) {
     const reason = res.headers?.get?.("x-mas-rejected");
     if (reason === "code-expired") {
@@ -15416,7 +15989,10 @@ async function fotmobFetch(url, init = {}, fetchFn = fetch) {
         res = await fetchFn(url, { ...init, headers: headersFor() });
       }
     } else if (reason === "build-too-old" || reason === "bad-signature") {
-      if (await fotmobRederiveConstants(fetchFn)) {
+      if (env) {
+        fmLog("sign_401", { reason, buildId_before: fotmobXmasBuildId || fotmobXmasConsts.buildTime, foo8: fotmobXmasFoo8(fotmobXmasConsts.foo), salt8: fotmobXmasSalt8(fotmobXmasConsts.salt) });
+        res = await fotmobFetchLadder(url, init, fetchFn, env, res);
+      } else if (await fotmobRederiveConstants(fetchFn)) {
         res = await fetchFn(url, { ...init, headers: headersFor() });
       }
     }
@@ -15425,9 +16001,9 @@ async function fotmobFetch(url, init = {}, fetchFn = fetch) {
 }
 
 // --- FotMob fetch layer (per-invocation cache; never from this VM) ---
-async function fmFetchJson(url) {
+async function fmFetchJson(url, env = null) {
   try {
-    const r = await fotmobFetch(url, FMUA, fetchWithTimeout);
+    const r = await fotmobFetch(url, FMUA, fetchWithTimeout, env);
     if (!r || !r.ok) return null;
     return await r.json();
   } catch { return null; }
@@ -15436,7 +16012,7 @@ async function fmDayBundle(env, ymd) {
   if (!env) return null;
   if (!env.__fmBundle) env.__fmBundle = new Map();
   if (env.__fmBundle.has(ymd)) return env.__fmBundle.get(ymd);
-  const j = await fmFetchJson(`https://www.fotmob.com/api/data/matches?date=${ymd}`);
+  const j = await fmFetchJson(`https://www.fotmob.com/api/data/matches?date=${ymd}`, env);
   env.__fmBundle.set(ymd, j);
   return j;
 }
@@ -15444,7 +16020,7 @@ async function fmDetails(env, mid) {
   if (!env) return null;
   if (!env.__fmDetails) env.__fmDetails = new Map();
   if (env.__fmDetails.has(mid)) return env.__fmDetails.get(mid);
-  const j = await fmFetchJson(`https://www.fotmob.com/api/data/matchDetails?matchId=${mid}`);
+  const j = await fmFetchJson(`https://www.fotmob.com/api/data/matchDetails?matchId=${mid}`, env);
   env.__fmDetails.set(mid, j);
   return j;
 }
@@ -17923,7 +18499,7 @@ async function pickBreakingItem(env, date, nowMs) {
   // Parallel: one slow feed must not eat the tick (the LLM still needs ~7 s).
   const settled = await Promise.allSettled([
     ...feeds.map((f) => fetchFeed(f, BREAKING_MAX_ITEMS_PER_FEED).then((items) => items.map((it) => ({ ...it, sourceName: f.name })))),
-    fetchFotMobNews(league).then((items) => items.map((it) => ({ ...it, sourceName: "FotMob — " + league.name }))),
+    fetchFotMobNews(league, env).then((items) => items.map((it) => ({ ...it, sourceName: "FotMob — " + league.name }))),
   ]);
   let candidates = [];
   for (const r of settled) if (r.status === "fulfilled") candidates.push(...r.value);
@@ -19788,7 +20364,7 @@ export { runDeskPost };
 
 // FotMob x-mas header (2026-12-03): test-only named exports for
 // test-fotmob-xmas-2026-12-03.mjs. No runtime behaviour.
-export { fotmobMd5Hex, fotmobXmas, fotmobRelUrl, fotmobFetch, fotmobRederiveConstants, fotmobXmasConstsNow, fotmobResetXmasState, fmFetchJson, fetchFotMobNews, readCappedText, fetchCappedText };
+export { fotmobMd5Hex, fotmobXmas, fotmobRelUrl, fotmobFetch, fotmobRederiveConstants, fotmobXmasConstsNow, fotmobResetXmasState, fmFetchJson, fetchFotMobNews, readCappedText, fetchCappedText, fotmobParseXmasConstants, fotmobLoadConstants, fotmobValidateAndStore, fotmobXmasShapeOk, fotmobXmasReadGate, fotmobXmasFor, fmLog, FOTMOB_XMAS_REDERIVE_MIN_MS, FOTMOB_XMAS_KV_CANDIDATES, FOTMOB_XMAS_KV_LAST_GOOD, FOTMOB_XMAS_KV_MODE };
 
 // W7-W2-N1 test surface (2026-12-06): named exports for the node test
 // harness (test-wave7-w2-n1-particles-2026-12-06.mjs) only. No runtime

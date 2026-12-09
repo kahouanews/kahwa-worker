@@ -80,7 +80,8 @@ await failCase("no _app chunk in homepage", async (url) => {
   return resp(404, "");
 }, "app_chunk_not_found");
 await failCase("app chunk 404", async (url) => {
-  if (url === "https://www.fotmob.com/") return resp(200, `<script src="https://static.fotmob.com/x/_app-abcdef12.js"></script>`);
+  // Cache-busted homepage (?xmascb=) is still the homepage.
+  if (url === "https://www.fotmob.com/" || url.startsWith("https://www.fotmob.com/?")) return resp(200, `<script src="https://static.fotmob.com/x/_app-abcdef12.js"></script>`);
   return resp(404, "");
 }, "app_chunk_fetch");
 await failCase("constants missing from chunk", async (url) => {
