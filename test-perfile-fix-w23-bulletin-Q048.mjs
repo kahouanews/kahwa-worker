@@ -54,8 +54,6 @@ function makeDoInstance(kv) {
     b.seeded = true;
     try {
       let found = false;
-      const total = await kv.get("tts:" + b.day);
-      if (total !== null && total !== undefined) { b.total = +total || 0; found = true; }
       const list = await kv.list({ prefix: "tts:" + b.day + ":" });
       for (const k of (list.keys || [])) {
         const model = String(k.name || "").slice(("tts:" + b.day + ":").length);
@@ -65,6 +63,9 @@ function makeDoInstance(kv) {
       }
       b.seeded_from_kv = found;
     } catch { b.seeded_from_kv = false; }
+    // Q-048 CORR (research §3.7): seeded total = SUM of the seeded per-model counts —
+    // never the KV "tts:<day>" total key (the old two-put RMW could leave it divergent).
+    b.total = Object.values(b.perModel).reduce((a, b2) => a + b2, 0);
     return true;
   };
   const arm = (b) => { alarmAt = Math.min(...Object.values(b.pending).map((p) => p.exp)); };
@@ -169,6 +170,10 @@ const errVoice = (status) => new Response(JSON.stringify({ error: "boom" }), { s
   const rd = await doOp(env, { op: "read", m: MODEL });
   check("1: final per-model count = cap", rd.json.used === CAP && rd.json.total === CAP, `used=${rd.json.used} total=${rd.json.total}`);
   check("1: KV mirror reaches cap too", env._store.get(K()) === "8" && env._store.get(KT()) === "8", `${K()}=${env._store.get(K())} ${KT()}=${env._store.get(KT())}`);
+  // Q-048 CORR (research §3.11): the gateway cap-reached 429 body is the OLD L575 message.
+  const r429 = rs.find((r) => r.status === 429);
+  const body429 = await r429.text();
+  check("1: cap 429 body is the old gateway message", body429 === `{"err":"tts daily cap reached in gateway for ${MODEL}"}`, body429);
 }
 {
   // ...and a live pending claim must NOT double-count: at 6 confirmed + 1 in-flight, a second call still has a free slot.
@@ -309,6 +314,131 @@ const errVoice = (status) => new Response(JSON.stringify({ error: "boom" }), { s
   check("status: DO read failure falls back to KV mirror", st.json.tts_today === 5 && st.json.tts_model === 5, JSON.stringify(st.json));
 }
 
+// --- Q-048 CORR pinning tests (research §3.3, §3.4, §3.6, §3.7, §3.8, §3.10) ---
+// (§3.3) voice-throw: release-then-rethrow — the handler still throws, the DO count is 0
+// immediately (no 61 s wait), and no KV mirror key is written.
+{
+  const env = mkEnv({}, async () => { throw new Error("voice down"); });
+  let threw = false;
+  try { await call(env); } catch { threw = true; }
+  check("3.3: throwing voice fetch still throws (F04 behaviour preserved)", threw === true);
+  const rd = await doOp(env, { op: "read", m: MODEL });
+  check("3.3: DO count is 0 immediately after the throw (released, no 61 s wait)", rd.json.used === 0 && rd.json.total === 0, `used=${rd.json.used} total=${rd.json.total}`);
+  check("3.3: throwing voice fetch writes no KV mirror", env._store.get(K()) === undefined && env._store.get(KT()) === undefined, `${K()}=${env._store.get(K())}`);
+}
+
+// (§3.4) /dostats fail-soft: TTSCAP wc throws -> 200 with tts: null, pct/total intact.
+{
+  const env = mkEnv({}, async () => okVoice());
+  await call(env);
+  env.TTSCAP.get("tts:" + today())._failOps.add("wc");
+  const ds = await dostats(env);
+  check("3.4: /dostats still returns 200 when TTSCAP wc throws", ds.status === 200, "status=" + ds.status);
+  check("3.4: /dostats returns tts: null on TTSCAP failure", ds.json.tts === null, `tts=${ds.json.tts}`);
+  check("3.4: /dostats pct/total intact on TTSCAP failure", ds.json.total === 0 && ds.json.pct === 0, `total=${ds.json.total} pct=${ds.json.pct}`);
+}
+
+// (§3.6 i) mirror from confirm: two concurrent confirms for the same model both land and
+// the mirror equals the DO count — the old RMW could lose one increment here.
+{
+  const seed = { [K()]: "6", [KT()]: "6" };
+  const resolvers = [];
+  const env = mkEnv(seed, () => new Promise((res) => resolvers.push(() => res(okVoice()))));
+  const pA = call(env);
+  await sleep(10);
+  const pB = call(env);
+  await sleep(10);
+  resolvers.forEach((f) => f());
+  const [rA, rB] = await Promise.all([pA, pB]);
+  check("3.6(i): two concurrent confirms both succeed", rA.status === 200 && rB.status === 200, `statuses=${rA.status},${rB.status}`);
+  const rd = await doOp(env, { op: "read", m: MODEL });
+  check("3.6(i): DO count is 8/8 after both confirms", rd.json.used === 8 && rd.json.total === 8, `used=${rd.json.used} total=${rd.json.total}`);
+  check("3.6(i): KV mirror equals the DO count (no lost increment)", env._store.get(K()) === "8" && env._store.get(KT()) === "8", `${K()}=${env._store.get(K())} ${KT()}=${env._store.get(KT())}`);
+}
+
+// (§3.6 ii) mirror from confirm: a failing KV get must not reset the mirror to 1 — the new
+// mirror never reads KV, so there is nothing to fail. (The old RMW read n=0 on a failed
+// get via kvSafe and wrote "1", clobbering the true value.)
+{
+  const kv = makeKv({ [K()]: "5", [KT()]: "5" });
+  let failGets = false;
+  const flakyKv = {
+    get: async (k) => { if (failGets) throw new Error("kv down"); return kv.get(k); },
+    put: kv.put, delete: kv.delete, list: kv.list, _store: kv._store,
+  };
+  const env = { KAHWA_KEY: "K", VOICE_TOKEN: "vt", KV: flakyKv, TTSCAP: makeTtsCap(flakyKv), _store: kv._store, VOICE: { fetch: async () => okVoice() } };
+  const r1 = await call(env);
+  check("3.6(ii): first call succeeds and mirrors 6/6", r1.status === 200 && env._store.get(K()) === "6" && env._store.get(KT()) === "6", `status=${r1.status} ${K()}=${env._store.get(K())}`);
+  failGets = true; // every KV get now throws (kvSafe turns it into null) — the seed is already done, so only the mirror path can observe it
+  const r2 = await call(env);
+  check("3.6(ii): second call still succeeds with KV gets failing", r2.status === 200, "status=" + r2.status);
+  check("3.6(ii): mirror is 7/7, not reset to 1", env._store.get(K()) === "7" && env._store.get(KT()) === "7", `${K()}=${env._store.get(K())} ${KT()}=${env._store.get(KT())}`);
+  const rd = await doOp(env, { op: "read", m: MODEL });
+  check("3.6(ii): DO count is 7/7", rd.json.used === 7 && rd.json.total === 7, `used=${rd.json.used} total=${rd.json.total}`);
+}
+
+// (§3.6 iii + §3.9) confirm throws: response still 200, no mirror write, and the DO count
+// returns to the pre-claim value after 61 s — the one-unit under-count, documented not hidden.
+{
+  const env = mkEnv({ [K()]: "3", [KT()]: "3" }, async () => okVoice());
+  env.TTSCAP.get("tts:" + today())._failOps.add("confirm");
+  const r = await call(env);
+  check("3.6(iii)/3.9: voice 200 still passes through when confirm throws", r.status === 200, "status=" + r.status);
+  check("3.6(iii)/3.9: no mirror write when confirm throws", env._store.get(K()) === "3" && env._store.get(KT()) === "3", `${K()}=${env._store.get(K())} ${KT()}=${env._store.get(KT())}`);
+  const rd0 = await doOp(env, { op: "read", m: MODEL });
+  check("3.9: DO count is still 4 before the lease expires", rd0.json.used === 4 && rd0.json.total === 4, `used=${rd0.json.used} total=${rd0.json.total}`);
+  advance(61000);
+  const rd = await doOp(env, { op: "read", m: MODEL });
+  check("3.9: DO count returns to the pre-claim 3 after 61 s (one-unit under-count)", rd.json.used === 3 && rd.json.total === 3, `used=${rd.json.used} total=${rd.json.total}`);
+}
+
+// (§3.7 i) divergent seed: per-model 3 + total 5 -> first claim -> used=4, total=4 (the sum, not 5).
+{
+  const seed = { [K()]: "3", [KT()]: "5" };
+  const env = mkEnv(seed, async () => okVoice());
+  const r = await call(env);
+  check("3.7(i): divergent seed still serves the call", r.status === 200, "status=" + r.status);
+  const rd = await doOp(env, { op: "read", m: MODEL });
+  check("3.7(i): seeded total is the sum of per-model counts (4, not 5)", rd.json.used === 4 && rd.json.total === 4, `used=${rd.json.used} total=${rd.json.total}`);
+  check("3.7(i): mirror carries the sum too", env._store.get(K()) === "4" && env._store.get(KT()) === "4", `${K()}=${env._store.get(K())} ${KT()}=${env._store.get(KT())}`);
+}
+
+// (§3.7 ii) total-only seed: total 5, no per-model keys -> first claim -> used=1, total=1.
+{
+  const seed = { [KT()]: "5" };
+  const env = mkEnv(seed, async () => okVoice());
+  const r = await call(env);
+  check("3.7(ii): total-only seed still serves the call", r.status === 200, "status=" + r.status);
+  const rd = await doOp(env, { op: "read", m: MODEL });
+  check("3.7(ii): total restarts from the per-model sum (1, not 6)", rd.json.used === 1 && rd.json.total === 1, `used=${rd.json.used} total=${rd.json.total}`);
+}
+
+// (§3.8) non-TTS model: 200 passthrough, no TtsCapDO instance, no mirror key, TTS still works after.
+{
+  const env = mkEnv({}, async () => okVoice());
+  const r = await call(env, "gemini-2.5-flash");
+  check("3.8: non-TTS model passes through 200", r.status === 200, "status=" + r.status);
+  check("3.8: non-TTS call creates no TtsCapDO instance", env._ttscap._instances.size === 0, `instances=${env._ttscap._instances.size}`);
+  check("3.8: non-TTS call writes no KV mirror key", env._store.get(`tts:${today()}:gemini-2.5-flash`) === undefined && env._store.get(K()) === undefined, `flash=${env._store.get(`tts:${today()}:gemini-2.5-flash`)}`);
+  const r2 = await call(env);
+  check("3.8: a subsequent TTS call still works", r2.status === 200, "status=" + r2.status);
+  const rd = await doOp(env, { op: "read", m: MODEL });
+  check("3.8: the TTS call consumed exactly 1", rd.json.used === 1 && rd.json.total === 1, `used=${rd.json.used} total=${rd.json.total}`);
+}
+
+// (§3.10) no TTSCAP binding at all: stub resolution throws inside the try -> exact
+// fail-closed 429, voice never invoked.
+{
+  let voiceCalls = 0;
+  const kv = makeKv({});
+  const env = { KAHWA_KEY: "K", VOICE_TOKEN: "vt", KV: kv, _store: kv._store, VOICE: { fetch: async () => { voiceCalls++; return okVoice(); } } };
+  const r = await call(env);
+  const body = await r.text();
+  check("3.10: missing TTSCAP binding -> 429", r.status === 429, "status=" + r.status);
+  check("3.10: missing TTSCAP binding -> exact fail-closed message", body === `{"err":"tts counter unavailable (fail-closed) for ${MODEL}"}`, body);
+  check("3.10: voice is never invoked", voiceCalls === 0, `calls=${voiceCalls}`);
+}
+
 // --- (§9) the real TtsCapDO class, driven directly: in-memory storage (deep-copied like
 // real DO storage, so a missing put is caught) + in-memory KV ---
 {
@@ -375,6 +505,17 @@ const errVoice = (status) => new Response(JSON.stringify({ error: "boom" }), { s
     check("real: alarm stops when no pending remain", st._alarm() === null, `alarm=${st._alarm()}`);
     const wc = await realOp(inst, { op: "wc" });
     check("real: wc counts storage puts (claim + alarm-prune = 2)", wc.json.writes === 2, `writes=${wc.json.writes}`);
+  }
+  // Q-048 CORR (research §3.7): divergent / total-only seeds on the real class.
+  {
+    const inst = new TtsCapDO({ storage: makeStorage() }, realEnv({ [K()]: "3", [KT()]: "5" }));
+    const c = await realOp(inst, { op: "claim", m: MODEL, cap: CAP });
+    check("real: divergent seed (per-model 3 + total 5) claims from the sum", c.json.used === 4 && c.json.total === 4, JSON.stringify(c.json));
+  }
+  {
+    const inst = new TtsCapDO({ storage: makeStorage() }, realEnv({ [KT()]: "5" }));
+    const c = await realOp(inst, { op: "claim", m: MODEL, cap: CAP });
+    check("real: total-only seed claims from 0", c.json.used === 1 && c.json.total === 1, JSON.stringify(c.json));
   }
   // wc exactness on a fresh real instance: one put per mutation
   {

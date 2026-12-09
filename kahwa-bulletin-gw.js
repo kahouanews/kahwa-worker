@@ -561,8 +561,6 @@ export class TtsCapDO {
     try {
       const day = blob.day, kv = this.env.KV;
       let found = false;
-      const total = await kv.get("tts:" + day);
-      if (total !== null && total !== undefined) { blob.total = +total || 0; found = true; }
       const list = await kv.list({ prefix: "tts:" + day + ":" });
       for (const k of (list.keys || [])) {
         const model = String(k.name || "").slice(("tts:" + day + ":").length);
@@ -572,6 +570,16 @@ export class TtsCapDO {
       }
       blob.seeded_from_kv = found;
     } catch { blob.seeded_from_kv = false; }
+    // Q-048 CORR (research §3.7): the seeded total is the SUM of the seeded per-model
+    // counts by construction — never the KV "tts:<day>" total key, which the old two-put
+    // RMW could leave divergent from the sum. That key is read only as a divergence
+    // diagnostic (a failed read is ignored; the seed is best-effort). Set AFTER the
+    // try/catch so a mid-seed KV failure cannot leave a divergent blob either.
+    blob.total = Object.values(blob.perModel).reduce((a, b) => a + b, 0);
+    try {
+      const kvTotal = await this.env.KV.get("tts:" + blob.day);
+      if (kvTotal !== null && kvTotal !== undefined && (+kvTotal || 0) !== blob.total) console.log("tts seed: kv total diverges from per-model sum", blob.day, kvTotal, blob.total);
+    } catch {}
     return true;
   }
   async _arm(blob) { // alarm at the earliest pending expiry; a failed setAlarm only loses the sweep — every op prunes lazily too
@@ -678,17 +686,28 @@ export default {
           ttsStub = env.TTSCAP.get(env.TTSCAP.idFromName("tts:" + capDay));
           claim = await ttsCap(env, { op: "claim", m, cap }, ttsStub);
         } catch { return new Response('{"err":"tts counter unavailable (fail-closed) for ' + m + '"}', { status: 429 }); }
-        if (!claim.ok) return new Response('{"err":"tts cap reached"}', { status: 429 });
+        if (!claim.ok) return new Response('{"err":"tts daily cap reached in gateway for ' + m + '"}', { status: 429 }); // Q-048 CORR (research §3.11): the OLD L575 message, restored — the DO's internal err stays "tts cap reached"
       }
-      const r = await env.VOICE.fetch(`https://voice/raw?t=${env.VOICE_TOKEN}&m=${m}`, {
-        method: "POST", headers: { "content-type": "application/json", "user-agent": "curl/8" }, body: await req.text(),
-      });
+      let r; // Q-048 CORR (research §3.3): release-then-rethrow — §1 promises release on a handler error, so a throwing voice fetch releases the claim and the original error still propagates (F04)
+      try {
+        r = await env.VOICE.fetch(`https://voice/raw?t=${env.VOICE_TOKEN}&m=${m}`, {
+          method: "POST", headers: { "content-type": "application/json", "user-agent": "curl/8" }, body: await req.text(),
+        });
+      } catch (e) {
+        if (isTts) { try { await ttsCap(env, { op: "release", claimId: claim.claimId }, ttsStub); } catch (e2) { console.log("tts release failed", String(e2).slice(0, 160)); } }
+        throw e;
+      }
       if (isTts) { // Q-048: confirm on 2xx, release on non-2xx (F04 behaviour, now atomic via the DO lease — the KV race at the cap boundary is closed)
         if (r.ok) {
-          try { await ttsCap(env, { op: "confirm", claimId: claim.claimId }, ttsStub); } catch (e) { console.log("tts confirm failed", String(e).slice(0, 160)); } // swallowed: the lease expires in <=60 s
-          const k = `tts:${capDay}:${m}`, n = +(await env.KV.get(k) || 0); // KV mirror (§6, 7-day cutover, write-only): exactly as the old RMW, TTL 7 days
-          await env.KV.put(k, String(n + 1), { expirationTtl: 604800 });
-          const kt = "tts:" + capDay; await env.KV.put(kt, String(+(await env.KV.get(kt) || 0) + 1), { expirationTtl: 604800 });
+          let cf; try { cf = await ttsCap(env, { op: "confirm", claimId: claim.claimId }, ttsStub); } catch (e) { console.log("tts confirm failed", String(e).slice(0, 160)); } // swallowed: the lease expires in <=60 s
+          // Q-048 CORR (research §3.6): KV mirror (§6, 7-day cutover, write-only) FROM the
+          // confirm's returned counts — no RMW read, so a failed KV read can never reset a
+          // key to 1 and concurrent confirms cannot lose an increment. Skipped when confirm
+          // returned noop or threw. The DO is authoritative; the mirror is best-effort.
+          if (cf && cf.ok && !cf.noop) {
+            await env.KV.put(`tts:${capDay}:${m}`, String(cf.used), { expirationTtl: 604800 });
+            await env.KV.put("tts:" + capDay, String(cf.total), { expirationTtl: 604800 });
+          }
         } else {
           try { await ttsCap(env, { op: "release", claimId: claim.claimId }, ttsStub); } catch (e) { console.log("tts release failed", String(e).slice(0, 160)); } // swallowed: the lease expires in <=60 s
         }
@@ -706,7 +725,8 @@ export default {
     if (p === "/dostats") { // #27: DO rows written today (self-counted) for the 70 % alert in kahwa-watchdog / publish-health
       const sc = await sdo(env, { op: "wc" }); let q = null; try { q = await goal(env, "/dostats"); } catch {}
       const total = (+sc.writes || 0) + (+(q && q.writes) || 0);
-      return J({ day: today(), sched: sc.writes ?? null, goalbot: q ? q.writes ?? null : null, tts: (await ttsCap(env, { op: "wc" })).writes, total, limit: 100000, pct: Math.round(total / 1000) }); }
+      let ttsWrites = null; try { ttsWrites = (await ttsCap(env, { op: "wc" })).writes ?? null; } catch { ttsWrites = null; } // Q-048 CORR (research §3.4): fail-soft like sdo — a TTSCAP failure returns tts: null, never a 500
+      return J({ day: today(), sched: sc.writes ?? null, goalbot: q ? q.writes ?? null : null, tts: ttsWrites, total, limit: 100000, pct: Math.round(total / 1000) }); }
     if (p === "/wdhb") { // dead-man: kahwa-watchdog heartbeat (its last run) for publish-health on GitHub
       let st = null; try { st = JSON.parse((await G(env).get("wd:state")) || "null"); } catch {}
       return J({ last: st && st.last ? st.last.at : null, hb: st ? st.hb || null : null }); }

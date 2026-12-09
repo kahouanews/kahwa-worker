@@ -35,15 +35,18 @@ function makeTtsCap(kv) {
     const seed = async (b) => {
       if (b.seeded) return false;
       b.seeded = true;
-      const total = await kv.get("tts:" + b.day);
-      if (total !== null && total !== undefined) { b.total = +total || 0; b.seeded_from_kv = true; }
+      let found = false;
       const list = await kv.list({ prefix: "tts:" + b.day + ":" });
       for (const k of (list.keys || [])) {
         const model = String(k.name || "").slice(("tts:" + b.day + ":").length);
         if (!model) continue;
         const v = await kv.get(k.name);
-        if (v !== null && v !== undefined) { b.perModel[model] = +v || 0; b.seeded_from_kv = true; }
+        if (v !== null && v !== undefined) { b.perModel[model] = +v || 0; found = true; }
       }
+      b.seeded_from_kv = found;
+      // Q-048 CORR (research §3.7): seeded total = SUM of the seeded per-model counts —
+      // never the KV "tts:<day>" total key (the old two-put RMW could leave it divergent).
+      b.total = Object.values(b.perModel).reduce((a, b2) => a + b2, 0);
       return true;
     };
     return {
@@ -127,6 +130,12 @@ const errVoice = (status) => new Response(JSON.stringify({ error: "boom" }), { s
   try { await call(env); } catch { threw = true; }
   check("throwing voice fetch still throws (pre-existing behaviour)", threw === true);
   check("throwing voice fetch consumes no quota", env._store.get(K) === undefined, K + "=" + env._store.get(K));
+  // Q-048 CORR (research §3.3): the release-then-rethrow wrapper frees the claim at once —
+  // the DO count is 0 immediately, not only after the 60 s lease expires.
+  const inst = env.TTSCAP.get("tts:" + today());
+  const rr = await inst.fetch("https://x/", { method: "POST", body: JSON.stringify({ op: "read", m: MODEL }) });
+  const rj = await rr.json();
+  check("throwing voice fetch releases the claim at once (DO count 0, no 61 s wait)", rj.used === 0 && rj.total === 0, JSON.stringify(rj));
 }
 
 // --- a 200 consumes exactly 1, and the cap still bites at 8 ---
