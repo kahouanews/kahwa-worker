@@ -22,6 +22,56 @@ const KEY_RE = /^\d{4}-\d{2}-\d{2}(-[a-z0-9]+){0,6}$/; // v5: album/spotlight ke
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const T = (ms) => AbortSignal.timeout(ms);
 
+// ---------------------------------------------------------------- Zernio v2 migration (gateway wave, 10 Dec 2026)
+// Unified design: ZERNIO-V2-UNIFIED-DESIGN.md §11.1; observed facts:
+// IMPLEMENTATION-BRIEF-OBSERVED-FACTS.md (10 Dec 2026 ~00:25 CET).
+// Per-call flags (env vars, default OFF = the retained v1 call runs; the
+// owner flips each ON per call after proof). No flag changes a live gate, a
+// secret, a schedule, or a counter name — only which Zernio API version a
+// call uses:
+//   ZERNIO_V2_ACCOUNTS (G6 /ptest listAccounts), ZERNIO_V2_FIND (G1 listPosts),
+//   ZERNIO_V2_GET (G3 getPost), ZERNIO_V2_POLL (G4 job/status poll),
+//   ZERNIO_V2_DELETE (G5 deletePost), ZERNIO_V2_POST (G2 createPost/job).
+// v2 answers a BARE Post (no `post` wrapper); `_id` is now `id`; list
+// endpoints answer `{data, pagination}` with cursor pagination (`page` is a
+// 400 `unknown_field`). A leg `error` is an OBJECT {message, category,
+// source} or null — never a string; read `platforms[].error?.message`,
+// never `errorMessage`. ONLY the leg status "published" counts as published;
+// every other observed leg status is named in the `why` string, never guessed.
+// On an unexpected v2 shape or a 5xx the call logs `zernio_v2_shape_mismatch`
+// and falls back to the retained v1 code for that one call — EXCEPT the
+// create: once a v2 create was sent, a v1 re-POST would risk a duplicate, so
+// a sent-create fallback reconciles via zernioFind first and re-POSTs via v1
+// only when the reconcile proves nothing landed (design §3.4; Zernio's own
+// 24 h duplicate_content dedupe is the second guard).
+const ZERNIO_V1 = "https://zernio.com/api/v1";
+const ZERNIO_V2 = "https://api.zernio.com/v2";
+// One named fallback for the Sports Zernio account (same id the retained v1
+// create uses); never a second literal — test-buffer-channel-gateway-2026-12-04
+// check 6 allows exactly one Zernio account literal in this file.
+const ZERNIO_ACCOUNT_FALLBACK = "6adfe7ed36dd6c3b8548414a";
+const v2on = (env, name) => env[name] === "true";
+// Retry-After wait, bounded for in-worker retries: honour the header up to
+// 10 s; a longer wait is not feasible inside a Worker handler — a retry after
+// the cap still reuses the SAME Idempotency-Key, so it replays rather than
+// duplicates. Absent/invalid header -> 5 s (design §3.2).
+const retryWaitMs = (r) => {
+  const v = parseInt(r.headers.get("retry-after") || "", 10);
+  if (!isNaN(v) && v > 0) return Math.min(v, 10) * 1000;
+  return 5000;
+};
+const zernioFbLeg = (p) => (p?.platforms || []).find((x) => x.platform === "facebook") || {};
+// Job id from a 202: Location: /v2/jobs/job_post_{id} first, then body fields.
+const zernioJobIdFrom = (r, d) => {
+  let loc = "";
+  try { loc = r.headers.get("location") || ""; } catch {}
+  const m = /\/v2\/jobs\/([A-Za-z0-9_-]+)/.exec(loc || "");
+  if (m) return m[1];
+  if (typeof d?.jobId === "string") return d.jobId;
+  if (typeof d?.job?.id === "string") return d.job.id;
+  return null;
+};
+
 // KV-safe (proposal 2026-10-28, KV guard v2): a KV refusal (429 / daily cap) never fails a /post or a scheduled job.
 // Reads -> null, writes/deletes dropped. Safe because every dedupe decision is taken by ClaimDO first (posted:/story: KV marks are secondary).
 function kvSafe(env) {
@@ -107,6 +157,11 @@ async function bufferFind(env, text, why) {
   return { ok: false, pid: null, why: why + " | not created" };
 }
 async function zernioFind(env, H, text, why) {
+  if (v2on(env, "ZERNIO_V2_FIND")) {
+    const r2 = await zernioFindV2(env, H, text, why);
+    if (!r2.fellBack) return r2;
+    // v2 shape/5xx -> fall through to the retained v1 code below.
+  }
   const fb = (p) => (p?.platforms || []).find((x) => x.platform === "facebook") || {};
   for (let i = 0; i < 2; i++) {
     try {
@@ -114,11 +169,330 @@ async function zernioFind(env, H, text, why) {
       if (!r.ok) throw new Error("list " + r.status);
       const L = (await r.json())?.posts; if (!Array.isArray(L)) throw new Error("list shape");
       const hit = L.find((p) => same(p.content, text) && recent(p.createdAt));
-      if (hit) { const st = fb(hit).status || hit.status; return st === "failed" || st === "cancelled" ? { ok: false, pid: hit._id, why: why + " | found " + st } : { ok: true, pid: hit._id, why: "found after ambiguous answer (" + st + ")" }; }
-    } catch (e) { return { ok: true, pid: null, why: "assumed (ambiguous, lookup failed): " + why }; }
+      if (hit) { const st = fb(hit).status || hit.status; return st === "failed" || st === "cancelled" ? { ok: false, pid: hit._id, why: why + " | found " + st, published: false } : { ok: true, pid: hit._id, why: "found after ambiguous answer (" + st + ")", published: st === "published" }; }
+    } catch (e) { return { ok: true, pid: null, why: "assumed (ambiguous, lookup failed): " + why, published: false }; }
     if (!i) await sleep(6000);
   }
-  return { ok: false, pid: null, why: why + " | not created" };
+  return { ok: false, pid: null, why: why + " | not created", published: false };
+}
+
+
+// ---------------------------------------------------------------- Zernio v2 helpers (gateway wave)
+// G1 (v2): GET /v2/posts?limit=10&sort=created-desc, cursor page 2 (design §8).
+// Returns {ok, pid, why, published} like zernioFind, or {fellBack:true} when
+// the v2 shape/5xx must fall back to the retained v1 list.
+async function zernioFindV2(env, H, text, why) {
+  try {
+    const L = [];
+    let cursor = null;
+    for (let page = 0; page < 2; page++) {
+      const url = ZERNIO_V2 + "/posts?limit=10&sort=created-desc" + (cursor ? "&cursor=" + encodeURIComponent(cursor) : "");
+      const r = await fetch(url, { headers: H, signal: T(12000) });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok || !Array.isArray(d?.data)) throw new Error("list shape " + r.status);
+      L.push(...d.data);
+      const pg = d.pagination || {};
+      if (!pg.hasMore || !pg.nextCursor) { await log(env, "zernio_find_singlepage", { why }); break; } // no cursor = no more results; never synthesize page=2
+      cursor = pg.nextCursor;
+    }
+    const hit = L.find((p) => same(p.content, text) && recent(p.createdAt));
+    if (hit) {
+      const st = zernioFbLeg(hit).status || hit.status;
+      return st === "failed" || st === "cancelled"
+        ? { ok: false, pid: hit.id, why: why + " | found " + st, published: false }
+        : { ok: true, pid: hit.id, why: "found after ambiguous answer (" + st + ")", published: st === "published" };
+    }
+    return { ok: false, pid: null, why: why + " | not created", published: false };
+  } catch (e) {
+    await log(env, "zernio_v2_shape_mismatch", { call: "listPosts", err: String(e).slice(0, 200) });
+    return { fellBack: true };
+  }
+}
+
+// G3/G4 read helpers. v2 getPost answers a BARE Post (no `post` wrapper).
+// {st, err, notFound} — st is the facebook leg status (or the post status
+// when there is no leg); {fellBack:true} when the v2 shape/5xx must fall back.
+async function zernioGetPostV1(env, H, pid) {
+  try {
+    const r = await fetch(`${ZERNIO_V1}/posts/${pid}`, { headers: H, signal: T(10000) });
+    const d = await r.json().catch(() => ({}));
+    const p = d?.post;
+    if (!p) return { st: null, err: null, notFound: false };
+    return { st: zernioFbLeg(p).status || p.status || null, err: zernioFbLeg(p).errorMessage || null, notFound: false };
+  } catch { return { st: null, err: null, notFound: false }; }
+}
+async function zernioGetPostV2(env, H, pid) {
+  let r, d;
+  try {
+    r = await fetch(`${ZERNIO_V2}/posts/${pid}`, { headers: H, signal: T(10000) });
+    d = await r.json().catch(() => ({}));
+  } catch (e) {
+    await log(env, "zernio_v2_shape_mismatch", { call: "getPost", err: String(e).slice(0, 200) });
+    return { fellBack: true };
+  }
+  if (r.status === 404 && d?.error?.code === "post_not_found") return { st: null, err: null, notFound: true };
+  if (!r.ok || typeof d?.id !== "string") {
+    await log(env, "zernio_v2_shape_mismatch", { call: "getPost", status: r.status, body: JSON.stringify(d).slice(0, 200) });
+    return { fellBack: true };
+  }
+  const leg = zernioFbLeg(d);
+  return { st: leg.status || d.status || null, err: leg.error?.message || null, notFound: false };
+}
+// G3: getPost behind its per-call flag; v2 shape/5xx falls back to the v1 GET.
+async function zernioReadPost(env, H, pid) {
+  if (v2on(env, "ZERNIO_V2_GET")) {
+    const r2 = await zernioGetPostV2(env, H, pid);
+    if (!r2.fellBack) return r2;
+  }
+  return zernioGetPostV1(env, H, pid);
+}
+
+// G5: DELETE-cancel. v2 answers 200 {deleted:true}; GET-after-DELETE 404s
+// `post_not_found` (observed 10 Dec). Returns {deleted, gone, assumed}.
+// A v2 5xx/shape-mismatch logs and falls back to the retained v1 DELETE.
+// The caller ALWAYS re-reads after a delete before the next leg (design §3.4).
+async function zernioDeleteV1(env, H, pid) {
+  const r3 = await fetch(`${ZERNIO_V1}/posts/${pid}`, { method: "DELETE", headers: H, signal: T(10000) }).catch(() => null);
+  if (r3 && (r3.status === 200 || r3.status === 204)) return { deleted: true, gone: false, assumed: false };
+  return { deleted: false, gone: false, assumed: true }; // v1 rule: 400 "published" or no clean cancel -> it went out
+}
+async function zernioCancelPost(env, H, pid) {
+  if (v2on(env, "ZERNIO_V2_DELETE")) {
+    let r, d;
+    try {
+      r = await fetch(`${ZERNIO_V2}/posts/${pid}`, { method: "DELETE", headers: H, signal: T(10000) });
+      d = await r.json().catch(() => ({}));
+    } catch (e) {
+      await log(env, "zernio_v2_shape_mismatch", { call: "deletePost", err: String(e).slice(0, 200) });
+      return zernioDeleteV1(env, H, pid);
+    }
+    if (r.status === 204) return { deleted: true, gone: false, assumed: false }; // confirmed delete, no body
+    if (r.status === 200 && d?.deleted === true) return { deleted: true, gone: false, assumed: false };
+    if (r.status === 404 && d?.error?.code === "post_not_found") return { deleted: true, gone: true, assumed: false }; // already gone
+    if (r.status >= 500 || typeof d?.deleted !== "boolean") {
+      await log(env, "zernio_v2_shape_mismatch", { call: "deletePost", status: r.status, body: JSON.stringify(d).slice(0, 200) });
+      return zernioDeleteV1(env, H, pid);
+    }
+    return { deleted: false, gone: false, assumed: true }; // e.g. 400 already published -> it went out
+  }
+  return zernioDeleteV1(env, H, pid);
+}
+
+// G6 (v2): listAccounts with cursor pagination. Returns the account array,
+// or null when the v2 shape/5xx must fall back to the v1 list.
+async function zernioListAccountsV2(env, H) {
+  const out = [];
+  let cursor = null;
+  for (let page = 0; page < 10; page++) {
+    const r = await fetch(ZERNIO_V2 + "/accounts" + (cursor ? "?cursor=" + encodeURIComponent(cursor) : ""), { signal: T(10000), headers: H });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok || !Array.isArray(d?.data)) return null;
+    out.push(...d.data);
+    const pg = d.pagination || {};
+    if (!pg.hasMore || !pg.nextCursor) break;
+    cursor = pg.nextCursor;
+  }
+  return out;
+}
+// G6: /ptest account list behind its per-call flag; output shape UNCHANGED
+// ({http, n, fb:[{id, active, st}]}). v2: `id` (was `_id`); `active` from
+// `status === "connected"` (the v2 list has no `isActive`); `st` from
+// `platformStatus`. Any v2 failure -> the retained v1 list.
+async function zernioAccountsForPtest(env) {
+  const H = { authorization: "Bearer " + (env.ZERNIO_KEY || "").trim(), "user-agent": "kahwa-bulletin-gw" };
+  if (v2on(env, "ZERNIO_V2_ACCOUNTS")) {
+    try {
+      const accs = await zernioListAccountsV2(env, H);
+      if (accs) return { http: 200, n: accs.length, fb: accs.filter((a) => a.platform === "facebook").map((a) => ({ id: a.id, active: a.status === "connected", st: a.platformStatus })) };
+    } catch (e) { /* fall through to the v1 list below */ }
+    await log(env, "zernio_v2_shape_mismatch", { call: "listAccounts" });
+  }
+  const r = await fetch(ZERNIO_V1 + "/accounts", { signal: T(10000), headers: H });
+  const j = await r.json().catch(() => ({}));
+  return { http: r.status, n: (j.accounts || []).length, fb: (j.accounts || []).filter((a) => a.platform === "facebook").map((a) => ({ id: a._id, active: a.isActive, st: a.platformStatus })) };
+}
+
+// G4 (v2): job poll — GET /v2/jobs/{jobId} at 5 s, 14-poll budget (design §3.3).
+// Returns {terminal:"succeeded"|"failed"|"partial"|"published"|"cancelled"|
+// "running"|"job404", job, st, err}. A v2 5xx/shape-mismatch on one read logs
+// and falls back to the retained v1 GET of the post for that read; a 404 job
+// is returned for the caller to reconcile via zernioFind.
+async function zernioPollJobV2(env, H, jobId, pid) {
+  const useV2 = v2on(env, "ZERNIO_V2_POLL");
+  let st = null, err = null;
+  for (let i = 0; i < 14; i++) {
+    await sleep(5000);
+    if (!useV2) {
+      const v1 = await zernioGetPostV1(env, H, pid);
+      if (v1.st) { st = v1.st; err = v1.err; if (["published", "failed", "cancelled"].includes(st)) return { terminal: st, st, err }; }
+      continue;
+    }
+    let r, d;
+    try {
+      r = await fetch(`${ZERNIO_V2}/jobs/${jobId}`, { headers: H, signal: T(10000) });
+      d = await r.json().catch(() => ({}));
+    } catch (e) {
+      await log(env, "zernio_v2_shape_mismatch", { call: "getJob", err: String(e).slice(0, 200) });
+      const v1 = await zernioGetPostV1(env, H, pid);
+      if (v1.st) { st = v1.st; err = v1.err; if (["published", "failed", "cancelled"].includes(st)) return { terminal: st, st, err }; }
+      continue;
+    }
+    if (r.ok && typeof d?.status === "string") {
+      if (d.status === "succeeded" || d.status === "failed" || d.status === "partial") return { terminal: d.status, job: d, st, err };
+      if (d.status !== "queued" && d.status !== "running") await log(env, "zernio_v2_shape_mismatch", { call: "getJob", status: d.status });
+      continue; // queued/running: keep polling
+    }
+    if (r.status === 404) return { terminal: "job404", st, err };
+    await log(env, "zernio_v2_shape_mismatch", { call: "getJob", status: r.status, body: JSON.stringify(d).slice(0, 200) });
+    const v1 = await zernioGetPostV1(env, H, pid);
+    if (v1.st) { st = v1.st; err = v1.err; if (["published", "failed", "cancelled"].includes(st)) return { terminal: st, st, err }; }
+  }
+  return { terminal: "running", st, err };
+}
+
+// G2 (v2): POST /v2/posts with `platformOptions` (not `platformSpecificData`),
+// `publishNow: true`, no conflicting fields, one random-UUID Idempotency-Key
+// per logical request reused across that request's retries (design §4).
+// `ok` is the chain decision (stop vs fall through to the next leg);
+// `confirmed` drives the gw:zok/gw:zerr log and is true ONLY on job
+// `succeeded` + legs `published` (or a sync all-published read) — never on a
+// 202, a running job, a partial, a delete, or a 201-on-publishNow
+// (draft-trap, design §3.5). Returns {ok, why, pid}, or {fellBack:true} when
+// the v2 create provably never landed and the retained v1 create must run
+// instead (design §1.3 + §3.4 reconcile-first; after a 2xx the post exists
+// and is never re-posted).
+async function zernioPostV2(env, text, image, video, fbType) {
+  const day = "zday:" + today(), n = parseInt((await G(env).get(day)) || "0");
+  if (!env.ZERNIO_KEY || env.ZERNIO_ON === "false") return { ok: false, why: "no key", pid: null };
+  if (await G(env).get("zskip")) return { ok: false, why: "zskip", pid: null };
+  if (n >= 95) return { ok: false, why: "daily cap", pid: null };
+  const media = video || image;
+  const ent = { platform: "facebook", accountId: env.ZERNIO_ACCOUNT || ZERNIO_ACCOUNT_FALLBACK };
+  if (fbType === "story" || fbType === "reel") ent.platformOptions = { contentType: fbType };
+  const body = { content: text, platforms: [ent], publishNow: true };
+  if (media) body.mediaItems = [{ type: video ? "video" : "image", url: media }];
+  const H = { "content-type": "application/json", authorization: "Bearer " + env.ZERNIO_KEY.trim(), "user-agent": "kahwa-bulletin-gw" };
+  const idem = crypto.randomUUID();
+  const finish = async (ok, confirmed, why, pid) => {
+    await G(env).put(day, String(n + 1), { expirationTtl: 172800 });
+    await log(env, confirmed ? "gw:zok" : "gw:zerr", { why, pid, type: fbType });
+    return { ok, why, pid };
+  };
+  const reconcile = async (why) => {
+    const f = await zernioFind(env, H, text, why);
+    if (f.ok) return finish(true, f.published === true, "reconciled: " + f.why, f.pid || null);
+    return finish(false, false, why + " | reconciled not found", null);
+  };
+  let resp = false, sent = false;
+  try {
+    let r, d;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      r = await fetch(ZERNIO_V2 + "/posts", { method: "POST", signal: T(45000), headers: { ...H, "Idempotency-Key": idem }, body: JSON.stringify(body) });
+      resp = true; sent = true;
+      d = await r.json().catch(() => ({}));
+      if (r.status === 429 && attempt === 0 && !r.headers.get("retry-after")) { await sleep(5000); continue; } // no header: fixed 5 s, retry once, SAME key (design §3.2)
+      if (r.status === 409 && d?.error?.code === "idempotency_conflict" && attempt === 0) { await sleep(retryWaitMs(r)); continue; } // same key in flight: wait, retry SAME key
+      break;
+    }
+    const code = d?.error?.code || null;
+    let pid = (d && typeof d.id === "string") ? d.id : null;
+    if (!pid && d?.post && typeof d.post._id === "string") { // v1-shaped body on the v2 endpoint: unexpected, but the id is usable
+      await log(env, "zernio_v2_shape_mismatch", { call: "createPost", note: "v1-shaped body on v2 endpoint" });
+      pid = d.post._id;
+    }
+    const leg = zernioFbLeg(d);
+    const st = leg.status || null, err = leg.error?.message || null;
+    if (r.status === 402 && code === "workspace_billing_required") {
+      return finish(false, false, "402 workspace_billing_required (free workspace blocks v2 writes; writes stay on v1)", pid);
+    }
+    if (r.status === 409 && code === "duplicate_content") {
+      const exId = d?.error?.details?.existingPostId || d?.details?.existingPostId || null;
+      if (!exId) return reconcile("409 dup (no existingPostId)");
+      pid = exId;
+      const read = await zernioReadPost(env, H, exId);
+      if (read.notFound) return finish(false, false, "409 dup gone (404 post_not_found)", exId);
+      if (read.st === "published") return finish(true, true, "409 dup published", exId);
+      if (read.st === "failed" || read.st === "cancelled") return finish(false, false, "409 dup " + read.st, exId);
+      if (read.st) return finish(true, false, "409 dup " + read.st + " (exists, assumed — not counted as zok)", exId);
+      return finish(true, false, "409 dup (read unreadable, assumed — not counted as zok)", exId);
+    }
+    if (r.status === 409 && code === "idempotency_conflict") {
+      return reconcile("409 idempotency_conflict (still in flight after same-key retry)");
+    }
+    if (r.status === 429) {
+      const ra = Math.max(60, Math.min(3600, parseInt(r.headers.get("retry-after") || "300") || 300));
+      await G(env).put("zskip", "429", { expirationTtl: ra });
+      return finish(false, false, "429", pid);
+    }
+    if (r.status === 400 && code === "unknown_field") {
+      return finish(false, false, "400 unknown_field (caller bug, no fall-through): " + String(d?.error?.message || "").slice(0, 200), pid);
+    }
+    if (r.status === 400 && code === "missing_required_field") {
+      return finish(false, false, "400 missing_required_field (caller bug, no fall-through): " + String(d?.error?.message || "").slice(0, 200), pid);
+    }
+    if (r.status >= 500) return reconcile(r.status + " ambiguous");
+    if (r.status === 202) {
+      const jobId = zernioJobIdFrom(r, d);
+      if (!jobId) {
+        const f = await zernioFind(env, H, text, "202 accepted, job id unreadable");
+        if (f.ok) return finish(true, f.published === true, "202 accepted, job unreadable; find: " + f.why, f.pid || pid);
+        return finish(true, false, "202 accepted, job id unreadable — assumed publishing (no re-post, not counted as zok)", pid);
+      }
+      const poll = await zernioPollJobV2(env, H, jobId, pid);
+      if (poll.terminal === "succeeded") {
+        const postId = (poll.job?.result?.postId) || pid;
+        const read = await zernioReadPost(env, H, postId);
+        if (read.notFound) return finish(false, false, "job succeeded but post gone (404 post_not_found)", postId);
+        if (read.st === "published") return finish(true, true, "job succeeded, leg published", postId);
+        if (read.st === "failed" || read.st === "cancelled") return finish(false, false, "job succeeded but leg " + read.st + (read.err ? " " + read.err.slice(0, 200) : ""), postId);
+        return finish(false, false, "job succeeded but leg " + (read.st || "unreadable") + " (not published)", postId);
+      }
+      if (poll.terminal === "published") return finish(true, true, "poll read published", pid);
+      if (poll.terminal === "failed" || poll.terminal === "partial" || poll.terminal === "cancelled") {
+        const msgs = (poll.job?.errors || []).map((e) => e.message).filter(Boolean);
+        const detail = msgs.length ? ": " + msgs.join("; ").slice(0, 200) : (poll.err ? " " + String(poll.err).slice(0, 200) : "");
+        return finish(false, false, "job " + poll.terminal + detail, pid);
+      }
+      if (poll.terminal === "job404") return reconcile("job gone (404)");
+      // Still running at budget exhaustion (design §3.4): DELETE, then RE-READ.
+      const cancel = await zernioCancelPost(env, H, pid);
+      const read = await zernioReadPost(env, H, pid);
+      if (read.notFound) return finish(false, false, "poll budget exhausted; delete confirmed (post gone)", pid);
+      if (read.st === "cancelled" || read.st === "failed") return finish(false, false, "poll budget exhausted; delete confirmed (" + read.st + ")", pid);
+      if (read.st === "published") return finish(true, true, "poll budget exhausted; post published anyway", pid);
+      await log(env, "zernio_race_accepted", { pid, st: read.st || "unknown", delete: cancel.deleted ? "ok" : "unconfirmed" });
+      return finish(true, false, "poll budget exhausted; still " + (read.st || "publishing") + " after delete — race accepted, no next leg (not counted as zok)", pid);
+    }
+    if (r.status === 201) {
+      // Draft-trap (design §3.2/§5): a 201 on a publishNow body means
+      // publishNow was dropped — the post was saved, not published. Fail
+      // loudly, do not count zok, never silently leave a draft.
+      return finish(false, false, "expected 202 for publishNow, got 201 (draft-trap)", pid);
+    }
+    if ((r.status === 200 || r.status === 207) && pid) {
+      // Sync publish (rare; 207 unconfirmed — the leg-status read decides).
+      if (st === "published") return finish(true, true, r.status + " sync published", pid);
+      if (st === "failed" || st === "cancelled") return finish(false, false, r.status + " leg " + st + (err ? " " + err.slice(0, 200) : ""), pid);
+      return finish(false, false, r.status + " leg " + (st || "unreadable") + " (partial = failure)", pid);
+    }
+    if ([200, 201, 207].includes(r.status) && !pid) {
+      // 2xx without a usable bare-Post id: the create LANDED — never re-post.
+      await log(env, "zernio_v2_shape_mismatch", { call: "createPost", status: r.status, body: JSON.stringify(d).slice(0, 200) });
+      return reconcile(r.status + " ambiguous (no bare-Post id)");
+    }
+    return finish(false, false, r.status + " " + JSON.stringify(d).slice(0, 250), pid);
+  } catch (e) {
+    const why = String(e).slice(0, 300);
+    if (!sent) {
+      // Nothing was (provably) sent: reconcile, then fall back to the
+      // retained v1 create only when the reconcile proves nothing landed.
+      const f = await zernioFind(env, H, text, why);
+      if (f.ok) return finish(true, f.published === true, "reconciled: " + f.why, f.pid || null);
+      await log(env, "zernio_v2_shape_mismatch", { call: "createPost", err: why.slice(0, 200) });
+      return { fellBack: true };
+    }
+    return reconcile(why + " (reconcile after send)");
+  }
 }
 
 // ---------------------------------------------------------------- quota / story gate (goalbot)
@@ -186,12 +560,18 @@ async function bufferPost(env, text, image, video, fbType) {
 }
 
 async function zernioPost(env, text, image, video, fbType) {
+  if (v2on(env, "ZERNIO_V2_POST")) {
+    const r2 = await zernioPostV2(env, text, image, video, fbType);
+    if (!r2.fellBack) return r2;
+    // v2 create provably never landed + reconcile found nothing -> fall
+    // through to the retained v1 create below (design §1.3 + §3.4).
+  }
   if (!env.ZERNIO_KEY || env.ZERNIO_ON === "false") return { ok: false, why: "no key" };
   if (await G(env).get("zskip")) return { ok: false, why: "zskip" };
   const day = "zday:" + today(), n = parseInt((await G(env).get(day)) || "0"); // wk-bulletin-gw-F03: Algiers day (today()), not UTC
   if (n >= 95) return { ok: false, why: "daily cap" };
   const media = video || image;
-  const ent = { platform: "facebook", accountId: env.ZERNIO_ACCOUNT || "6adfe7ed36dd6c3b8548414a" };
+  const ent = { platform: "facebook", accountId: env.ZERNIO_ACCOUNT || ZERNIO_ACCOUNT_FALLBACK };
   if (fbType === "story" || fbType === "reel") ent.platformSpecificData = { contentType: fbType };
   const body = { content: text, platforms: [ent], publishNow: true };
   if (media) body.mediaItems = [{ type: video ? "video" : "image", url: media }];
@@ -739,7 +1119,7 @@ export default {
     if (p === "/ptest") { // read-only publisher probes (nothing posted)
       const o = {};
       try { const r = await fetch("https://api.buffer.com", { method: "POST", signal: T(10000), headers: { "content-type": "application/json", authorization: "Bearer " + (env.BUFFER_KEY || "").trim() }, body: JSON.stringify({ query: `query { channel(input:{id:"${BUFFER_CHANNEL_FALLBACK}"}) { id isDisconnected isLocked } }` }) }); o.buffer = { http: r.status, body: (await r.text()).slice(0, 200) }; } catch (e) { o.buffer = String(e); }
-      try { const r = await fetch("https://zernio.com/api/v1/accounts", { signal: T(10000), headers: { authorization: "Bearer " + (env.ZERNIO_KEY || "").trim(), "user-agent": "kahwa-bulletin-gw" } }); const j = await r.json().catch(() => ({})); o.zernio = { http: r.status, n: (j.accounts || []).length, fb: (j.accounts || []).filter((a) => a.platform === "facebook").map((a) => ({ id: a._id, active: a.isActive, st: a.platformStatus })) }; } catch (e) { o.zernio = String(e); }
+      try { o.zernio = await zernioAccountsForPtest(env); } catch (e) { o.zernio = String(e); }
       try { const r = await fetch(`https://api.woopsocial.com/v1/social-accounts?projectId=${env.WOOP_PROJECT || WOOP_PROJECT_FALLBACK}`, { signal: T(10000), headers: { authorization: "Bearer " + (env.WOOP_KEY || "").trim(), "user-agent": "kahwa-bulletin-gw" } }); o.woop = { http: r.status, body: (await r.text()).slice(0, 160) }; } catch (e) { o.woop = String(e); }
       try { o.quota = await goal(env, "/quota"); } catch (e) { o.quota = String(e); }
       o.gs = { bskip: await G(env).get("bskip"), zskip: await G(env).get("zskip") };
