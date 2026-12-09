@@ -782,6 +782,32 @@ const REGISTRY_RETRY_MS = 250; // one bounded retry on read failure only
 const REGISTRY_BAD_ROWS_MAX = 5; // >5 malformed rows -> whole value corrupt
 const REGISTRY_BAD_ROWS_FRAC = 0.2; // >20% malformed rows -> whole value corrupt
 const postedMatchesQuarantineKey = (page) => postedMatchesKey(page) + ":quarantine";
+// Q-045 (W4-N1, 2026-12-09): deferred re-record queue for skipped
+// registry saves. A posted match whose registry write was skipped
+// (unavailable/corrupt, or a save refused after the caller's read)
+// is parked in KAHWA_STATE under one pending key per page and
+// drained on the next slot run / sweep pass / successful save, through
+// the same never-clobber savePostedMatches path. No new namespace,
+// binding, cron, Worker or var (the worker is at the 64-var cap).
+// Value shape (versioned): { v: 1, page, entries: [{ m, ts, src,
+// attempts, firstSkipTs, lastReason }], corruptObs, updatedTs }.
+// ts is the ORIGINAL post timestamp, never the drain time: the
+// dedupe window is measured from when the post actually happened.
+// corruptObs counts consecutive drain passes that found the REGISTRY
+// corrupt (corruption is a property of the registry, not of an entry).
+const MAX_PENDING_ENTRIES = 200; // per page; oldest-first eviction + loud log
+const MAX_DRAIN_ATTEMPTS = 5; // per entry, on `unavailable` only; then loud drop
+const CORRUPT_STUCK_AFTER_S = 24 * 3600; // recurring stuck_corrupt signal after this
+const PENDING_TTL_MARGIN_S = 7 * 24 * 3600; // key-level margin over the entry window
+const pendingMatchesKey = (page) => `postedMatches:pending:${page}`;
+const pendingMatchesCorruptKey = (page, ts) => `${pendingMatchesKey(page)}:corrupt:${ts}`;
+// Reentrancy guard: the savePostedMatches hook (§6.5) calls the
+// drainer, and the drainer calls savePostedMatches. Without this,
+// a drain would re-enter itself through the hook (the pending key
+// still holds the entries being drained until the conditional
+// delete). Single-threaded per isolate: check-and-set before the
+// first await is atomic.
+const pendingDrainInFlight = new Set();
 // Last-known-good: the last successfully read registry per page, in
 // memory with its read time. A later empty/shrunken read against a
 // young LKG is a stale KV read, not a real empty registry
@@ -808,6 +834,7 @@ function resetPostedMatchesRegistryState() {
   postedMatchesLKG.clear();
   postedMatchesQuarantined.clear();
   postedMatchesSuspectHeld.clear();
+  pendingDrainInFlight.clear();
 }
 function lkgYoungEntries(page, nowMs) {
   const lkg = postedMatchesLKG.get(page);
@@ -916,13 +943,305 @@ async function savePostedMatches(env, page, arr) {
   const reg = await loadPostedMatches(env, page, "post");
   if (reg.state === "unavailable" || reg.state === "corrupt") {
     log("registry:write_skipped", { page, site: "post", reason: reg.meta.reason, key: postedMatchesKey(page), entries: "unknown", lkg: reg.meta.lkg || false });
-    return;
+    // Q-045: the refusal is a status now, not silence — the caller
+    // enqueues the just-posted key(s) into the pending queue on a
+    // non-ok return (the guard log above is the refusal, not the
+    // loss; the caller's enqueue event marks the park).
+    return { state: "refused", reason: reg.meta.reason };
   }
   const valid = (e) => e && typeof e.m === "string" && typeof e.ts === "number" && e.ts > cutoff;
   const merged = new Map();
   for (const e of [...reg.entries, ...(Array.isArray(arr) ? arr : [])]) if (valid(e)) { const p = merged.get(e.m); if (!p || e.ts > p.ts) merged.set(e.m, e); }
   const pruned = [...merged.values()];
-  await env.KAHWA_STATE.put(postedMatchesKey(page), JSON.stringify(pruned), { expirationTtl: KV_TTL_MATCH_S }).catch((e) => log("posted_matches_write_fail", { page, reason: String(e?.name || e).slice(0, 80) }));
+  // Q-045: the put failure is a status too — the drainer must be
+  // able to tell "nothing was written" from "written" (a refused
+  // drain leaves the pending key untouched, attempts +1).
+  let putErr = null;
+  await env.KAHWA_STATE.put(postedMatchesKey(page), JSON.stringify(pruned), { expirationTtl: KV_TTL_MATCH_S }).catch((e) => { putErr = e; log("posted_matches_write_fail", { page, reason: String(e?.name || e).slice(0, 80) }); });
+  if (putErr) return { state: "write_failed", reason: String(putErr?.name || putErr).slice(0, 80) };
+  // Q-045 §6.5 (catch-all drain trigger): after a successful write,
+  // drain the pending queue once, best-effort, inside try/catch.
+  // This also serves the §6.2 burst and §6.3 single-post free rides
+  // (both call this function on `ok`). The drainer's reentrancy
+  // guard makes the drain-through-save cycle terminate: a drain
+  // in progress returns `already_running` from the hook. The re-read
+  // refusal above is untouched — it stays the last line of defence.
+  try { await drainPendingMatches(env, page, "save-hook"); } catch { /* log only, never fail the save */ }
+  return { state: "ok" };
+}
+
+// ------------------------------------------------------------------
+// Q-045 (W4-N1): the deferred re-record queue (see the constants
+// above). All queue functions are fail-open toward the publish path:
+// no queue failure can change a slot or burst verdict — the post
+// already happened, and failing the slot then would make the sweep
+// re-post it, which is worse.
+// ------------------------------------------------------------------
+
+// Key TTL for a pending write: remaining lifetime from the YOUNGEST
+// entry's ts + the 7 d margin (Q-045 §2.3 / V18). The key TTL is
+// storage lifetime only; the dedupe window is enforced by
+// entry-level pruning on every read, so the margin can never extend
+// blocking past KV_TTL_MATCH_S.
+function pendingTtlFor(entries, nowMs) {
+  let youngest = 0;
+  for (const e of entries) if (e && typeof e.ts === "number" && e.ts > youngest) youngest = e.ts;
+  const remainingS = Math.max(0, Math.ceil((youngest + KV_TTL_MATCH_S * 1000 - nowMs) / 1000));
+  return Math.max(60, remainingS + PENDING_TTL_MARGIN_S);
+}
+
+// Entry-level pruning at KV_TTL_MATCH_S (Q-045 §2.3). Malformed rows
+// (no string `m` / numeric `ts`) count as pruned: a single bad row
+// must not nuke the other queued keys, and a malformed row can never
+// drain into the registry (it has no valid key). Design gap filled:
+// the design specifies whole-value corruption only; row-level
+// handling follows the registry loader's filter-then-count shape.
+function prunePendingEntries(entries, nowMs) {
+  const cutoff = nowMs - KV_TTL_MATCH_S * 1000;
+  const kept = [];
+  let pruned = 0;
+  for (const e of entries || []) {
+    if (e && typeof e.m === "string" && typeof e.ts === "number" && e.ts > cutoff) kept.push(e);
+    else pruned++;
+  }
+  return { kept, pruned };
+}
+
+// Read the pending queue for a page. Never throws: a read failure is
+// `unavailable` (after one ~250 ms retry, mirroring the registry
+// loader), a missing key is `empty`, an unparseable / wrong-shape
+// value is `corrupt` (the raw bytes ride along for quarantine).
+// Every read prunes expired entries (Q-045 §2.3) and logs the count.
+async function loadPendingMatches(env, page) {
+  const key = pendingMatchesKey(page);
+  const base = { page, key };
+  let raw = null;
+  let readErr = null;
+  try { raw = await env.KAHWA_STATE.get(key); } catch (e) { readErr = e; }
+  if (readErr) {
+    await new Promise((r) => setTimeout(r, REGISTRY_RETRY_MS));
+    try { raw = await env.KAHWA_STATE.get(key); readErr = null; } catch (e) { readErr = e; }
+  }
+  if (readErr) return { state: "unavailable", entries: [], corruptObs: 0, updatedTs: null, raw: null, meta: { reason: "kv_err", key } };
+  if (raw === null || raw === undefined) return { state: "empty", entries: [], corruptObs: 0, updatedTs: null, raw: null, meta: { reason: null, key } };
+  let parsed;
+  try { parsed = JSON.parse(raw); } catch {
+    return { state: "corrupt", entries: [], corruptObs: 0, updatedTs: null, raw, meta: { reason: "corrupt_json", key, byteLen: String(raw).length } };
+  }
+  if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.entries)) {
+    return { state: "corrupt", entries: [], corruptObs: 0, updatedTs: null, raw, meta: { reason: "corrupt_shape", key, byteLen: String(raw).length } };
+  }
+  const nowMs = Date.now();
+  const { kept, pruned } = prunePendingEntries(parsed.entries, nowMs);
+  if (pruned > 0) log("registry:pending:pruned", { ...base, count: pruned });
+  return { state: "ok", entries: kept, corruptObs: typeof parsed.corruptObs === "number" ? parsed.corruptObs : 0, updatedTs: typeof parsed.updatedTs === "number" ? parsed.updatedTs : null, raw, meta: { reason: null, key } };
+}
+
+// Write the pending queue (internal writer; throws on a put failure
+// so callers can retry / log per the design's stage table). Entries
+// must already be pruned; an empty entry list is the caller's cue to
+// delete the key instead.
+async function savePendingMatches(env, page, value) {
+  const nowMs = Date.now();
+  const body = { v: 1, page, entries: value.entries, corruptObs: value.corruptObs || 0, updatedTs: nowMs };
+  await env.KAHWA_STATE.put(pendingMatchesKey(page), JSON.stringify(body), { expirationTtl: pendingTtlFor(value.entries, nowMs) });
+}
+
+// Q-045 §3.3 — enqueue keys skipped by a failed registry save.
+// keys: [{ m, ts }]. src: "post" | "burst". Returns { ok,
+// pendingCount }. Never throws into the publish path; a terminal
+// failure is logged at the highest severity (both KV writes failed
+// in the same slot — a total KV write outage — and no in-worker
+// design can record anything at that moment).
+async function enqueuePendingMatches(env, page, keys, src, reason) {
+  const nowMs = Date.now();
+  const base = { page, site: src };
+  const matchKeys = keys.map((k) => k.m);
+  let pend;
+  try { pend = await loadPendingMatches(env, page); } catch { pend = { state: "unavailable", meta: { reason: "kv_err" } }; }
+  if (pend.state === "unavailable") {
+    // Do NOT blind-put over an unreadable queue (that could wipe
+    // other pending entries). This loses only the new key, loudly.
+    log("registry:pending:enqueue_failed", { ...base, stage: "read", matchKey: matchKeys.length === 1 ? matchKeys[0] : matchKeys, count: matchKeys.length, reason: pend.meta?.reason || "kv_err" });
+    return { ok: false, pendingCount: 0 };
+  }
+  let entries = [];
+  let corruptObs = 0;
+  if (pend.state === "corrupt") {
+    // Quarantine-and-replace: copy the raw bytes aside, then write
+    // a fresh value holding only the new entries. If the quarantine
+    // put itself fails, the last-resort drop (Fable's event name).
+    const qKey = pendingMatchesCorruptKey(page, nowMs);
+    try {
+      await env.KAHWA_STATE.put(qKey, String(pend.raw), { expirationTtl: KV_TTL_MATCH_S });
+    } catch {
+      log("registry:pending:lost_candidate", { ...base, matchKey: matchKeys.length === 1 ? matchKeys[0] : matchKeys, count: matchKeys.length, reason: "pending_corrupt" });
+      return { ok: false, pendingCount: 0 };
+    }
+    log("registry:pending:corrupt", { ...base, stage: "read", rawLen: String(pend.raw).length, quarantineKey: qKey });
+    log("registry:pending:quarantined", { ...base, quarantineKey: qKey });
+  } else {
+    entries = pend.entries;
+    corruptObs = pend.corruptObs || 0;
+  }
+  // Union-merge: an already-queued key keeps its ORIGINAL ts (the
+  // dedupe window is measured from the first post) and its attempts.
+  const byM = new Map(entries.map((e) => [e.m, e]));
+  for (const k of keys) {
+    if (!byM.has(k.m)) byM.set(k.m, { m: k.m, ts: k.ts, src, attempts: 0, firstSkipTs: nowMs, lastReason: reason || null });
+  }
+  let merged = [...byM.values()].sort((a, b) => a.ts - b.ts);
+  let dropped = [];
+  if (merged.length > MAX_PENDING_ENTRIES) {
+    dropped = merged.slice(0, merged.length - MAX_PENDING_ENTRIES);
+    merged = merged.slice(merged.length - MAX_PENDING_ENTRIES);
+    log("registry:pending:overflow_drop", { ...base, droppedCount: dropped.length, droppedMatchKeys: dropped.map((e) => e.m) });
+  }
+  try {
+    await savePendingMatches(env, page, { entries: merged, corruptObs });
+  } catch {
+    try {
+      await savePendingMatches(env, page, { entries: merged, corruptObs });
+    } catch (e2) {
+      log("registry:pending:enqueue_failed", { ...base, stage: "write", matchKey: matchKeys.length === 1 ? matchKeys[0] : matchKeys, count: matchKeys.length, reason: String(e2?.name || e2).slice(0, 80) });
+      return { ok: false, pendingCount: 0 };
+    }
+  }
+  log("registry:pending:enqueued", { ...base, matchKey: matchKeys.length === 1 ? matchKeys[0] : matchKeys, count: matchKeys.length, reason: reason || null, pendingCount: merged.length });
+  log("registry:pending:written", { ...base, matchKey: matchKeys, queued: matchKeys.length, overflow: dropped.length > 0, pendingCount: merged.length });
+  return { ok: true, pendingCount: merged.length };
+}
+
+// Fail-open read of the pending queue for the pick and write paths:
+// live {m, ts} entries, [] when the queue is empty or unreadable
+// (the caller proceeds on the registry alone; the pending store is
+// a dedupe hint, never a gate — Q-045 §7).
+async function readPendingEntries(env, page) {
+  let pend;
+  try { pend = await loadPendingMatches(env, page); } catch { pend = { state: "unavailable", meta: { reason: "kv_err" } }; }
+  if (pend.state === "ok") return pend.entries;
+  if (pend.state === "empty") return [];
+  log("registry:pending:read_failed", { page, reason: pend.state === "corrupt" ? (pend.meta?.reason || "corrupt") : (pend.meta?.reason || "kv_err") });
+  return [];
+}
+
+async function pendingMatchKeysForPick(env, page) {
+  return new Set((await readPendingEntries(env, page)).map((e) => e.m));
+}
+
+// Q-045 §5.1 — drain one pending pass for a page. Returns a status
+// object; never throws into the caller (callers still wrap in
+// try/catch — belt and braces, the publish path must never fail on
+// a queue error). The set-union on `m` is sufficient for
+// idempotency (§5.3): a crash between the registry put and the
+// pending delete re-drains an already-merged set as a no-op.
+async function drainPendingMatches(env, page, via) {
+  if (pendingDrainInFlight.has(page)) return { state: "already_running" };
+  pendingDrainInFlight.add(page);
+  try {
+    return await drainPendingMatchesInner(env, page, via);
+  } finally {
+    pendingDrainInFlight.delete(page);
+  }
+}
+
+async function drainPendingMatchesInner(env, page, via) {
+  const nowMs = Date.now();
+  const base = { page, via };
+  const pend = await loadPendingMatches(env, page);
+  if (pend.state === "unavailable") {
+    log("registry:pending:drain_read_err", { ...base, reason: pend.meta?.reason || "kv_err" });
+    return { state: "deferred", reason: "pending_read_err" };
+  }
+  if (pend.state === "corrupt") {
+    // The pending value itself is unreadable: retain it untouched
+    // (never lose queued keys to a bad parse). The enqueue path
+    // owns quarantine-and-replace and repairs it on the next skip.
+    log("registry:pending:corrupt", { ...base, stage: "drain", rawLen: String(pend.raw).length });
+    return { state: "blocked", reason: "pending_corrupt" };
+  }
+  if (pend.state === "empty" || pend.entries.length === 0) {
+    if (pend.state === "ok") {
+      // Pruning emptied it (loadPendingMatches logged the prune):
+      // drop the key so it stops costing a read every pass.
+      try { await env.KAHWA_STATE.delete(pendingMatchesKey(page)); } catch { /* best effort */ }
+      log("registry:pending:drained_empty", { ...base });
+      return { state: "drained_empty" };
+    }
+    return { state: "empty" };
+  }
+  const entries = pend.entries;
+  if (via === "sweep") {
+    const oldestAgeS = Math.floor((nowMs - Math.min(...entries.map((e) => e.ts))) / 1000);
+    log("registry:pending:depth", { ...base, count: entries.length, oldestAgeS, maxAttempts: Math.max(...entries.map((e) => e.attempts || 0)) });
+  }
+  const reg = await loadPostedMatches(env, page, "post");
+  if (reg.state === "ok" || reg.state === "empty") {
+    const have = new Set(reg.entries.map((e) => e.m));
+    const toAdd = entries.filter((e) => !have.has(e.m));
+    let saveState = { state: "ok" };
+    if (toAdd.length > 0) {
+      // One savePostedMatches call (its own re-read-and-merge;
+      // never a blind put). Drained entries carry their ORIGINAL
+      // post ts, so a re-drain merges as a no-op (§5.2).
+      saveState = await savePostedMatches(env, page, [...reg.entries, ...toAdd.map((e) => ({ m: e.m, ts: e.ts }))]);
+    }
+    if (saveState.state !== "ok") {
+      // The save's own re-read refused between our read and its
+      // write: no put happened. Leave pending unchanged, attempts +1.
+      const bumped = entries.map((e) => ({ ...e, attempts: (e.attempts || 0) + 1, lastReason: saveState.reason || reg.meta?.reason || null }));
+      try { await savePendingMatches(env, page, { entries: bumped, corruptObs: pend.corruptObs || 0 }); } catch { /* best effort; next pass retries */ }
+      log("registry:pending:drain_deferred", { ...base, count: entries.length, attempts: Math.max(...bumped.map((e) => e.attempts)), reason: saveState.state === "refused" ? "save_refused" : "save_write_failed" });
+      return { state: "deferred", reason: saveState.state };
+    }
+    // Conditional delete (§5.4): re-read, write back the remainder
+    // (entries enqueued between our read and this delete survive),
+    // delete only when the remainder is empty.
+    const drainedSet = new Set(entries.map((e) => e.m));
+    let now2;
+    try { now2 = await loadPendingMatches(env, page); } catch { now2 = { state: "unavailable" }; }
+    if (now2.state === "unavailable" || now2.state === "corrupt") {
+      log("registry:pending:delete_deferred", { ...base });
+      return { state: "drained", merged: toAdd.length, cleared: false };
+    }
+    const remainder = (now2.entries || []).filter((e) => !drainedSet.has(e.m));
+    try {
+      if (remainder.length === 0) await env.KAHWA_STATE.delete(pendingMatchesKey(page));
+      else await savePendingMatches(env, page, { entries: remainder, corruptObs: now2.corruptObs || 0 });
+    } catch {
+      log("registry:pending:delete_deferred", { ...base });
+      return { state: "drained", merged: toAdd.length, cleared: false };
+    }
+    log("registry:pending:drained", { ...base, merged: toAdd.length, cleared: remainder.length === 0 });
+    return { state: "drained", merged: toAdd.length, cleared: remainder.length === 0 };
+  }
+  if (reg.state === "unavailable") {
+    const bumped = entries.map((e) => ({ ...e, attempts: (e.attempts || 0) + 1, lastReason: reg.meta.reason || null }));
+    const dropped = bumped.filter((e) => e.attempts >= MAX_DRAIN_ATTEMPTS);
+    const kept = bumped.filter((e) => e.attempts < MAX_DRAIN_ATTEMPTS);
+    for (const e of dropped) {
+      log("registry:pending:dropped", { ...base, matchKey: e.m, firstSkipTs: e.firstSkipTs, attempts: e.attempts, lastReason: e.lastReason });
+    }
+    try {
+      if (kept.length === 0) await env.KAHWA_STATE.delete(pendingMatchesKey(page));
+      else await savePendingMatches(env, page, { entries: kept, corruptObs: pend.corruptObs || 0 });
+    } catch { /* best effort; next pass retries */ }
+    log("registry:pending:drain_deferred", { ...base, count: entries.length, attempts: Math.max(...bumped.map((e) => e.attempts)), reason: "unavailable", dropped: dropped.length });
+    return { state: "deferred", reason: "unavailable", dropped: dropped.length };
+  }
+  // reg.state === "corrupt": NEVER write. Leave pending entries
+  // completely unchanged, do NOT increment attempts. corruptObs++
+  // and escalate at 3; the recurring stuck_corrupt reminder fires
+  // on every drain pass once an entry is older than 24 h.
+  const corruptObs = (pend.corruptObs || 0) + 1;
+  try { await savePendingMatches(env, page, { entries, corruptObs }); } catch { /* best effort; the count increment is lost, the next pass re-counts */ }
+  log("registry:pending:blocked_corrupt", { ...base, count: entries.length, corruptObs });
+  if (corruptObs >= 3) log("registry:corrupt:escalate", { ...base, firstSkipTs: entries[0]?.firstSkipTs || null, count: entries.length });
+  for (const e of entries) {
+    const ageS = Math.floor((nowMs - (e.firstSkipTs || e.ts)) / 1000);
+    if (ageS > CORRUPT_STUCK_AFTER_S) log("registry:pending:stuck_corrupt", { ...base, matchKey: e.m, ageS });
+  }
+  return { state: "blocked_corrupt", corruptObs };
 }
 
 // ------------------------------------------------------------------
@@ -7763,6 +8082,14 @@ async function slotLadder(env, page, date, picked, seen, base, attempt, extraMat
   const matches = (reg.state === "ok" || reg.state === "empty") ? reg.entries : [];
   const matchKeySet = new Set(matches.map((e) => e.m));
   for (const k of extraMatches) matchKeySet.add(k);
+  // Q-045 §7: a pending (posted-but-unrecorded) key blocks a pick
+  // exactly like a registry entry. Read only when the registry
+  // itself read cleanly — if it is unreadable the pick is already
+  // operating degraded (registryUnknown refuses match-keyed drafts).
+  // Fail-open: a pending read failure proceeds on the registry alone.
+  if (reg.state === "ok" || reg.state === "empty") {
+    for (const k of await pendingMatchKeysForPick(env, page)) matchKeySet.add(k);
+  }
   const rejectedMatchKeys = new Set();
   const matchState = { matchKeySet, rejectedMatchKeys, registryUnknown, registryState };
   // Audit E6 (27 Nov 2026): the developing-story pool rides along —
@@ -12253,6 +12580,11 @@ async function pickFreshItem(env, page, date, extraSeen = new Set(), extraMatche
   const registryUnknown = reg.state === "unavailable" || reg.state === "corrupt";
   const postedMatchKeys = new Set((reg.state === "ok" || reg.state === "empty") ? reg.entries.map((e) => e.m) : []);
   for (const k of extraMatches) postedMatchKeys.add(k);
+  // Q-045 §7: pending keys block a pick exactly like registry
+  // entries (read only on a clean registry read; fail-open).
+  if (reg.state === "ok" || reg.state === "empty") {
+    for (const k of await pendingMatchKeysForPick(env, page)) postedMatchKeys.add(k);
+  }
   let registryBlocked = 0; // match-keyed candidates refused only because the registry is unreadable
   // SHARED STORY-EVENT DEDUPE (fix 2026-11-26, FIFA 26 Nov): the
   // per-page event set (today + yesterday) the breaking path writes
@@ -13020,9 +13352,30 @@ async function postPickedItem(env, page, date, picked, seen, recordKey, base, at
       // re-post it, which is worse.
       const reg = await loadPostedMatches(env, page, "post");
       if (reg.state === "unavailable" || reg.state === "corrupt") {
-        log("registry:write_skipped", { ...base, site: "post", reason: reg.meta.reason, key: postedMatchesKey(page), entries: "unknown", matchKey, lkg: reg.meta.lkg || false });
+        // Q-045 §3.1: park the key in the pending queue instead of
+        // losing it; the slot verdict is untouched. `deferred` is
+        // the honest enqueue outcome (false only on the terminal
+        // §3.3 total-KV-outage path, logged as enqueue_failed).
+        const enq = await enqueuePendingMatches(env, page, [{ m: matchKey, ts: now }], "post", reg.meta.reason);
+        log("registry:write_skipped", { ...base, site: "post", reason: reg.meta.reason, key: postedMatchesKey(page), entries: "unknown", matchKey, lkg: reg.meta.lkg || false, deferred: enq.ok, pendingCount: enq.pendingCount });
       } else if (!reg.entries.some((e) => e.m === matchKey)) {
-        await savePostedMatches(env, page, [...reg.entries, { m: matchKey, ts: now }]);
+        // Q-045 §6.3: free ride — union pending entries into the
+        // same save (original post ts preserved); the save hook
+        // drains the queue afterwards. If the save's own re-read
+        // refuses after our read, park the key the same way.
+        const pendingEntries = await readPendingEntries(env, page);
+        const sv = await savePostedMatches(env, page, [...reg.entries, { m: matchKey, ts: now }, ...pendingEntries]);
+        if (sv.state !== "ok") {
+          // The save's own re-read refused after our read: park the
+          // key the same way. No second write_skipped here — the
+          // save's guard already logged the refusal (the design's
+          // §11.2 grep proof keeps exactly three write_skipped
+          // sites); the enqueue event below marks the park.
+          await enqueuePendingMatches(env, page, [{ m: matchKey, ts: now }], "post", sv.reason);
+        }
+      } else {
+        // Key already recorded: no write, but drain the queue (§6.3).
+        try { await drainPendingMatches(env, page, "post-ok"); } catch { /* best effort */ }
       }
     }
   }
@@ -13271,12 +13624,30 @@ async function runBurst(env, page, date, planned, planCount = null) {
       // skipped write loudly — the posted pairs stay in memory only.
       const regM = await loadPostedMatches(env, page, "post");
       if (regM.state === "unavailable" || regM.state === "corrupt") {
-        log("registry:write_skipped", { ...base, site: "post", reason: regM.meta.reason, key: postedMatchesKey(page), entries: "unknown", lkg: regM.meta.lkg || false });
+        // Q-045 §3.2: park every key in the pending queue (per-key
+        // entries, src "burst"); the slot verdict is untouched.
+        const enq = await enqueuePendingMatches(env, page, [...postedMatchKeys].map((k) => ({ m: k, ts: Date.now() })), "burst", regM.meta.reason);
+        log("registry:write_skipped", { ...base, site: "post", reason: regM.meta.reason, key: postedMatchesKey(page), entries: "unknown", lkg: regM.meta.lkg || false, deferred: enq.ok, pendingCount: enq.pendingCount, count: postedMatchKeys.size });
       } else {
         const mergedM = [...regM.entries];
         let added = 0;
         for (const k of postedMatchKeys) if (!mergedM.some((e) => e.m === k)) { mergedM.push({ m: k, ts: Date.now() }); added++; }
-        if (added > 0) await savePostedMatches(env, page, mergedM);
+        if (added > 0) {
+          // Q-045 §6.2: free ride — union pending entries into the
+          // same save (original post ts preserved). If the save's
+          // own re-read refuses after our read, park the whole
+          // burst set the same way (no second write_skipped — the
+          // save's guard already logged the refusal; the enqueue
+          // event marks the park).
+          const pendingEntries = await readPendingEntries(env, page);
+          const sv = await savePostedMatches(env, page, [...mergedM, ...pendingEntries]);
+          if (sv.state !== "ok") {
+            await enqueuePendingMatches(env, page, [...postedMatchKeys].map((k) => ({ m: k, ts: Date.now() })), "burst", sv.reason);
+          }
+        } else {
+          // Nothing new to save: still drain the queue (§6.2).
+          try { await drainPendingMatches(env, page, "burst"); } catch { /* best effort */ }
+        }
       }
     }
     // Wave 7 W5-N3: the end-write re-read is STRICT too, and its
@@ -13513,6 +13884,14 @@ async function runSlot(env, page, slot, attempt, dateOverride) {
     log("slot_skip", { ...base, reason: "sports-no-publish" });
     return { ok: false, reason: "sports-no-publish" };
   }
+
+  // Q-045 §6.1 (slot-start drain, primary trigger): heal the
+  // pending queue before the pick decision, so a drained key
+  // participates in the pick's dedupe check through the registry
+  // rather than only through pending. Best effort — a drain failure
+  // never fails the slot. Runs after the page gates above, so a
+  // stopped page never drains (the sweep net covers quiet pages).
+  try { await drainPendingMatches(env, page, "slot-start"); } catch { /* best effort */ }
 
   // 4+5. Pick the next fresh, clean story (shared core — see
   // pickFreshItem above; the burst leg uses the same function).
@@ -13923,6 +14302,19 @@ async function sweepRecover(env, date, jobs) {
       snapshots.set(page, s);
     }
     return s;
+  }
+  // Q-045 §6.4 (sweep safety net — OQ-1 SETTLED): drain the pending
+  // queue once per distinct page in this sweep's jobs, before the
+  // per-job loop. This heals pages which stop posting entirely (a
+  // page whose last post skipped and which has no further slot runs
+  // to trigger the slot-start drain). Placed here — not in the
+  // /sweep handler — so the response stays fast and plan mode
+  // (?plan=1) stays read-only, and because sweepRecover is the pass
+  // that actually walks pages with jobs (a page with no missed slots
+  // needs no sweep drain: its slot runs already drain it). The
+  // drain emits the pending-depth gauge (§8) for via === "sweep".
+  for (const p of [...new Set(jobs.map((j) => j.page))]) {
+    try { await drainPendingMatches(env, p, "sweep"); } catch { /* best effort */ }
   }
   for (const { page, slot } of jobs) {
     // U3 C7: repair any slotsync:fail marker for this slot first —
@@ -18601,6 +18993,11 @@ async function pickBreakingItem(env, date, nowMs) {
   const reg = await loadPostedMatches(env, "sports", "pick");
   const registryUnknown = reg.state === "unavailable" || reg.state === "corrupt";
   const postedMatchKeys = new Set((reg.state === "ok" || reg.state === "empty") ? reg.entries.map((e) => e.m) : []);
+  // Q-045 §7: pending keys block a breaking pick exactly like
+  // registry entries (read only on a clean registry read; fail-open).
+  if (reg.state === "ok" || reg.state === "empty") {
+    for (const k of await pendingMatchKeysForPick(env, "sports")) postedMatchKeys.add(k);
+  }
   let best = null, bestScore = -1, unimportant = 0, eventDupes = 0, matchDupes = 0;
   for (const it of candidates) {
     const age = breakingAgeMin(it, nowMs);
@@ -20392,7 +20789,7 @@ export { checkAwardNames, checkDuplicatedWords, checkDevelopingStoryFreshness, s
 // F2 test surface (2026-11-21): named exports for the node test harness
 // (test-f2-arabic-ladder.mjs) only. The Worker entrypoint is the default
 // export above; these add no runtime behaviour.
-export { diagnoseSlotLlm, gradeSlotDiag, parseSlotLlm, validArabicText, arabicRatio, repairLegs, repairSlotLlm, slotLadder, postPickedItem, runSlot, runBurst, runBreaking, pickFreshItem, searchKeenable, searchSerper, parseSerperDate, searchYoucom, parseYoucomSSE, mapYoucomResults, callLLM, llmLegs, loadBreakers, LLM_SLOT_PROMPT, LLM_SLOT_PROMPT_HAYA, LLM_REPAIR_PROMPT, LLM_SYSTEM_PROMPT_SPORTS, SLOT_LADDER_DEADLINE_MS, scoreSlotItem, hasConcreteFact, fnv1a, guardianArticlePhotoFromHtml, fetchGuardianArticlePhoto, upgradeGuardianPhotos, isGuardianItem, checkSlotFacts, checkRestorationVerbs, checkRestorationContext, checkStaleFraming, checkWriterMeaning, isRestorationStory, isDecisionRestoration, normArTokens, slotSourceText, checkArabicTypos, extractMatchKey, extractMatchTeams, isMatchStory, loadPostedMatches, savePostedMatches, resetPostedMatchesRegistryState, normArKey, normLatin, stripArTeamPrefix, arTeamTokens, canonicalizeArNames, checkGenderAgreement, finalizeSlotText, isWomensStory, AR_NAME_FIXES, extractScorerClaims, applyClaimVerdicts, crosscheckBreakingScorers, tokenOverlap, eventMatchesTitle, readBreakingEvents, readBreakingEventsWindow, recordBreakingEvent, claimBreakingEvent, prevAlgiersDate, breakingLatinTeams, fmFindMatch, fmScorerCounts, fmTeamKey, arNameSkeleton, latinNameSkeleton, scorerNamesMatch, foreignScriptLetters, checkScriptPurity, correctNearMissTeamNames, editDistIsOne, checkNationalTeamCountry, detectSourceCountries, checkWomensQualifier, checkYouthLabel, checkGoallessContradiction, checkPointsDeduction, checkBreakingText, checkLiveMatchFacts, extractScoreClaims, wordedScoreIn, liveGoalsCount, goalCountClaimIn, fmFindMatchEntry, fmHalfTimeScore, checkBareMonths, wordNumsIn, allNumsIn, scorePairsIn, dateMentionsIn, bareMonthsIn, checkResultDirection, checkEventDate, checkTransferWindow, checkCurrentScoresFreshness, checkCurrentSituationCoverage, checkTechnicalTermGrounding, checkResultHasScore, checkAppointmentRecency, scoreFraming, writerUserMessage, arToLatinTeamMap, isRoundupDraft, extractStoryIdentity, storyClasses, storyEntity, extractStoryTeams, storySubject, latinTeamTokens, storyEventMatches, isLiveStoryEvent, storyEventAgeMs, readStoryEvents, readStoryEventsStrict, readStoryEventsWindow, readStoryEventsWindowStrict, readStoryEventsForPick, readStoryEventsForWrite, recordStoryEvent, claimStoryEvent, storyEventsKey, STORY_EVENT_MAX_AGE_MS, STORY_EVENTS_MAX };
+export { diagnoseSlotLlm, gradeSlotDiag, parseSlotLlm, validArabicText, arabicRatio, repairLegs, repairSlotLlm, slotLadder, postPickedItem, runSlot, runBurst, runBreaking, pickFreshItem, searchKeenable, searchSerper, parseSerperDate, searchYoucom, parseYoucomSSE, mapYoucomResults, callLLM, llmLegs, loadBreakers, LLM_SLOT_PROMPT, LLM_SLOT_PROMPT_HAYA, LLM_REPAIR_PROMPT, LLM_SYSTEM_PROMPT_SPORTS, SLOT_LADDER_DEADLINE_MS, scoreSlotItem, hasConcreteFact, fnv1a, guardianArticlePhotoFromHtml, fetchGuardianArticlePhoto, upgradeGuardianPhotos, isGuardianItem, checkSlotFacts, checkRestorationVerbs, checkRestorationContext, checkStaleFraming, checkWriterMeaning, isRestorationStory, isDecisionRestoration, normArTokens, slotSourceText, checkArabicTypos, extractMatchKey, extractMatchTeams, isMatchStory, loadPostedMatches, savePostedMatches, resetPostedMatchesRegistryState, pendingMatchesKey, loadPendingMatches, savePendingMatches, enqueuePendingMatches, drainPendingMatches, readPendingEntries, pendingMatchKeysForPick, MAX_PENDING_ENTRIES, MAX_DRAIN_ATTEMPTS, CORRUPT_STUCK_AFTER_S, normArKey, normLatin, stripArTeamPrefix, arTeamTokens, canonicalizeArNames, checkGenderAgreement, finalizeSlotText, isWomensStory, AR_NAME_FIXES, extractScorerClaims, applyClaimVerdicts, crosscheckBreakingScorers, tokenOverlap, eventMatchesTitle, readBreakingEvents, readBreakingEventsWindow, recordBreakingEvent, claimBreakingEvent, prevAlgiersDate, breakingLatinTeams, fmFindMatch, fmScorerCounts, fmTeamKey, arNameSkeleton, latinNameSkeleton, scorerNamesMatch, foreignScriptLetters, checkScriptPurity, correctNearMissTeamNames, editDistIsOne, checkNationalTeamCountry, detectSourceCountries, checkWomensQualifier, checkYouthLabel, checkGoallessContradiction, checkPointsDeduction, checkBreakingText, checkLiveMatchFacts, extractScoreClaims, wordedScoreIn, liveGoalsCount, goalCountClaimIn, fmFindMatchEntry, fmHalfTimeScore, checkBareMonths, wordNumsIn, allNumsIn, scorePairsIn, dateMentionsIn, bareMonthsIn, checkResultDirection, checkEventDate, checkTransferWindow, checkCurrentScoresFreshness, checkCurrentSituationCoverage, checkTechnicalTermGrounding, checkResultHasScore, checkAppointmentRecency, scoreFraming, writerUserMessage, arToLatinTeamMap, isRoundupDraft, extractStoryIdentity, storyClasses, storyEntity, extractStoryTeams, storySubject, latinTeamTokens, storyEventMatches, isLiveStoryEvent, storyEventAgeMs, readStoryEvents, readStoryEventsStrict, readStoryEventsWindow, readStoryEventsWindowStrict, readStoryEventsForPick, readStoryEventsForWrite, recordStoryEvent, claimStoryEvent, storyEventsKey, STORY_EVENT_MAX_AGE_MS, STORY_EVENTS_MAX };
 
 // N1 fact-date gate (PR #91)
 export {
