@@ -134,23 +134,74 @@ const PAGES = ["news", "sports", "haya"];
 // ONE source of truth for "is this page stopped?" (BACKSTOP-D1-ALIGN,
 // trio FINAL 3/3). Per-page defaults are runSlot steps 3b/3c/3d's, the authority:
 //   haya "false" — check-only until a Haya publish step is verified
-//   news "true"  — never blocks News by accident (OWNER-set default)
+//   news "false" — FAIL-CLOSED (Q-044 / W7-W1-N1): a deleted or blanked
+//     var must not silently re-enable News. Set NEWS_POST_ENABLED="true"
+//     explicitly, only on the owner's order, to re-enable News.
 //   sports "false" — FAIL-CLOSED, goalbot B1 strictness
-// Deleting a var fails that page closed on BOTH the publish gate and the
-// D1 scan — intended (the worker is at the 64-var Free cap; a var deleted
-// under cap pressure must not silently re-enable a page on either side).
+// PAGE_POST_DEFAULTS and `pagePostEnabled` — uniform fail-closed semantics.
+//
+// Each page (haya, news, sports) is enabled iff its `*_POST_ENABLED` env
+// var is present and strictly equal to the string `"true"`. Any other
+// state — present-`"false"`, empty string, absent/deleted, or a garbage
+// value such as `"yes"`, `"1"`, `"TRUE"` — fails that page closed on every
+// call site that consults `pagePostEnabled`: the `runSlot` per-page gates,
+// the `runBurst` and `runDeskPost` gates, the breaking gate, the D1 scan
+// via `pageStopped`, and `/slot-state`. This is the single reader of
+// these three vars (grep-verified); no other code path can enable a page.
+//
+// This is deliberate. The worker runs at the 64-var Free cap, and
+// deleting vars to free slots is the house habit (see `wrangler.toml`).
+// A var deleted under cap pressure must not silently re-enable a page.
+// Under this design, deletion = stopped, uniformly, on both the publish
+// gate and the D1 scan, matching the explicit-opt-in model Haya already
+// uses (`HAYA_POST_ENABLED="true"` set explicitly; absence = stopped).
+//
+// The previously documented news `"true"` default — "never blocks News
+// by accident" — is removed (Q-044). If News is re-enabled in the
+// future, the owner sets `NEWS_POST_ENABLED="true"` explicitly, just as
+// Haya is set explicitly today. `/slot-state` exposes a `var_state`
+// field per page (`present_true` / `present_false` / `present_other` /
+// `empty` / `absent`) so an operator can distinguish deletion from an
+// explicit stop at a glance; the D1 scan and `/health` report absence
+// the same way.
 // Unknown page -> fail CLOSED (change from the old helper's HAYA fall-through).
-const PAGE_POST_DEFAULTS = { haya: "false", news: "true", sports: "false" };
-function pagePostEnabled(env, page) {
-  const raw = page === "haya" ? env.HAYA_POST_ENABLED
+const PAGE_POST_DEFAULTS = { haya: "false", news: "false", sports: "false" };
+// The three env reads live here and nowhere else (guard test
+// test-no-inline-post-enabled-reads-2026-12-06.mjs: exactly 3 reads,
+// all inside this region). `pagePostEnabled` and `pagePostVarStateFor`
+// share this one accessor so the reporting paths never add a read.
+// (Q-044 implementation note: the raw ternary moved verbatim out of
+// `pagePostEnabled` into this accessor — the only way to give the
+// reporting surfaces the raw value with zero new env reads. The
+// enable-semantics of `pagePostEnabled` are unchanged.)
+function pagePostRaw(env, page) {
+  return page === "haya" ? env.HAYA_POST_ENABLED
     : page === "news" ? env.NEWS_POST_ENABLED
     : page === "sports" ? env.SPORTS_POST_ENABLED
     : undefined;
+}
+function pagePostEnabled(env, page) {
+  const raw = pagePostRaw(env, page);
   const def = PAGE_POST_DEFAULTS[page];
   if (def === undefined) return false; // unknown page -> FAIL CLOSED
   return (raw || def) === "true";
 }
 function pageStopped(env, page) { return !pagePostEnabled(env, page); }
+// Reporting-only (Q-044 §2.3): classifies the raw var value. Pure —
+// takes `raw` as a parameter, never reads env. No gate, no publish
+// decision, no D1-scan verdict and no `pageStopped` consults it.
+function pagePostVarState(raw) {
+  if (raw === undefined) return "absent";
+  if (raw === "") return "empty";
+  if (raw === "true") return "present_true";
+  if (raw === "false") return "present_false";
+  return "present_other";
+}
+// Reporting-only convenience: the var state for a page, via the single
+// raw accessor above (still exactly 3 env reads in this region).
+function pagePostVarStateFor(env, page) {
+  return pagePostVarState(pagePostRaw(env, page));
+}
 // <</post-enabled-single-source>>
 function pageToCategory(page) { return page === "haya" ? "tech" : page; }
 // The Worker fires 30 min AFTER the slot start (:30) on purpose:
@@ -11345,7 +11396,12 @@ async function backstopFindRecordForNode(env, page, node) {
 async function backstopGateLeakScan(env, { nowMs, force, fetchFn } = {}) {
   const now = nowMs || Date.now();
   const stopped = PAGES.filter((p) => pageStopped(env, p));
-  const summary = (extra) => ({ scanned: false, throttled: false, pages: stopped, leaks: [], ledger_ok: null, reason: null, ...extra });
+  // Q-044 (OQ-3 field name: `var_absent`): pages stopped because their
+  // gate var is absent or blanked — not an explicit "false". A deletion
+  // is greppable as `var_absent` instead of looking identical to an
+  // owner-set stop. Keys off var_state in {absent, empty} (§4 row 4 note).
+  const varAbsent = PAGES.filter((p) => ["absent", "empty"].includes(pagePostVarStateFor(env, p)));
+  const summary = (extra) => ({ scanned: false, throttled: false, pages: stopped, var_absent: varAbsent, leaks: [], ledger_ok: null, reason: null, ...extra });
   if (!env.KAHWA_STATE) {
     // No KV: no throttle, no dedup, no record lookup — but a post on
     // a stopped page is still real, so scan and alarm with no_kv.
@@ -11366,7 +11422,7 @@ async function backstopGateLeakScan(env, { nowMs, force, fetchFn } = {}) {
   }
   if (channels.length === 0) {
     if (env.KAHWA_STATE) { try { await env.KAHWA_STATE.put(BACKSTOP_GATE_LEAK_LAST_KEY, JSON.stringify({ at: now }), { expirationTtl: 2 * 3600 }); } catch { /* best effort */ } }
-    log("gate_leak_scan", { pages_scanned: stopped, channels_queried: 0, nodes_seen: 0, leaks_found: 0, ledger_ok: null, reason: stopped.length === 0 ? "no_stopped_pages" : "no_channel" });
+    log("gate_leak_scan", { pages_scanned: stopped, var_absent: varAbsent, channels_queried: 0, nodes_seen: 0, leaks_found: 0, ledger_ok: null, reason: stopped.length === 0 ? "no_stopped_pages" : "no_channel" });
     return summary({ scanned: true, reason: stopped.length === 0 ? "no_stopped_pages" : "no_channel" });
   }
   const channelIds = channels.map((c) => c.channelId);
@@ -11488,8 +11544,8 @@ async function backstopGateLeakScan(env, { nowMs, force, fetchFn } = {}) {
     return summary({ scanned: false, ledger_ok: false, reason: "coverage_unproven", detail: coverageFailure ? coverageFailure.detail : null, leaks, coverage_proven: false, pages_scanned: pagesScanned, nodes_seen: nodesSeen });
   }
   if (env.KAHWA_STATE) { try { await env.KAHWA_STATE.put(BACKSTOP_GATE_LEAK_LAST_KEY, JSON.stringify({ at: now }), { expirationTtl: 2 * 3600 }); } catch { /* best effort */ } }
-  log("gate_leak_scan", { pages_scanned: stopped, channels_queried: channelIds.length, nodes_seen: nodesSeen, leaks_found: leaks.length, ledger_ok: true, reason: leaks.length > 0 ? "leaks_found" : "clean", pages_fetched: pagesScanned, coverage_proven: true, rate_budget: lastRateBudget });
-  return { scanned: true, throttled: false, pages: stopped, leaks, ledger_ok: true, reason: leaks.length > 0 ? "leaks_found" : "clean", coverage_proven: true, pages_scanned: pagesScanned, nodes_seen: nodesSeen };
+  log("gate_leak_scan", { pages_scanned: stopped, var_absent: varAbsent, channels_queried: channelIds.length, nodes_seen: nodesSeen, leaks_found: leaks.length, ledger_ok: true, reason: leaks.length > 0 ? "leaks_found" : "clean", pages_fetched: pagesScanned, coverage_proven: true, rate_budget: lastRateBudget });
+  return { scanned: true, throttled: false, pages: stopped, var_absent: varAbsent, leaks, ledger_ok: true, reason: leaks.length > 0 ? "leaks_found" : "clean", coverage_proven: true, pages_scanned: pagesScanned, nodes_seen: nodesSeen };
 }
 
 // W3-F07-TOKENFREE test surface (2026-12-04): named exports for the
@@ -11498,7 +11554,7 @@ async function backstopGateLeakScan(env, { nowMs, force, fetchFn } = {}) {
 // tests (w40-F02 pattern) copy worker.js to a temp file and append
 // `export { publishViaScheduler };` — exporting it twice is a
 // SyntaxError. Tests that need it use that same append pattern.
-export { backstopNormalizeText, backstopFingerprint, backstopIdempotencyKey, backstopEvaluate, backstopSweepEvaluate, bufferLedgerRead, extractFbObjectId, checkBackstopDuplicate, recordBackstopDispatch, backstopResetLedgerCache, publishIdempotencyKey, recordPublishIdempotency, BACKSTOP_T_EARLY_MS, BACKSTOP_T_ESCALATE_MS, BACKSTOP_RATE_HARD_CAP_DAY, backstopGateLeakScan, pagePostEnabled, pageStopped, BACKSTOP_GATE_LEAK_STOP_MS, BACKSTOP_GATE_LEAK_MAX_PAGES };
+export { backstopNormalizeText, backstopFingerprint, backstopIdempotencyKey, backstopEvaluate, backstopSweepEvaluate, bufferLedgerRead, extractFbObjectId, checkBackstopDuplicate, recordBackstopDispatch, backstopResetLedgerCache, publishIdempotencyKey, recordPublishIdempotency, BACKSTOP_T_EARLY_MS, BACKSTOP_T_ESCALATE_MS, BACKSTOP_RATE_HARD_CAP_DAY, backstopGateLeakScan, pagePostEnabled, pageStopped, pagePostVarState, pagePostVarStateFor, PAGE_POST_DEFAULTS, BACKSTOP_GATE_LEAK_STOP_MS, BACKSTOP_GATE_LEAK_MAX_PAGES };
 export { verifyFbPostId, pageFeedHasStory, checkFeedForStory, newFeedSnapshot, ensureCoverage, sweepFeedNullKey, sweepHoldEscalatedKey, sweepRecover, checkKillSwitches };
 
 // ------------------------------------------------------------------
@@ -13128,9 +13184,9 @@ async function runBurst(env, page, date, planned, planCount = null) {
   }
   // News stop (owner order 21 Nov 2026 19:37 CET) — mirrors the Haya
   // gate above. NEWS_POST_ENABLED "false" = the Worker never posts
-  // for News via /burst. Default "true" so a missing var never
-  // blocks News by accident. Flip back to "true" only on the
-  // owner's order.
+  // for News via /burst. Default "false" (FAIL-CLOSED, Q-044): a
+  // missing or blanked var stops News too. Set "true" explicitly,
+  // only on the owner's order, to re-enable.
   if (page === "news" && !pagePostEnabled(env, "news")) {
     log("burst_skip", { ...base, reason: "news-no-publish" });
     return { posted: 0, reason: "news-no-publish" };
@@ -13270,8 +13326,9 @@ async function runDeskPost(env, page, date, desk, message, link, idemKey, editio
   }
   // News stop (owner order 21 Nov 2026 19:37 CET): /desk-post is
   // News-only by route validation, so a disabled News flag blocks
-  // every desk post. Default "true"; flip back only on the owner's
-  // order.
+  // every desk post. Default "false" (FAIL-CLOSED, Q-044): a missing
+  // or blanked var stops News too. Set "true" explicitly, only on
+  // the owner's order, to re-enable.
   if (page === "news" && !pagePostEnabled(env, "news")) {
     log("desk_blocked", { ...base, reason: "news-no-publish" });
     return { http: 503, body: { page, date, status: "blocked", reason: "news-no-publish", idempotency_key: idemKey } };
@@ -13438,8 +13495,9 @@ async function runSlot(env, page, slot, attempt, dateOverride) {
   // 3c. News stop (owner order 21 Nov 2026 19:37 CET) — mirrors the
   // Haya gate above. NEWS_POST_ENABLED "false" = the Worker never
   // posts for News (slots, /slot-check, sweep, /run, manual).
-  // Default "true" so a missing var never blocks News by accident.
-  // Flip back to "true" only on the owner's order.
+  // Default "false" (FAIL-CLOSED, Q-044): a missing or blanked var
+  // stops News too. Set "true" explicitly, only on the owner's
+  // order, to re-enable.
   if (page === "news" && !pagePostEnabled(env, "news")) {
     log("slot_skip", { ...base, reason: "news-no-publish" });
     return { ok: false, reason: "news-no-publish" };
@@ -19536,6 +19594,10 @@ export default {
       const latestExpectedIdx = expected.lastIndexOf(true);
       const gap = latestExpectedIdx >= 0 && lastDoneIdx >= 0 ? latestExpectedIdx - lastDoneIdx : (latestExpectedIdx >= 0 ? latestExpectedIdx + 1 : 0);
       const ok = !inDayWindow || gap <= PAGES.length * 2;
+      // Q-044: gate-var absence roll-up — a deleted/blanked *_POST_ENABLED
+      // var is visible here without reading logs. Keys off var_state in
+      // {absent, empty} (§4 row 4 note); /slot-state keeps the two distinct.
+      const postVarAbsentPages = PAGES.filter((p) => ["absent", "empty"].includes(pagePostVarStateFor(env, p)));
       return Response.json({
         ok,
         now_utc: new Date(now).toISOString(),
@@ -19543,6 +19605,8 @@ export default {
         today_done: todayDone,
         today_missed: missedSlots.length,
         missed_slots: missedSlots,
+        anyPostVarAbsent: postVarAbsentPages.length > 0,
+        postVarAbsentPages,
         worker: "up",
         publishingEnabled: (env.PUBLISHING_ENABLED || "false") === "true",
         dryRun: (env.DRY_RUN || "true") === "true",
@@ -19862,10 +19926,13 @@ export default {
       // O-NEW2: per-page post-enabled signal for the CircleCI slot gate
       // (the haya gate reads it as `post_enabled` on this same response,
       // atomic with the slot read). Computed via pagePostEnabled() — the
-      // single source of truth (defaults haya false / news true / sports
+      // single source of truth (defaults haya false / news false / sports
       // false, runSlot steps 3b/3c/3d). Env vars are read at request
       // time, so the value is immune to the KV eventual-consistency window.
+      // Q-044: also reports `var_state` (5-state) + `varAbsent` so a
+      // deleted/blanked var is distinguishable from an explicit stop.
       const postEnabled = pagePostEnabled(env, p.page);
+      const postVarState = pagePostVarStateFor(env, p.page);
       const key = slotKey(p.page, p.date, p.slot);
       let state = null;
       if (env && env[SLOT_DO_BINDING]) {
@@ -19884,8 +19951,8 @@ export default {
           return Response.json({ ok: false, error: "slot-state KV read failed" }, { status: 503 });
         }
       }
-      if (!state) return Response.json({ slot: p.slot, date: p.date, page: p.page, status: "missing", leg: null, post_id: null, story_hash: null, phase: null, owner_token: null, lease_expires_at_ms: null, now_ms: nowMs, updated_utc: null, post_enabled: postEnabled });
-      return Response.json({ slot: p.slot, date: p.date, page: p.page, status: state.status, leg: state.leg || null, post_id: state.post_id || null, story_hash: state.story_hash || null, phase: state.phase || null, owner_token: state.owner_token || null, lease_expires_at_ms: slotLeaseExpiresAtMs(state), now_ms: nowMs, updated_utc: state.updated_utc || null, post_enabled: postEnabled });
+      if (!state) return Response.json({ slot: p.slot, date: p.date, page: p.page, status: "missing", leg: null, post_id: null, story_hash: null, phase: null, owner_token: null, lease_expires_at_ms: null, now_ms: nowMs, updated_utc: null, post_enabled: postEnabled, var_state: postVarState, varAbsent: postVarState === "absent" });
+      return Response.json({ slot: p.slot, date: p.date, page: p.page, status: state.status, leg: state.leg || null, post_id: state.post_id || null, story_hash: state.story_hash || null, phase: state.phase || null, owner_token: state.owner_token || null, lease_expires_at_ms: slotLeaseExpiresAtMs(state), now_ms: nowMs, updated_utc: state.updated_utc || null, post_enabled: postEnabled, var_state: postVarState, varAbsent: postVarState === "absent" });
     }
 
     // --- GET /debug/feed-has-story: read-only W3-F07 probe ---
