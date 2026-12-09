@@ -9,7 +9,13 @@
 // var-present cells and both news falsy cells are unchanged.
 //
 //   node test-page-post-enabled-truth-table-2026-12-06.mjs   (exit 0 = all pass)
+//
+// Q-044 (W7-W1-N1, 9 Dec 2026): the News default flipped "true" -> "false",
+// so the two news falsy cells (missing, "") are now false, and the verbatim
+// pins below now pin the POST-Q-044 intent (news || "false"). The header
+// note about the old backstopPageStopped change is history, not the live rule.
 import { pagePostEnabled, pageStopped } from "./worker.js";
+import * as workerMod from "./worker.js"; // namespace import: missing export reads undefined (not a link error), so this test still runs against the unpatched head for V4
 
 let passed = 0;
 let failed = 0;
@@ -23,7 +29,7 @@ const STATES = [undefined, "", "true", "false", "1", "yes", "TRUE", " true"];
 // Expected `pagePostEnabled` per the step-3b column of brief §2.3.
 const EXPECTED_ENABLED = {
   haya:   { missing: false, "": false, "true": true, "false": false, "1": false, yes: false, TRUE: false, " true": false },
-  news:   { missing: true,  "": true,  "true": true, "false": false, "1": false, yes: false, TRUE: false, " true": false },
+  news:   { missing: false, "": false, "true": true, "false": false, "1": false, yes: false, TRUE: false, " true": false },
   sports: { missing: false, "": false, "true": true, "false": false, "1": false, yes: false, TRUE: false, " true": false },
 };
 const key = (v) => (v === undefined ? "missing" : v);
@@ -31,9 +37,12 @@ const key = (v) => (v === undefined ? "missing" : v);
 // Old step-3b expressions, copied VERBATIM from worker.js L18277-18279
 // (main 03d958dc, pre-fix) — the regression pin: the helper must equal
 // them in all 24 cells (brief rules 3 + 6).
+// Q-044: the news pin is now (env.NEWS_POST_ENABLED || "false") — the
+// post-W7-W1-N1 intent. Without this update the shipped test fails the
+// build after the flip, which is the intended signal, not a regression.
 function oldStep3bEnabled(env, page) {
   return page === "haya" ? (env.HAYA_POST_ENABLED || "false") === "true"
-    : page === "news" ? (env.NEWS_POST_ENABLED || "true") === "true"
+    : page === "news" ? (env.NEWS_POST_ENABLED || "false") === "true"
     : (env.SPORTS_POST_ENABLED || "false") === "true";
 }
 // Old negative gate form, verbatim per page (runSlot 3b/3c/3d, runBurst,
@@ -41,7 +50,7 @@ function oldStep3bEnabled(env, page) {
 // `!pagePostEnabled(env, page)` in every cell.
 function oldGateStopped(env, page) {
   if (page === "haya") return (env.HAYA_POST_ENABLED || "false") !== "true";
-  if (page === "news") return (env.NEWS_POST_ENABLED || "true") !== "true";
+  if (page === "news") return (env.NEWS_POST_ENABLED || "false") !== "true";
   return (env.SPORTS_POST_ENABLED || "false") !== "true";
 }
 
@@ -73,6 +82,12 @@ check("unknown page \"weather\" (no vars): pagePostEnabled false",
   pagePostEnabled({}, "weather") === false);
 check("unknown page \"weather\" (no vars): pageStopped true",
   pageStopped({}, "weather") === true);
+
+// Q-044: the default table itself is pinned — a future default change
+// must update this test, not slip past it.
+check("PAGE_POST_DEFAULTS is all-false (Q-044 fail-closed)",
+  JSON.stringify(workerMod.PAGE_POST_DEFAULTS) === JSON.stringify({ haya: "false", news: "false", sports: "false" }),
+  `got ${JSON.stringify(workerMod.PAGE_POST_DEFAULTS)}`);
 
 console.log(`\n# pass ${passed}`);
 console.log(`# fail ${failed}`);
