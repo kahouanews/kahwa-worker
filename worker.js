@@ -4397,6 +4397,19 @@ function enNumericDatesIn(s) {
   return out;
 }
 const SRC_RESULT_WORD_RE = /\b(?:beat|beats|defeated|won|lost|win|victory|draw|drew|scored|goal)\b|فاز|خسر|تعادل|انتهت|انتهى|سجل|هدف|فوز|هزيمة/i;
+// 2026-12-10 (England-women preview, v2): fixture-preview markers —
+// the words that make a source sentence a FIXTURE sentence, so a date
+// in it dates a match, not a transfer window, contract, or appointment.
+// Without this, a team-mentioning sentence with a bare "January"
+// ("forget about Nico Paz for the January transfer window", F2) would
+// trip the preview branch and steal the transfer-window verdict — the
+// v1 branch did exactly that (6c/7c in
+// test-audit-f1-f2-f3-news-2026-11-28.mjs). Deliberately narrow:
+// "play(s)" and "meeting" are excluded (a signing "plays for" a club,
+// clubs hold "meetings" about transfers); "face/host/travel/meet +
+// leg/fixture/kick-off/vs" and the Arabic الذهاب/الإياب/مواجهة family
+// cover natural preview phrasing in both languages.
+const SRC_FIXTURE_WORD_RE = /\b(?:first leg|second leg|return leg|leg|fixtures?|faces?|facing|hosts?|hosting|travels?|travelling|traveling|meets?|met|take on|takes on|clash(?:es)?|kick-?off|vs)\b|الذهاب|الإياب|الاياب|يواجه|تواجه|يستضيف|يستقبل|يلتقي|ستقام|تقام|المباراة|مباراة|مواجهة/i;
 function sourceSentenceLinks(sentence, draftClause, draftTeamIds) {
   // Same scoreline, or same teams + a result word. The result-word
   // requirement keeps appointment sentences ("appointed in June")
@@ -4441,7 +4454,42 @@ function checkEventDate(headline, body, item) {
           ...bareMonthsIn(sent).map((b) => ({ day: null, month: b.month })),
         );
       }
-      if (!sDates.length) continue;
+      // 2026-12-10 (England-women preview, W7 fix round): a future-fixture
+      // preview escapes the guard — its source sentence names the teams
+      // and dates the fixture but carries no result word and no scoreline,
+      // so no source sentence links, sDates stays empty and the month
+      // check was skipped (a November draft for a December tie passed
+      // every gate). When the draft clause names teams and the source
+      // dates a fixture involving those teams in a month other than the
+      // draft month, fail closed (event-date-preview). Scoped to the
+      // fixture-preview class ONLY: the source sentence must BOTH mention
+      // a draft team AND carry a fixture marker (SRC_FIXTURE_WORD_RE) —
+      // a bare "January" in a transfer-window sentence ("forget about
+      // Nico Paz for the January transfer window", F2) is not a fixture
+      // date and must not steal the transfer-window verdict (v1 did).
+      // Otherwise fail-open: the clause names no teams (background
+      // clauses are checkFactDate's territory), the source states no
+      // fixture date for those teams, or any fixture date supports the
+      // draft month. Grade C (re-pick) like the linked-path event-date
+      // fail: the reason stays "event-date" at the checkWriterMeaning
+      // call site.
+      if (!sDates.length) {
+        if (clTeams.length) {
+          const tDates = [];
+          for (const sent of sentences) {
+            if (!SRC_FIXTURE_WORD_RE.test(sent)) continue;
+            if (!clTeams.some((id) => sentenceMentionsTeam(sent, id, clTeams.find((x) => x !== id)))) continue;
+            tDates.push(
+              ...enDatesIn(sent),
+              ...enNumericDatesIn(sent),
+              ...dateMentionsIn(sent).filter((d) => d.month !== null).map((d) => ({ day: d.day, month: d.month })),
+              ...bareMonthsIn(sent).map((b) => ({ day: null, month: b.month })),
+            );
+          }
+          if (tDates.length && !tDates.some((d) => d.month === dc.month)) return { ok: false, bad: [`event-date-preview:${dc.month}vs${[...new Set(tDates.map((d) => d.month))].join(",")}`] };
+        }
+        continue;
+      }
       if (!sDates.some((d) => d.month === dc.month)) return { ok: false, bad: [`event-date:${dc.month}vs${[...new Set(sDates.map((d) => d.month))].join(",")}`] };
       if (dc.day !== null) {
         const sameMonth = sDates.filter((d) => d.month === dc.month && d.day !== null);
