@@ -13825,6 +13825,46 @@ async function runSlot(env, page, slot, attempt, dateOverride) {
   // A "dry-run-done" record blocks only while publishing is OFF.
   // Once publishing is on, a slot that was only dry-run may still post.
   if (slotState?.status === "dry-run-done" && !live) { log("slot_skip", { ...base, reason: "dry-run-done, publishing off" }); return { ok: true, reason: "dry-run-done" }; }
+  // Q-046 (W7-W5-N1, heal-on-read): the same reconcile as
+  // /slot-check, at the dedupe read. A KV free verdict is confirmed
+  // against the DO before the slot proceeds to the pick — a stale
+  // KV record must never authorise a post. Flag
+  // kahwa:slot-check-do-reconcile: absent = today's behaviour,
+  // shadow = reconcile + log, decision stays KV-based, active =
+  // the DO verdict decides. A flag-read error aborts fail-closed.
+  // (OQ-1, still open: whether a fail-closed publish hold raises
+  // GATE_HOLD_UNREACHABLE is an owner decision — this path logs
+  // slot_do_unavailable_fail_closed loudly instead, and does NOT
+  // raise the gate hold. See the implementation record.)
+  const reconcile = await readSlotCheckDoReconcileMode(env, base);
+  if (!reconcile.ok) {
+    log("slot_abort", { ...base, reason: "slot-check reconcile flag read failed, failing closed" });
+    return { ok: false, reason: "reconcile flag read failed" };
+  }
+  if (reconcile.mode !== "off") {
+    const shadow = reconcile.mode === "shadow";
+    const cf = await confirmFree(env, page, date, slot, slotState);
+    if (cf.verdict === "unknown") {
+      log("slot_dedupe_do_unavailable", { ...base, ...(shadow ? { shadow: true } : {}) });
+      if (!shadow) {
+        log("slot_abort", { ...base, reason: "slot DO unavailable, failing closed" });
+        return { ok: false, reason: "slot DO unavailable" };
+      }
+    } else if (cf.verdict === "busy" && cf.decided_by === "do") {
+      log("slot_dedupe_do_live_kv_stale", { ...base, do_lease_ms: cf.doRecord?.lease_expires_at_ms ?? null, kv_phase: slotState?.phase || null, kv_lease_ms: slotState?.lease_expires_at_ms ?? null, healed: cf.healed, ...(shadow ? { shadow: true } : {}) });
+      if (!shadow) {
+        if (cf.doRecord?.status === "done") {
+          log("slot_skip", { ...base, reason: "already done (DO)" });
+          return { ok: true, reason: "already done" };
+        }
+        log("slot_skip", { ...base, reason: "claimed by other leg (DO)" });
+        return { ok: true, reason: "claimed by other leg" };
+      }
+    }
+    // Shadow: the KV lease check below decides, exactly as today.
+    // Active + free: the check below cannot fire (KV already said
+    // free); active + unbound mirrors the KV verdict.
+  }
   // P7-14: the lease rule, not the 15-min rule. A claim whose lease
   // is still live on the Worker clock (or whose phase is publishing)
   // is mid-flight; an expired lease is not — the slot may proceed.
@@ -14316,6 +14356,17 @@ async function sweepRecover(env, date, jobs) {
   for (const p of [...new Set(jobs.map((j) => j.page))]) {
     try { await drainPendingMatches(env, p, "sweep"); } catch { /* best effort */ }
   }
+  // Q-046 (W7-W5-N1, heal-on-read): read the reconcile flag once
+  // for this sweep run. A flag-read error fails closed — no job
+  // runs this tick (the sweep re-runs on its cron; a KV problem
+  // that breaks the flag read can itself produce stale records).
+  const sweepReconcile = await readSlotCheckDoReconcileMode(env, { date });
+  if (!sweepReconcile.ok) {
+    log("sweep_reconcile_flag_failed", { date, jobs: jobs.length });
+    return;
+  }
+  const sweepReconcileMode = sweepReconcile.mode;
+  const sweepShadow = sweepReconcileMode === "shadow";
   for (const { page, slot } of jobs) {
     // U3 C7: repair any slotsync:fail marker for this slot first —
     // a failed done-sync leaves the DO row behind the KV record.
@@ -14337,6 +14388,26 @@ async function sweepRecover(env, date, jobs) {
     } catch {
       log("sweep_slot_state_unknown", { date, slot, page });
       continue;
+    }
+    // Q-046 (heal-on-read, sweepRecover loop): a KV free verdict is
+    // confirmed against the DO before the job feed-checks or
+    // re-fires — the batch selection above already reconciled the
+    // claimed-expired candidates, but the record may have changed
+    // since, and the loop is the last gate before a re-fire.
+    // Terminal records (done / dry-run-done) skip the reconcile:
+    // the feed check below is what verifies them (F3), and a DO
+    // `done` there is the expected state, not a conflict. Shadow:
+    // reconcile + log, decision stays as today.
+    if (sweepReconcileMode !== "off" && state?.status !== "done" && state?.status !== "dry-run-done") {
+      const cf = await confirmFree(env, page, date, slot, state);
+      if (cf.verdict === "unknown") {
+        log("sweep_do_unavailable", { date, slot, page, ...(sweepShadow ? { shadow: true } : {}) });
+        continue;
+      }
+      if (cf.verdict === "busy" && cf.decided_by === "do") {
+        log("sweep_do_live_kv_stale", { date, slot, page, do_lease_ms: cf.doRecord?.lease_expires_at_ms ?? null, kv_phase: state?.phase || null, kv_lease_ms: state?.lease_expires_at_ms ?? null, healed: cf.healed, ...(sweepShadow ? { shadow: true } : {}) });
+        if (!sweepShadow) continue;
+      }
     }
     // F3 (2026-11-21): match the stored Arabic HEADLINE (the message's
     // first line), not the English source title — an Arabic post never
@@ -19214,7 +19285,13 @@ async function runBreaking(env, opts = {}) {
 // surface for runSlot / sweep / /health / /slot-check). A failed
 // write-through never fails the mutation — it is reported as
 // kv_write:false and the Worker re-writes (the Worker is the second
-// writer; both write identical bytes).
+// writer; both write identical bytes). Q-046 (W7-W5-N1): a failed
+// write-through ALSO persists kv_dirty on the row and schedules an
+// alarm; the next touch re-attempts it (heal A), the alarm retries
+// it (heal B), and confirmFree writes the DO record back on read
+// (heal C). A renewal retry by the same owner answers `renewed`
+// (idempotent, lease NOT extended); a different owner is refused
+// as held-by-other; a missing token keeps "lost" + slot_token_absent.
 // =====================================================================
 export class SlotClaimDO {
   constructor(ctx, env) {
@@ -19262,6 +19339,104 @@ export class SlotClaimDO {
       await this.env.KAHWA_STATE.put(key, JSON.stringify(record), { expirationTtl: KV_TTL_SLOT_S });
       return true;
     } catch { return false; }
+  }
+  // Q-046 (W7-W5-N1, heal-on-read): the dirty flag + the three heal
+  // paths. kv_dirty lives on the record JSON itself (the `data`
+  // column) — no schema migration; the Workers runtime's
+  // CREATE TABLE IF NOT EXISTS would not add a column to the live
+  // table anyway. The flag is stripped from every record returned
+  // to the Worker (the Worker re-writes the clean bytes to KV), so
+  // it never leaks into the KV read surface as a decision input.
+  // _noteKvWrite runs after every mutation's write-through:
+  //   kv_write true  -> clear a stale dirty flag (touch-heal A)
+  //   kv_write false -> persist dirty + schedule the alarm (heal B)
+  //   kv_write null  -> no write was attempted, nothing to record
+  // It returns the CLEAN record (kv_dirty stripped) for responses.
+  async _noteKvWrite(key, record, kvWrite) {
+    const clean = { ...record };
+    delete clean.kv_dirty;
+    delete clean.kv_dirty_touches;
+    if (kvWrite === true) {
+      if (record.kv_dirty) {
+        this.ctx.storage.sql.exec(
+          "UPDATE slot_claims SET data = ? WHERE key = ?",
+          JSON.stringify(clean), key,
+        );
+        log("slot_kv_dirty_cleared", { key, touches_to_heal: record.kv_dirty_touches || 0, via: "touch" });
+      }
+      return clean;
+    }
+    if (kvWrite === false) {
+      const dirty = { ...record, kv_dirty: true, kv_dirty_touches: 0 };
+      this.ctx.storage.sql.exec(
+        "UPDATE slot_claims SET data = ? WHERE key = ?",
+        JSON.stringify(dirty), key,
+      );
+      await this._scheduleKvHealAlarm();
+      return clean;
+    }
+    return clean;
+  }
+  // Heal path B: one alarm a few seconds out. DO alarms are
+  // at-least-once with exponential backoff from 2 s, up to 6
+  // retries — the ceiling means the alarm cannot stand alone for a
+  // prolonged outage; touch-heal (path A) is the backstop. A
+  // missing setAlarm (older test mocks) is tolerated: the flag
+  // persists and the next touch heals.
+  async _scheduleKvHealAlarm() {
+    try {
+      const s = this.ctx && this.ctx.storage;
+      if (s && typeof s.setAlarm === "function") await s.setAlarm(Date.now() + 5000);
+    } catch { /* best effort; the dirty flag + touch-heal remain */ }
+  }
+  // Heal path A (touch-driven): a touch on a dirty row re-attempts
+  // the write-through first and clears the flag on success. Returns
+  // the record to use afterwards (clean when healed, as-is when the
+  // re-attempt failed). Never throws: a failed heal leaves the flag
+  // set and the caller proceeds with the stored record.
+  async _healKvDirty(key, record) {
+    if (!record || record.kv_dirty !== true) return record;
+    const clean = { ...record };
+    delete clean.kv_dirty;
+    delete clean.kv_dirty_touches;
+    let ok = false;
+    try { ok = await this._kvWriteThrough(key, clean); } catch { ok = false; }
+    if (!ok) return record;
+    this.ctx.storage.sql.exec(
+      "UPDATE slot_claims SET data = ? WHERE key = ?",
+      JSON.stringify(clean), key,
+    );
+    log("slot_kv_dirty_cleared", { key, touches_to_heal: (record.kv_dirty_touches || 0) + 1, via: "touch" });
+    return clean;
+  }
+  // Heal path B handler: re-attempt the write-through for every
+  // dirty row. The slot table is bounded (one row per slot-day,
+  // 48 h TTL), so a full scan is cheap. Per-row try/catch: one
+  // bad row must not abort the rest. Never throws out of alarm().
+  async alarm() {
+    let rows = [];
+    try {
+      rows = this.ctx.storage.sql.exec("SELECT key, data FROM slot_claims").toArray();
+    } catch { return; }
+    for (const row of rows) {
+      let record = null;
+      try { record = JSON.parse(row.data); } catch { continue; }
+      if (!record || record.kv_dirty !== true) continue;
+      const clean = { ...record };
+      delete clean.kv_dirty;
+      delete clean.kv_dirty_touches;
+      let ok = false;
+      try { ok = await this._kvWriteThrough(row.key, clean); } catch { ok = false; }
+      log("slot_kv_heal_write", { key: row.key, ok, via: "alarm" });
+      if (!ok) continue;
+      try {
+        this.ctx.storage.sql.exec(
+          "UPDATE slot_claims SET data = ? WHERE key = ?",
+          JSON.stringify(clean), row.key,
+        );
+      } catch { continue; }
+      log("slot_kv_dirty_cleared", { key: row.key, touches_to_heal: record.kv_dirty_touches || 0, via: "alarm" });
+    }
   }
   async _kvAdopt(key) {
     // Legacy-record adoption on first touch: a slot the Worker
@@ -19330,7 +19505,10 @@ export class SlotClaimDO {
     const now = Date.now();
     const owner = typeof body.owner_token === "string" && body.owner_token ? body.owner_token : null;
     const ttlMs = this._ttlMs(body, SLOT_LEASE_INITIAL_MS);
-    const { record: existing } = await this._rowOrAdopt(key);
+    let { record: existing } = await this._rowOrAdopt(key);
+    // Q-046 heal path A: a touch on a dirty row re-attempts the
+    // write-through first (best effort; never blocks the verdict).
+    existing = await this._healKvDirty(key, existing);
     // Same owner re-claims (lost-response retry): same lease
     // semantics, no new owner — refresh the lease, keep the owner.
     // Only while the phase is still "claimed": a re-claim on a
@@ -19344,7 +19522,8 @@ export class SlotClaimDO {
         record.lease_expires_at_ms, record.updated_utc, JSON.stringify(record), key,
       );
       const kvWrite = await this._kvWriteThrough(key, record);
-      return { ok: true, state: "already_yours", phase: "claimed", lease_expires_at_ms: record.lease_expires_at_ms, now_ms: now, superseded_owner: null, record, kv_write: kvWrite };
+      const outRecord = await this._noteKvWrite(key, record, kvWrite);
+      return { ok: true, state: "already_yours", phase: "claimed", lease_expires_at_ms: record.lease_expires_at_ms, now_ms: now, superseded_owner: null, record: outRecord, kv_write: kvWrite };
     }
     // A live claim held by someone else, a publishing claim (never
     // taken over, however old), or a terminal published claim: the
@@ -19386,25 +19565,47 @@ export class SlotClaimDO {
     }
     const record = this._recordFromRow(rows[0]);
     const kvWrite = await this._kvWriteThrough(key, record);
-    return { ok: true, state: "acquired", phase: "claimed", lease_expires_at_ms: record.lease_expires_at_ms, now_ms: now, superseded_owner: prevOwner, record, kv_write: kvWrite };
+    const outRecord = await this._noteKvWrite(key, record, kvWrite);
+    return { ok: true, state: "acquired", phase: "claimed", lease_expires_at_ms: record.lease_expires_at_ms, now_ms: now, superseded_owner: prevOwner, record: outRecord, kv_write: kvWrite };
   }
 
   async _renew(key, body) {
     const now = Date.now();
     const owner = typeof body.owner_token === "string" ? body.owner_token : "";
     const ttlMs = this._ttlMs(body, SLOT_LEASE_RENEWED_MS);
-    const { record: existing } = await this._rowOrAdopt(key);
+    let { record: existing } = await this._rowOrAdopt(key);
+    // Q-046 heal path A: a touch on a dirty row re-attempts the
+    // write-through first (best effort; never blocks the verdict).
+    existing = await this._healKvDirty(key, existing);
     const base = { ok: true, reason: null, owner_token: owner, phase: existing?.phase || null, lease_expires_at_ms: slotLeaseExpiresAtMs(existing), now_ms: now, record: existing || null, kv_write: null };
     if (!existing) return { ...base, state: "expired", phase: null, lease_expires_at_ms: null };
-    if (existing.owner_token && existing.owner_token !== owner) return { ...base, state: "lost" };
-    if (!existing.owner_token && owner !== "") return { ...base, state: "lost" };
-    // A claim with no owner (legacy token-less claim adopted from KV)
-    // can only be renewed by a caller that also sends no owner — the
-    // gate always sends one; an empty owner here is a caller bug.
-    if (!owner) return { ...base, state: "lost" };
+    // Q-046: a caller that sends no token keeps the old verdict
+    // ("lost") and is logged — a missing token is a caller bug, not
+    // a held-by-other. Checked BEFORE the owner comparison so the
+    // no-token case never answers "refused".
+    if (!owner) { log("slot_token_absent", { key }); return { ...base, state: "lost" }; }
+    // Q-046: a different owner is refused as held-by-other (was
+    // "lost" — same abort for every known consumer, now the exact
+    // verdict the design names).
+    if (existing.owner_token && existing.owner_token !== owner) return { ...base, state: "refused", reason: "held-by-other" };
+    if (!existing.owner_token) return { ...base, state: "lost" };
     if (existing.status === "done" || existing.phase === "published") return { ...base, state: "lost" };
     if (existing.status !== "claimed") return { ...base, state: "expired" };
-    if (existing.phase === "publishing") return { ...base, state: "refused", reason: "already-renewed" };
+    // Q-046: idempotent renewal. A same-owner retry of a renewal
+    // (lost response, transport retry) answers `renewed`, not
+    // `refused` — the renewal already happened, and a retry must
+    // not strand a valid lease. The lease is NOT extended: the
+    // returned record is the stored one, so a retry loop cannot
+    // stretch the window. A publishing lease whose lease already
+    // expired is `expired` (the publish step's window is over).
+    if (existing.phase === "publishing") {
+      if (typeof existing.lease_expires_at_ms === "number" && existing.lease_expires_at_ms > now) {
+        const kvWrite = await this._kvWriteThrough(key, existing);
+        const outRecord = await this._noteKvWrite(key, existing, kvWrite);
+        return { ok: true, state: "renewed", reason: "already-renewed", owner_token: owner, phase: "publishing", lease_expires_at_ms: existing.lease_expires_at_ms, now_ms: now, record: outRecord, kv_write: kvWrite };
+      }
+      return { ...base, state: "expired", reason: "lease-expired" };
+    }
     if (!slotClaimIsLive(existing, now)) return { ...base, state: "expired" };
     // Fencing read-verify passed: this caller still owns a live
     // claim. Renew exactly once: claimed -> publishing, lease now+55.
@@ -19414,14 +19615,17 @@ export class SlotClaimDO {
       record.lease_expires_at_ms, record.updated_utc, JSON.stringify(record), key,
     );
     const kvWrite = await this._kvWriteThrough(key, record);
-    return { ok: true, state: "renewed", reason: null, owner_token: owner, phase: "publishing", lease_expires_at_ms: record.lease_expires_at_ms, now_ms: now, record, kv_write: kvWrite };
+    const outRecord = await this._noteKvWrite(key, record, kvWrite);
+    return { ok: true, state: "renewed", reason: null, owner_token: owner, phase: "publishing", lease_expires_at_ms: record.lease_expires_at_ms, now_ms: now, record: outRecord, kv_write: kvWrite };
   }
 
   async _release(key, body) {
     const now = Date.now();
     const owner = typeof body.owner_token === "string" ? body.owner_token : "";
     const status = body.status === "failed" ? "failed" : "released";
-    const { record: existing } = await this._rowOrAdopt(key);
+    let { record: existing } = await this._rowOrAdopt(key);
+    // Q-046 heal path A (see _claim).
+    existing = await this._healKvDirty(key, existing);
     if (!existing) return { ok: true, state: "not_found", phase: null, lease_expires_at_ms: null, now_ms: now, record: null, kv_write: null };
     if (existing.owner_token && owner && existing.owner_token !== owner) {
       return { ok: true, state: "not_owner", phase: existing.phase || null, lease_expires_at_ms: slotLeaseExpiresAtMs(existing), now_ms: now, record: existing, kv_write: null };
@@ -19433,7 +19637,8 @@ export class SlotClaimDO {
       status, phase, record.updated_utc, JSON.stringify(record), key,
     );
     const kvWrite = await this._kvWriteThrough(key, record);
-    return { ok: true, state: status, phase, lease_expires_at_ms: record.lease_expires_at_ms, now_ms: now, record, kv_write: kvWrite };
+    const outRecord = await this._noteKvWrite(key, record, kvWrite);
+    return { ok: true, state: status, phase, lease_expires_at_ms: record.lease_expires_at_ms, now_ms: now, record: outRecord, kv_write: kvWrite };
   }
 
   async _sync(key, body) {
@@ -19457,12 +19662,16 @@ export class SlotClaimDO {
       this._insertRow(key, record);
     }
     const kvWrite = await this._kvWriteThrough(key, record);
-    return { ok: true, state: "synced", phase: record.phase || null, lease_expires_at_ms: slotLeaseExpiresAtMs(record), now_ms: now, record, kv_write: kvWrite };
+    const outRecord = await this._noteKvWrite(key, record, kvWrite);
+    return { ok: true, state: "synced", phase: record.phase || null, lease_expires_at_ms: slotLeaseExpiresAtMs(record), now_ms: now, record: outRecord, kv_write: kvWrite };
   }
 
   async _state(key) {
     const { record } = await this._rowOrAdopt(key);
-    return { ok: true, found: !!record, record: record || null, now_ms: Date.now() };
+    // Q-046 heal path A: even a read-only touch heals a dirty row
+    // (best effort; a failed re-attempt leaves the flag set).
+    const healed = await this._healKvDirty(key, record);
+    return { ok: true, found: !!healed, record: healed || null, now_ms: Date.now() };
   }
 }
 
@@ -19528,6 +19737,162 @@ async function readSlotDoMode(env, base) {
   return { ok: true, mode: "off" };
 }
 
+// Q-046 (W7-W5-N1): the slot-check DO-reconcile flag, same pattern
+// as readSlotDoMode (KV flag, no new env var — the worker is at
+// 64/64 vars, zero spare slots):
+//   absent / anything else -> "off" (today's KV-only behaviour,
+//     byte-identical — the code lands inert)
+//   "shadow"  -> DO reconcile runs and logs, but every decision
+//     stays KV-based (observability only; the heal write-back
+//     still runs — it repairs the cache toward DO truth, it is not
+//     a decision)
+//   "active"  -> DO reconcile is authoritative: a stale KV free
+//     verdict is confirmed against the DO before any backup is
+//     launched or any post is made; DO unavailable fails closed.
+// A read error ABORTS the caller fail-closed (a flag-read failure
+// is a KV problem, and the same KV problem can produce stale
+// records) — the caller decides the shape (503 / skip tick / abort).
+const SLOT_CHECK_DO_RECONCILE_FLAG_KEY = "kahwa:slot-check-do-reconcile";
+async function readSlotCheckDoReconcileMode(env, base) {
+  let flag = null;
+  try {
+    flag = await env.KAHWA_STATE.get(SLOT_CHECK_DO_RECONCILE_FLAG_KEY);
+  } catch {
+    log("slot_abort", { ...base, reason: "kahwa:slot-check-do-reconcile KV read failed, failing closed" });
+    return { ok: false, reason: "slot-check reconcile flag read failed" };
+  }
+  if (flag === "shadow" || flag === "active") return { ok: true, mode: flag };
+  return { ok: true, mode: "off" };
+}
+
+// Q-046 (W7-W5-N1): confirmFree — the ONE shared reconcile
+// primitive. Authority is direction-dependent, not reader-dependent:
+// KV may say "live" and be believed; KV may not say "free" and be
+// believed. Returns { verdict: "free" | "busy" | "unknown",
+// decided_by: "kv" | "do", kvRecord, doRecord, doLatencyMs,
+// kvDoDeltaS, deltaBucket, unbound, healed }.
+//   busy    -> do not act (no backup, no post, no state change)
+//   free    -> the slot is free in BOTH stores (or KV-only when
+//              unbound — the N1 hazard needs two diverging stores)
+//   unknown -> the DO could not be reached; every caller treats it
+//              as "do not act" and retries next tick. It is a
+//              DISTINCT third value on purpose: collapsing it into
+//              "busy" would hide a DO outage behind a normal-looking
+//              line; collapsing it into "free" re-opens the hole.
+// kvRecord may be passed in (callers that already did the strict
+// read avoid a second read of the same key); undefined reads it
+// via readSlotStateStrict, which THROWS on a rejected read — the
+// caller keeps today's fail-closed behaviour for that case.
+// opts.heal (default true): false in /sweep plan mode (?plan=1),
+// which must do NO KV writes — the verdict still consults the DO,
+// the write-back is skipped.
+// kvDoDeltaS / deltaBucket are DIAGNOSTICS ONLY: no decision
+// branch anywhere reads them (U14 asserts this statically).
+async function confirmFree(env, page, date, slot, kvRecord, opts = {}) {
+  const key = slotKey(page, date, slot);
+  const heal = opts.heal !== false;
+  const startedAt = Date.now();
+  const logPrimitive = (verdict, decidedBy, extra = {}) => {
+    log("slot_confirm_free", { key, page, slot, verdict, decided_by: decidedBy, do_latency_ms: extra.doLatencyMs ?? null, kv_do_delta_s: extra.kvDoDeltaS ?? null, delta_bucket: extra.deltaBucket ?? "n/a", unbound: !!extra.unbound });
+  };
+  let kv = kvRecord;
+  if (kv === undefined) kv = await readSlotStateStrict(env, page, date, slot);
+  // Fast path (steady state, zero extra DO calls): a KV record that
+  // says live — phase publishing/published, or an unexpired lease —
+  // is believed on its own. A false-busy is harmless and
+  // self-expiring. A terminal `done` in KV blocks on its own too.
+  if (kv && slotClaimIsLive(kv, Date.now())) {
+    logPrimitive("busy", "kv");
+    return { verdict: "busy", decided_by: "kv", kvRecord: kv, doRecord: null, doLatencyMs: null, kvDoDeltaS: null, deltaBucket: "n/a", unbound: false, healed: false };
+  }
+  if (kv?.status === "done") {
+    logPrimitive("busy", "kv");
+    return { verdict: "busy", decided_by: "kv", kvRecord: kv, doRecord: null, doLatencyMs: null, kvDoDeltaS: null, deltaBucket: "n/a", unbound: false, healed: false };
+  }
+  // No binding: there is no second store to diverge from, so the
+  // N1 hazard cannot occur — today's KV-only behaviour stands, and
+  // the decision is marked as unconfirmed, never mistaken for a
+  // DO-confirmed one.
+  if (!env || !env[SLOT_DO_BINDING]) {
+    log("slot_confirm_free_no_do", { key, page, slot });
+    // Reached only when KV is neither live nor terminal done (both
+    // return above), so the KV-only verdict here is "free".
+    logPrimitive("free", "kv", { unbound: true });
+    return { verdict: "free", decided_by: "kv", kvRecord: kv, doRecord: null, doLatencyMs: null, kvDoDeltaS: null, deltaBucket: "n/a", unbound: true, healed: false };
+  }
+  // Dangerous branch only: expired lease, missing key, or a
+  // lease-less legacy record — confirm against the DO. Exactly one
+  // call, no manual retry loop: the Cloudflare runtime auto-retries
+  // DO calls (up to 5 attempts); a manual loop would multiply to
+  // ~15 attempts. A lease-less record is NEVER decided locally: the
+  // DO adopts it on first touch and answers authoritatively.
+  const doRes = await callSlotDoT(env, key, "/state", {}, SLOTDO_CLAIM_TIMEOUT_MS);
+  const doLatencyMs = Date.now() - startedAt;
+  if (!doRes.ok) {
+    log("slot_do_unavailable_fail_closed", { key, page, slot, attempts: 1, error: doRes.error || null });
+    logPrimitive("unknown", "do", { doLatencyMs });
+    return { verdict: "unknown", decided_by: "do", kvRecord: kv, doRecord: null, doLatencyMs, kvDoDeltaS: null, deltaBucket: "n/a", unbound: false, healed: false };
+  }
+  const doRecord = doRes.json && typeof doRes.json === "object" ? (doRes.json.record || null) : null;
+  const kvDoDeltaS = (kv && doRecord && typeof kv.updated_utc === "number" && typeof doRecord.updated_utc === "number")
+    ? Math.round((doRecord.updated_utc - kv.updated_utc) / 1000)
+    : null;
+  const deltaBucket = kvDoDeltaS === null ? "n/a" : (Math.abs(kvDoDeltaS) < 90 ? "under-90s" : "over-90s");
+  const doLive = !!doRecord && slotClaimIsLive(doRecord, Date.now());
+  const doTerminalDone = doRecord?.status === "done";
+  // Terminal conflict (reachable direction): the DO holds a terminal
+  // `done` while KV still shows a live-able record (expired claim,
+  // failed, ...). The union of "busy" wins; converge KV toward
+  // done (heal C) and log the divergence with both records. The
+  // reverse direction (KV `done` / DO `publishing`) never reaches
+  // this point — every caller short-circuits on a KV `done` first
+  // (§3 step 3), and the DO adopts the KV done on its next touch
+  // (_rowOrAdopt), so the DO converges to terminal without a call
+  // here; the KV-done short-circuit already blocks any action.
+  if (doTerminalDone) {
+    if (kv && kv.status !== "done") log("slot_divergence", { key, page, slot, do_record: doRecord, kv_record: kv });
+    // DO done wins for the verdict; converge KV toward it (heal C)
+    // unless the KV copy is newer (narrowing guard, no CAS).
+    let healed = false;
+    if (heal && (!kv || typeof kv.updated_utc !== "number" || typeof doRecord.updated_utc !== "number" || kv.updated_utc <= doRecord.updated_utc)) {
+      healed = await healSlotKvFromDo(env, key, doRecord);
+    }
+    logPrimitive("busy", "do", { doLatencyMs, kvDoDeltaS, deltaBucket });
+    return { verdict: "busy", decided_by: "do", kvRecord: kv, doRecord, doLatencyMs, kvDoDeltaS, deltaBucket, unbound: false, healed };
+  }
+  if (doLive) {
+    // N1, live: the DO holds a live lease while KV showed free.
+    // Heal path C — write the DO record back to KV (best effort),
+    // skipping when the stored updated_utc is newer.
+    let healed = false;
+    if (heal && (!kv || typeof kv.updated_utc !== "number" || typeof doRecord.updated_utc !== "number" || kv.updated_utc <= doRecord.updated_utc)) {
+      healed = await healSlotKvFromDo(env, key, doRecord);
+    }
+    logPrimitive("busy", "do", { doLatencyMs, kvDoDeltaS, deltaBucket });
+    return { verdict: "busy", decided_by: "do", kvRecord: kv, doRecord, doLatencyMs, kvDoDeltaS, deltaBucket, unbound: false, healed };
+  }
+  logPrimitive("free", "do", { doLatencyMs, kvDoDeltaS, deltaBucket });
+  return { verdict: "free", decided_by: "do", kvRecord: kv, doRecord, doLatencyMs, kvDoDeltaS, deltaBucket, unbound: false, healed: false };
+}
+
+// Heal path C writer: best-effort write of a DO record back to KV.
+// The kv_dirty marker (if the DO row carries one) is stripped —
+// the KV copy is the clean record, never a dirty flag. Returns
+// whether the put landed; logs slot_kv_heal_write in both cases.
+async function healSlotKvFromDo(env, key, doRecord) {
+  const clean = { ...doRecord };
+  delete clean.kv_dirty;
+  delete clean.kv_dirty_touches;
+  try {
+    await env.KAHWA_STATE.put(key, JSON.stringify(clean), { expirationTtl: KV_TTL_SLOT_S });
+    log("slot_kv_heal_write", { key, ok: true, via: "read" });
+    return true;
+  } catch {
+    log("slot_kv_heal_write", { key, ok: false, via: "read" });
+    return false;
+  }
+}
+
 // U3 C1: callSlotDo with a bounded wait. callSlotDo imposes no
 // timeout and never throws, so the bound is a race: on expiry the
 // caller sees do_timeout (ambiguous — the claim may have landed,
@@ -19583,8 +19948,15 @@ function classifySlotDo(res) {
 // already_yours if the first claim landed). Shadow: the DO verdict
 // is logged (wouldProceed) and the KV put proceeds as today — KV
 // authoritative. Enforce: the DO decides; on ok the DO-echoed
-// record is re-written to KV verbatim (glue parity — a KV failure
-// aborts, exactly as /mark-done answers 503).
+// record is re-written to KV verbatim (glue parity). Q-046 §4 —
+// DELIBERATE BEHAVIOUR CHANGE from #384: a KV mirror failure
+// after `acquired` / `already_yours` NO LONGER aborts the post.
+// The DO holds the lease atomically, every reader confirms a free
+// verdict against the DO, and the dirty-flag heal (§5) reconciles
+// KV — blocking a post on a cache-write failure trades a missed
+// post for nothing. The failure is logged loudly instead
+// (slot_claim_kv_mirror_failed). Shadow/off keep today's
+// fail-closed KV behaviour (KV is authoritative there).
 async function slotDoClaim(env, recordKey, claim, ownerToken, base, mode) {
   const { prefix, nonce } = slotDoTokenParts(ownerToken);
   const attempt = async () => {
@@ -19612,6 +19984,11 @@ async function slotDoClaim(env, recordKey, claim, ownerToken, base, mode) {
     return { ok: false, reason: "DO claim failed: " + c.failure };
   }
   if (c.state === "held_by_other") {
+    // Q-046 §7: the claim refusal is its own alertable event (the
+    // holder prefix, never the full token — the token value itself
+    // is never logged).
+    const holder = slotDoTokenParts(c.record?.owner_token || null).prefix;
+    log("slot_claim_refused_by_do", { ...base, holder, phase: c.phase, doState: c.state });
     log("slot_abort", { ...base, reason: "slot held by other owner", doState: c.state, doPhase: c.phase, ownerPrefix: prefix, claimNonce: nonce });
     return { ok: false, reason: "slot_held_by_other" };
   }
@@ -19621,20 +19998,26 @@ async function slotDoClaim(env, recordKey, claim, ownerToken, base, mode) {
   }
   try {
     await env.KAHWA_STATE.put(recordKey, JSON.stringify(c.record), { expirationTtl: KV_TTL_SLOT_S });
-  } catch {
-    log("slot_abort", { ...base, reason: "KV claim re-write failed, failing closed" });
-    return { ok: false, reason: "KV claim failed" };
+  } catch (e) {
+    // Q-046 §4 (deliberate change from #384): the DO holds the
+    // lease atomically — post anyway. The KV mirror is repaired by
+    // the dirty-flag heal (§5) and every reader confirms free
+    // against the DO. Logged loudly, never silent.
+    log("slot_claim_kv_mirror_failed", { ...base, doState: c.state, doKvWrite: c.kv_write, error: String((e && e.message) || e || "unknown").slice(0, 120) });
+    return { ok: true, doState: c.state, leaseUntil: c.lease_expires_at_ms, kvMirrorFailed: true };
   }
   return { ok: true, doState: c.state, leaseUntil: c.lease_expires_at_ms };
 }
 
 // U3 C3: exactly one renew, immediately before publishViaScheduler.
 // The operative effect is the phase transition to `publishing`,
-// which _renew performs itself (exactly-once, DO-enforced: a second
-// renew returns refused / already-renewed). No `phase` field in the
-// payload — _renew ignores it. Shadow: log wouldProceed, proceed
-// regardless. Enforce: anything but `renewed` aborts before the
-// publish + P1 SLOT_LEASE_LOST_PREPUBLISH.
+// which _renew performs itself (exactly-once, DO-enforced: a
+// same-owner renewal retry returns `renewed` again, idempotently,
+// lease NOT extended — Q-046; a different owner is refused as
+// held-by-other). No `phase` field in the payload — _renew ignores
+// it. Shadow: log wouldProceed, proceed regardless. Enforce:
+// anything but `renewed` aborts before the publish + P1
+// SLOT_LEASE_LOST_PREPUBLISH.
 async function slotDoRenew(env, recordKey, ownerToken, base, mode) {
   const { prefix, nonce } = slotDoTokenParts(ownerToken);
   const res = await callSlotDoT(env, recordKey, "/renew", { owner_token: ownerToken, ttl_s: 3300 }, SLOTDO_RENEW_TIMEOUT_MS);
@@ -19995,6 +20378,39 @@ export default {
       // var is visible here without reading logs. Keys off var_state in
       // {absent, empty} (§4 row 4 note); /slot-state keeps the two distinct.
       const postVarAbsentPages = PAGES.filter((p) => ["absent", "empty"].includes(pagePostVarStateFor(env, p)));
+      // Q-046: the shallow poll is a KV report-only heartbeat — it
+      // NEVER calls the DO (U10: no new DO call on a shallow poll)
+      // and stays 200 when the DO is down. do_bound names whether
+      // the DO binding was present. ?deep=1 (operator/CI only)
+      // compares the KV view against the DO, slot by slot, and
+      // reports divergence — a diagnostic, never a decision input.
+      const doBound = !!(env && env[SLOT_DO_BINDING]);
+      let deep = null;
+      if (url.searchParams.get("deep") === "1") {
+        const doStates = await Promise.all(
+          entries.map(({ page, slot }) => callSlotDoT(env, slotKey(page, date, slot), "/state", {}, SLOTDO_CLAIM_TIMEOUT_MS).catch(() => ({ ok: false, error: "do_call_threw" }))),
+        );
+        const divergences = [];
+        const doUnavailable = [];
+        entries.forEach(({ page, slot }, i) => {
+          const kv = states[i];
+          const res = doStates[i];
+          if (!res.ok) { doUnavailable.push({ page, slot, error: res.error || null }); return; }
+          const dr = res.json && typeof res.json === "object" ? (res.json.record || null) : null;
+          const kvBusy = !!kv && (slotClaimIsLive(kv, now) || kv.status === "done");
+          const doBusy = !!dr && (slotClaimIsLive(dr, now) || dr.status === "done");
+          const kvDone = kv?.status === "done";
+          const doDone = dr?.status === "done";
+          const kvPublishing = kv?.status === "claimed" && (kv?.phase === "publishing" || kv?.phase === "published");
+          const doPublishing = dr?.status === "claimed" && (dr?.phase === "publishing" || dr?.phase === "published");
+          let kind = null;
+          if ((kvDone && doPublishing) || (doDone && kvPublishing)) kind = "terminal-conflict";
+          else if (!kvBusy && doBusy) kind = "kv-free-do-live";
+          else if (kvBusy && !doBusy) kind = "kv-live-do-free";
+          if (kind) divergences.push({ page, slot, kind, kv_status: kv?.status || null, kv_phase: kv?.phase || null, do_status: dr?.status || null, do_phase: dr?.phase || null });
+        });
+        deep = { do_bound: doBound, divergence: divergences.length > 0, divergences, do_unavailable: doUnavailable };
+      }
       return Response.json({
         ok,
         now_utc: new Date(now).toISOString(),
@@ -20008,6 +20424,8 @@ export default {
         publishingEnabled: (env.PUBLISHING_ENABLED || "false") === "true",
         dryRun: (env.DRY_RUN || "true") === "true",
         fbBlocked: !!(fbBlock && fbBlock.until > now),
+        do_bound: doBound,
+        ...(deep ? { deep } : {}),
       });
     }
 
@@ -20028,6 +20446,39 @@ export default {
       const live = isLive(env);
       if (state?.status === "done" || (state?.status === "dry-run-done" && !live)) {
         return Response.json({ slot: p.slot, date: p.date, page: p.page, status: "already-done", leg: state.leg || null, post_id: state.post_id || null });
+      }
+      // Q-046 (W7-W5-N1, heal-on-read): a KV record that says the
+      // slot is free must be confirmed against the DO before a
+      // backup is launched — a renewal whose KV write-through failed
+      // leaves KV stale while the DO holds a live publishing lease,
+      // and the old KV-only read launched a backup for it. Flag
+      // kahwa:slot-check-do-reconcile: absent = today's behaviour
+      // (byte-identical), shadow = reconcile + log, decision stays
+      // KV-based, active = the DO verdict decides. A flag-read
+      // error fails closed with 503 (a KV problem can itself
+      // produce stale records).
+      const reconcile = await readSlotCheckDoReconcileMode(env, { page: p.page, slot: p.slot, date: p.date });
+      if (!reconcile.ok) {
+        return Response.json({ ok: false, error: "slot-check reconcile flag read failed" }, { status: 503 });
+      }
+      if (reconcile.mode !== "off") {
+        const shadow = reconcile.mode === "shadow";
+        const cf = await confirmFree(env, p.page, p.date, p.slot, state);
+        if (cf.unbound) {
+          log("slot_check_no_do_binding", { key: slotKey(p.page, p.date, p.slot), page: p.page, slot: p.slot });
+        } else if (cf.verdict === "unknown") {
+          log("slot_check_do_unavailable", { key: slotKey(p.page, p.date, p.slot), page: p.page, slot: p.slot, ...(shadow ? { shadow: true } : {}) });
+          if (!shadow) return Response.json({ ok: false, error: "slot-claim DO unavailable" }, { status: 503 });
+        } else if (cf.verdict === "busy" && cf.decided_by === "do") {
+          log("slot_check_do_live_kv_stale", { key: slotKey(p.page, p.date, p.slot), page: p.page, slot: p.slot, do_lease_ms: cf.doRecord?.lease_expires_at_ms ?? null, kv_phase: state?.phase || null, kv_lease_ms: state?.lease_expires_at_ms ?? null, healed: cf.healed, ...(shadow ? { shadow: true } : {}) });
+          if (!shadow) return Response.json({ slot: p.slot, date: p.date, page: p.page, status: "already-done", leg: cf.doRecord?.leg || state?.leg || null, post_id: null });
+        } else if (cf.verdict === "free") {
+          log("slot_check_do_confirmed_free", { key: slotKey(p.page, p.date, p.slot), page: p.page, slot: p.slot, ...(shadow ? { shadow: true } : {}) });
+        }
+        // Shadow: the decision below stays KV-based, exactly as
+        // today. Active + free: the KV lease check below cannot
+        // fire (KV already said free); active + busy was returned
+        // above; active + unbound mirrors the KV verdict.
       }
       // P7-14 (contract §T+30): the lease rule, not the 15-min rule.
       // A claimed record whose lease is still live on the Worker
@@ -20172,6 +20623,37 @@ export default {
           return Response.json({ recorded: false, state: "not_owner", key });
         }
       }
+      // Q-046 (W7-W5-N1, heal-on-read): the guard's KV read can be
+      // stale — a terminal `done` the DO holds is invisible to it.
+      // Confirm a free verdict against the DO; a DO `done` refuses
+      // the overwrite exactly like a KV `done` above. Flag
+      // kahwa:slot-check-do-reconcile: absent = today's behaviour,
+      // shadow = reconcile + log, decision stays KV-based, active =
+      // the DO verdict decides. DO unavailable fails closed (503).
+      // Scoped to the done case only, per the design: a DO
+      // `publishing` row does not refuse a release here (the owner
+      // check above + the DO claim/sync paths own that fencing).
+      const reconcile = await readSlotCheckDoReconcileMode(env, { key, page, slot });
+      if (!reconcile.ok) {
+        return Response.json({ ok: false, error: "slot-check reconcile flag read failed" }, { status: 503 });
+      }
+      if (reconcile.mode !== "off") {
+        const shadow = reconcile.mode === "shadow";
+        const cf = await confirmFree(env, page, date, slot, existing);
+        if (cf.verdict === "unknown") {
+          log("markdone_do_unavailable", { key, page, slot, ...(shadow ? { shadow: true } : {}) });
+          if (!shadow) return Response.json({ ok: false, error: "slot-claim DO unavailable" }, { status: 503 });
+        } else if (cf.doRecord?.status === "done" && existing?.status !== "done") {
+          log("markdone_do_done_kv_stale", { key, page, slot, status, ...(shadow ? { shadow: true } : {}) });
+          if (!shadow) {
+            if (status === "claimed") {
+              const nowMs = Date.now();
+              return Response.json({ state: "held_by_other", phase: "published", lease_expires_at_ms: slotLeaseExpiresAtMs(cf.doRecord), now_ms: nowMs, superseded_owner: null, recorded: false, key, reason: "slot already done (DO)" });
+            }
+            return Response.json({ recorded: false, key, reason: "slot already done (DO)" });
+          }
+        }
+      }
       const nowMs = Date.now();
       const leg = typeof body.leg === "string" ? body.leg : "circleci";
       // P7-14: the record gains the contract's three fields. Claimed
@@ -20220,15 +20702,21 @@ export default {
           }
           // Acquired / already_yours: the DO wrote through to KV
           // already; the Worker re-writes the DO's record verbatim
-          // (same bytes) so a KV failure still answers 503 exactly
-          // as the legacy path did — the gate retries the claim and
-          // gets already_yours.
+          // (same bytes). Q-046 §2 — DELIBERATE CHANGE from the
+          // old 503: a KV mirror failure here NO LONGER fails the
+          // claim. The DO holds the claim atomically (a gate retry
+          // would answer already_yours anyway), the dirty flag is
+          // set when the DO's own write-through failed, and every
+          // reader confirms free against the DO. The answer is 200
+          // recorded:true with kv_stale:true, logged loudly.
+          let kvMirrorFailed = false;
           try {
             await env.KAHWA_STATE.put(key, JSON.stringify(verdict.record), { expirationTtl: KV_TTL_SLOT_S });
-          } catch {
-            return Response.json({ ok: false, error: "slot-state KV write failed" }, { status: 503 });
+          } catch (e) {
+            kvMirrorFailed = true;
+            log("slot_markdone_kv_mirror_failed", { key, page, slot, state: verdict.state, doKvWrite: verdict.kv_write ?? null, error: String((e && e.message) || e || "unknown").slice(0, 120) });
           }
-          return Response.json({ state: verdict.state, phase: verdict.phase, lease_expires_at_ms: verdict.lease_expires_at_ms, now_ms: verdict.now_ms, superseded_owner: verdict.superseded_owner ?? null, recorded: true, key });
+          return Response.json({ state: verdict.state, phase: verdict.phase, lease_expires_at_ms: verdict.lease_expires_at_ms, now_ms: verdict.now_ms, superseded_owner: verdict.superseded_owner ?? null, recorded: true, key, kv_stale: verdict.kv_write === false || kvMirrorFailed });
         }
         const syncRes = await callSlotDo(env, key, "/sync", { record: value });
         if (!syncRes.ok) {
@@ -20258,16 +20746,25 @@ export default {
     // Called exactly once per slot, at publish-step start, to move
     // the lease to now+55 min (ttl_s=3300) and flip the phase to
     // publishing. Compare-and-set on owner_token, verified against
-    // the Worker clock: wrong token -> "lost", expired lease ->
-    // "expired", second renewal -> "refused" (reason already-renewed).
-    // Anything but "renewed" aborts the CI job (LEASE_LOST) — so the
-    // verdict is HTTP 200 with the state field, never a 4xx (the
-    // transport retry rule must not confuse a verdict with a failure).
+    // the Worker clock: wrong token -> "refused" (held-by-other),
+    // expired lease -> "expired", no token -> "lost". A same-owner
+    // renewal retry answers "renewed" again (idempotent, Q-046 —
+    // the old already-renewed refusal is gone: a retry must not
+    // strand a valid lease). Anything but "renewed" aborts the CI
+    // job (LEASE_LOST) — so the verdict is HTTP 200 with the state
+    // field, never a 4xx (the transport retry rule must not confuse
+    // a verdict with a failure).
     // The renewal REQUIRES the DO binding: without it there is no
     // fencing to verify against, so it fails CLOSED (503). The
     // Worker's own KV re-write after a renewal is best-effort (the DO
     // already wrote through; a 503 here would strand a valid lease,
     // because a renewal retry answers "refused").
+    // Q-046: when the DO's write-through failed (kv_write false)
+    // the response carries kv_stale: true and the DO persists
+    // kv_dirty (healed on the next touch / alarm / read). CALLER
+    // RULE: `renewed` with kv_stale: true is a SUCCESS — do not
+    // retry the renewal on it, do not treat it as lease loss,
+    // do not 503.
     if (request.method === "POST" && url.pathname === "/slot-renew") {
       const auth = glueAuth(request, env);
       if (!auth.ok) return Response.json({ ok: false, error: auth.error }, { status: auth.status });
@@ -20291,7 +20788,11 @@ export default {
         return Response.json({ ok: false, error: "slot-claim DO unavailable: " + renewRes.error }, { status: 503 });
       }
       const v = renewRes.json;
-      log("slot_renew_do", { key, page, slot, state: v.state, phase: v.phase, reason: v.reason || null, kv_write: v.kv_write === true });
+      // Q-046 §5: kv_stale is true exactly when the DO's
+      // write-through failed (kv_write === false). A null kv_write
+      // (no write attempted — refused/expired/lost) is not stale.
+      const kvStale = v.kv_write === false;
+      log("slot_renew_do", { key, page, slot, state: v.state, phase: v.phase, reason: v.reason || null, kv_write: v.kv_write === true, kv_stale: kvStale });
       if (v.state === "renewed" && v.record) {
         // Best-effort KV re-write (see header): the DO already wrote
         // through; a failure here is logged, never a 503.
@@ -20301,7 +20802,7 @@ export default {
           log("slot_renew_kv_write_fail", { key, page, slot });
         }
       }
-      return Response.json({ state: v.state, reason: v.reason ?? null, owner_token: v.owner_token, phase: v.phase ?? null, lease_expires_at_ms: v.lease_expires_at_ms ?? null, now_ms: v.now_ms });
+      return Response.json({ state: v.state, reason: v.reason ?? null, owner_token: v.owner_token, phase: v.phase ?? null, lease_expires_at_ms: v.lease_expires_at_ms ?? null, now_ms: v.now_ms, kv_stale: kvStale });
     }
 
     // --- GET /slot-state: read-only slot lookup (CircleCI slot gate) ---
@@ -20332,6 +20833,10 @@ export default {
       const postVarState = pagePostVarStateFor(env, p.page);
       const key = slotKey(p.page, p.date, p.slot);
       let state = null;
+      // Q-046: the response names whether the DO binding was present
+      // — a KV-fallback answer (do_bound: false) is never mistaken
+      // for a DO-confirmed one.
+      const doBound = !!(env && env[SLOT_DO_BINDING]);
       if (env && env[SLOT_DO_BINDING]) {
         const stateRes = await callSlotDo(env, key, "/state", {});
         if (!stateRes.ok) {
@@ -20348,8 +20853,8 @@ export default {
           return Response.json({ ok: false, error: "slot-state KV read failed" }, { status: 503 });
         }
       }
-      if (!state) return Response.json({ slot: p.slot, date: p.date, page: p.page, status: "missing", leg: null, post_id: null, story_hash: null, phase: null, owner_token: null, lease_expires_at_ms: null, now_ms: nowMs, updated_utc: null, post_enabled: postEnabled, var_state: postVarState, varAbsent: postVarState === "absent" });
-      return Response.json({ slot: p.slot, date: p.date, page: p.page, status: state.status, leg: state.leg || null, post_id: state.post_id || null, story_hash: state.story_hash || null, phase: state.phase || null, owner_token: state.owner_token || null, lease_expires_at_ms: slotLeaseExpiresAtMs(state), now_ms: nowMs, updated_utc: state.updated_utc || null, post_enabled: postEnabled, var_state: postVarState, varAbsent: postVarState === "absent" });
+      if (!state) return Response.json({ slot: p.slot, date: p.date, page: p.page, status: "missing", leg: null, post_id: null, story_hash: null, phase: null, owner_token: null, lease_expires_at_ms: null, now_ms: nowMs, updated_utc: null, post_enabled: postEnabled, var_state: postVarState, varAbsent: postVarState === "absent", do_bound: doBound });
+      return Response.json({ slot: p.slot, date: p.date, page: p.page, status: state.status, leg: state.leg || null, post_id: state.post_id || null, story_hash: state.story_hash || null, phase: state.phase || null, owner_token: state.owner_token || null, lease_expires_at_ms: slotLeaseExpiresAtMs(state), now_ms: nowMs, updated_utc: state.updated_utc || null, post_enabled: postEnabled, var_state: postVarState, varAbsent: postVarState === "absent", do_bound: doBound });
     }
 
     // --- GET /debug/feed-has-story: read-only W3-F07 probe ---
@@ -20486,6 +20991,11 @@ export default {
       // day with no feed check at all — a worse duplicate risk than
       // W3-F07 itself. Refused slots are reported, never recovered.
       const ageRefused = [];
+      // Q-046: claimed records whose KV lease looks expired are
+      // reconcile candidates, not immediate recoveries — confirmFree
+      // below asks the DO before the sweep re-runs them. A KV-live
+      // lease still excludes the slot with no DO call.
+      const leaseCandidates = [];
       const toRecover = states
         .filter(({ s, slot, page, readError }) => {
           if (readError) return false;
@@ -20507,6 +21017,12 @@ export default {
           // phase) keeps the slot out of recovery; an expired lease
           // is recoverable past T+90 like any missed slot.
           if (s?.status === "claimed" && slotClaimIsLive(s, now)) return false;
+          if (s?.status === "claimed") {
+            // Q-046: KV-expired claim past T+90 — reconcile first.
+            // Not past T+90 yet: not a candidate at all.
+            if (now > slotStartUtcMs(date, slot) + 90 * 60 * 1000) leaseCandidates.push({ page, slot, s });
+            return false;
+          }
           // W3-F04: a photo-terminal slot is never auto-recovered —
           // failed_photo is re-driven by hand only. A
           // held_photo_pending slot IS selected past T+90: the sweep
@@ -20517,6 +21033,40 @@ export default {
           return now > slotStartUtcMs(date, slot) + 90 * 60 * 1000;
         })
         .map(({ page, slot }) => ({ page, slot }));
+      // Q-046: reconcile the lease candidates against the DO.
+      // Off mode keeps today's KV-only selection (candidates rejoin
+      // toRecover). Active: DO-busy or DO-unavailable excludes the
+      // slot this tick (skip, retry next tick); DO-free recovers it.
+      // Shadow: reconcile + log, decision stays KV-based (candidates
+      // rejoin). A flag-read error fails closed with 503. Plan mode
+      // (?plan=1) still does NO KV writes — the heal write-back is
+      // skipped there (the verdict still consults the DO).
+      if (leaseCandidates.length > 0) {
+        const reconcile = await readSlotCheckDoReconcileMode(env, { date });
+        if (!reconcile.ok) {
+          return Response.json({ ok: false, error: "slot-check reconcile flag read failed" }, { status: 503 });
+        }
+        if (reconcile.mode === "off") {
+          for (const { page, slot } of leaseCandidates) toRecover.push({ page, slot });
+        } else {
+          const shadow = reconcile.mode === "shadow";
+          const planMode = url.searchParams.get("plan") === "1";
+          for (const { page, slot, s } of leaseCandidates) {
+            const cf = await confirmFree(env, page, date, slot, s, { heal: !planMode });
+            if (cf.verdict === "unknown") {
+              log("sweep_do_unavailable", { date, slot, page, ...(shadow ? { shadow: true } : {}) });
+              if (shadow) toRecover.push({ page, slot });
+              continue;
+            }
+            if (cf.verdict === "busy" && cf.decided_by === "do") {
+              log("sweep_do_live_kv_stale", { date, slot, page, do_lease_ms: cf.doRecord?.lease_expires_at_ms ?? null, kv_phase: s?.phase || null, kv_lease_ms: s?.lease_expires_at_ms ?? null, healed: cf.healed, ...(shadow ? { shadow: true } : {}) });
+              if (shadow) toRecover.push({ page, slot });
+              continue;
+            }
+            toRecover.push({ page, slot });
+          }
+        }
+      }
       // Recovery runs after the response (5-second rule); outcomes
       // land in KV and are visible via /health. "still_missed" here
       // = slots still missed at response time.
@@ -20837,4 +21387,4 @@ export { extractAwardLatinNames, countNamedSourcePersons, awardNameMatches, awar
 
 // U3-FIX (2026-12-07): test-only exports for
 // test-u3-worker-claim-do-2026-12-07.mjs. No runtime behaviour.
-export { classifySlotDo, callSlotDoT, slotDoOwnerToken, slotDoTokenParts, slotDoSyncRecord, sweepDowngradeSlot, retrySlotSyncMarker, SLOTDO_FLAG_KEY, SLOTSYNC_FAIL_PREFIX };
+export { classifySlotDo, callSlotDoT, slotDoOwnerToken, slotDoTokenParts, slotDoSyncRecord, sweepDowngradeSlot, retrySlotSyncMarker, SLOTDO_FLAG_KEY, SLOTSYNC_FAIL_PREFIX, confirmFree, readSlotCheckDoReconcileMode, healSlotKvFromDo, slotDoClaim, SLOT_CHECK_DO_RECONCILE_FLAG_KEY };
