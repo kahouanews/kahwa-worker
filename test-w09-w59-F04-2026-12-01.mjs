@@ -5,6 +5,7 @@
 // STORY_SUBJECT_STOP. (Residual 1, Spezia club-as-subject, needs
 // team-table expansion and is out of scope here.)
 //   node test-w09-w59-F04-2026-12-01.mjs   (exit 0 = all pass)
+// BL-03 (10 Dec 2026): Cairo expectation updated for the P2-8 canonical id.
 import { storySubject, extractStoryIdentity } from "./worker.js";
 
 let passed = 0;
@@ -31,7 +32,7 @@ check("subject of 'Al Hilal sign Mbappe in Doha' is mbappe, not doha",
 }
 {
   const a = extractStoryIdentity("Mbappe joins Al Ahly in Cairo", "");
-  check("Cairo: subject is mbappe, not cairo", a === "الاهلي المسري|transfer|mbappe", JSON.stringify(a));
+  check("Cairo: subject is mbappe, not cairo", a === "الاهلي|transfer|mbappe", JSON.stringify(a)); // BL-03 P2-8: canonical Al Ahly id is now "الاهلي"
 }
 {
   const a = extractStoryIdentity("Saka joins Ajax in Amsterdam", "");
