@@ -414,6 +414,17 @@ const sweepHoldEscalatedKey = (date, slot) => `sweep_hold_escalated:${date}:${sl
 
 const slotKey = (page, date, slot) => `slot:${page}:${date}:${slot}`;
 
+// Q-062 intent-record constants (§8 seeds only — per-leg p99
+// measurements replace INTENT_MAX_DELAY_MS per leg once they exist).
+const INTENT_KEY_PREFIX = "kahwa:intent:";
+const INTENT_MAX_DELAY_MS = 120 * 60 * 1000; // seed (finding's >90 min + margin)
+const INTENT_MAX_DELAY_MS_BY_LEG = {}; // per-leg measured max_delay_ms; empty until Phase 0 / live measurement lands
+const INTENT_DISPATCH_GRACE_MS = 5 * 60 * 1000; // seed (p99(W-2 - W-1) + margin once measured)
+const INTENT_HOLD_GRACE_MS = 10 * 60 * 1000; // hold_deadline = intended_publish_at + max_delay_ms + grace
+const INTENT_HOLD_ESCALATE_COUNT = SWEEP_NULL_ESCALATE_COUNT; // 3 holds -> alert-only escalation, same surface as the null streak
+const INTENT_SCHEDULER_LEGS = new Set(["buffer", "voholabs", "brightbean", "woopsocial", "status200"]);
+const INTENT_IMMEDIATE_LEGS = new Set(["graph-api", "ampli", "shapeless", "hermoso"]);
+
 // P7-14 lease helpers: ONE rule for every reader of a slot record.
 // A record is "lease-live" when it is a claim whose lease has not
 // expired on the Worker clock. Phase "publishing" is live however
@@ -9057,6 +9068,28 @@ async function publishViaScheduler(env, page, category, message, storyHash, medi
   const t0 = Date.now();
   const dueAtMs = Date.now() + 5 * 60 * 1000;
   let dirty = false;
+  // Q-062 W-1 — phase-1 intent write (`intended`), AFTER the 14c-a
+  // pre-send check and AFTER dueAtMs, BEFORE either walk. One KV key
+  // per slot; covers slot, burst and breaking callers at once (all
+  // three reach this funnel via postPickedItem). Fail-closed: if the
+  // put fails, refuse the dispatch and log `intent_write_fail` (the
+  // slot retries; the worst case stays a late post). Skipped when
+  // there is no slot identity (no slotKey), no story hash, or no KV
+  // binding — dispatch proceeds unchanged in those cases.
+  let intentRecord = null;
+  {
+    const intentMatch = typeof slotId === "string" ? /^(?:slot|burst|brk):([^:]+):(\d{4}-\d{2}-\d{2}):(.+)$/.exec(slotId) : null;
+    const intentHash = typeof storyHash === "string" ? storyHash : "";
+    if (intentMatch && intentHash && env.KAHWA_STATE) {
+      const intentHeadline = String(message || "").split("\n")[0].replace(/^[^\p{L}\p{N}]+/u, "").trim().slice(0, 80);
+      try {
+        intentRecord = await writeIntent(env, intentMatch[1], intentMatch[2], intentMatch[3], intentHash, intentHeadline, dueAtMs, Date.now());
+      } catch {
+        log("intent_write_fail", { page, category, storyHash: intentHash });
+        return { ok: false, reason: "intent write failed" };
+      }
+    }
+  }
 
   // One walk over one ordered leg list. Returns success / blocked
   // (error 368) / exhausted. The breaker bookkeeping, skip logs and
@@ -9288,6 +9321,11 @@ async function publishViaScheduler(env, page, category, message, storyHash, medi
       // write never fails the dispatch — the post already landed.
       try { await recordBackstopDispatch(env, { page, date: backstopDate, storyId: storyHash, message, leg: w.leg, legPostId: w.postId, legsAttempted: w.attemptedLegs, channelId: env["BUFFER_CHANNEL_ID_" + page.toUpperCase()] || null, dispatchMode: backstopDispatchMode(w.leg), dueAtMs }); } catch { log("backstop_record_fail", { page, leg: w.leg }); }
       if (publishIdemKey) await recordPublishIdempotency(env, page, publishIdemKey, w.postId, w.leg);
+      // Q-062 W-2 — phase-2 upgrade (best-effort + 1 retry, fail-open).
+      if (intentRecord) {
+        const upgraded = await upgradeIntentQueued(env, intentRecord, w, dueAtMs);
+        if (upgraded === false) log("intent_upgrade_fail", { page, leg: w.leg });
+      }
       return { ok: true, postId: w.postId, leg: w.leg };
     }
     if (w.status === "blocked") return { ok: false, isBlock: true, code: w.code, detail: w.detail };
@@ -9335,6 +9373,11 @@ async function publishViaScheduler(env, page, category, message, storyHash, medi
     // text path — same guarantee, same failure rule).
     try { await recordBackstopDispatch(env, { page, date: backstopDate, storyId: storyHash, message, leg: w.leg, legPostId: w.postId, legsAttempted: w.attemptedLegs, channelId: env["BUFFER_CHANNEL_ID_" + page.toUpperCase()] || null, dispatchMode: backstopDispatchMode(w.leg), dueAtMs }); } catch { log("backstop_record_fail", { page, leg: w.leg }); }
     if (publishIdemKey) await recordPublishIdempotency(env, page, publishIdemKey, w.postId, w.leg);
+    // Q-062 W-2 — phase-2 upgrade (best-effort + 1 retry, fail-open).
+    if (intentRecord) {
+      const upgraded = await upgradeIntentQueued(env, intentRecord, w, dueAtMs);
+      if (upgraded === false) log("intent_upgrade_fail", { page, leg: w.leg });
+    }
     log("photo_published", { slot: slotId || null, category, page, leg: w.leg, postId: w.postId });
     return { ok: true, postId: w.postId, leg: w.leg, photoOutcome: { state: "done", decision: "posted_with_media", leg: w.leg, postId: w.postId, legsTried: w.legsTried } };
   }
@@ -9374,6 +9417,11 @@ async function publishViaScheduler(env, page, category, message, storyHash, medi
       // downgraded text post (same guarantee, same failure rule).
       try { await recordBackstopDispatch(env, { page, date: backstopDate, storyId: storyHash, message, leg: tw.leg, legPostId: tw.postId, legsAttempted: tw.attemptedLegs, channelId: env["BUFFER_CHANNEL_ID_" + page.toUpperCase()] || null, dispatchMode: backstopDispatchMode(tw.leg), dueAtMs }); } catch { log("backstop_record_fail", { page, leg: tw.leg }); }
       if (publishIdemKey) await recordPublishIdempotency(env, page, publishIdemKey, tw.postId, tw.leg);
+      // Q-062 W-2 — phase-2 upgrade (best-effort + 1 retry, fail-open).
+      if (intentRecord) {
+        const upgraded = await upgradeIntentQueued(env, intentRecord, tw, dueAtMs);
+        if (upgraded === false) log("intent_upgrade_fail", { page, leg: tw.leg });
+      }
       log("done_text_downgraded", { slot: slotId || null, category, page, leg: tw.leg, postId: tw.postId });
       return { ok: true, postId: tw.postId, leg: tw.leg, photoOutcome: { state: "done", decision: "done_text_downgraded", droppedMediaUrl: photoMedia, photoLegsTried: legsTried, caller: downgradeRecord.caller, slotId: slotId || null, remotePostId: tw.postId, leg: tw.leg } };
     }
@@ -11257,6 +11305,123 @@ async function writeBackstopRecord(env, record) {
 // STEP 1 — dispatch record (written once, on a successful dispatch;
 // a failed write is logged, never fails the dispatch — the post
 // already landed and the slot record is the authority).
+// Q-062 (W3-F07-QUEUED-P2): pre-publish intent record — one KV key per
+// slot, phase-1 `intended` write inside publishViaScheduler (W-1,
+// fail-closed) + phase-2 `queued` upgrade in the success blocks (W-2,
+// best-effort) + sweep-side hold/stale/phantom contract (W-sweep).
+// The intent record is the sweep-side queue guard: it answers "is a
+// post already queued for this slot, and when is it due?" and guards
+// the sweep's re-fire decision. It is never consulted by the publish
+// path as a dispatch gate (that is 14c-a's job), and its `post_id` is
+// Facebook-object-id-only — a queue id is never written there.
+function intentKey(page, date, slot) { return `${INTENT_KEY_PREFIX}${page}:${date}:${slot}`; }
+function intentIdempotencyKey(page, date, slot, storyHash) { return `slot:${page}:${date}:${slot}:${storyHash}`; }
+function intentMaxDelayMs(legId) { return INTENT_MAX_DELAY_MS_BY_LEG[legId] || INTENT_MAX_DELAY_MS; }
+async function readIntent(env, page, date, slot) {
+  // Throws on KV failure (fail-closed, like readSlotStateStrict) — the
+  // caller holds the job instead of deciding on an unknown intent.
+  return env.KAHWA_STATE.get(intentKey(page, date, slot), "json");
+}
+// Pure sweep decision for one intent at nowMs: "delivered" (already
+// done — run the existing post-id-first path), "hold" (queued_not_due),
+// "stale" (queued past hold_deadline — confirm, then one re-run),
+// "phantom" (intended past DISPATCH_GRACE — re-run unless the second
+// witness blocks), "none" (failed / unknown state — today's behaviour).
+function intentHoldState(intent, nowMs) {
+  if (!intent || typeof intent !== "object") return { decision: "none" };
+  if (intent.state === "delivered") return { decision: "delivered" };
+  if (intent.state === "queued") {
+    if (nowMs < (intent.hold_deadline_utc || 0)) return { decision: "hold", reason: "queued_not_due" };
+    return { decision: "stale" };
+  }
+  if (intent.state === "intended") {
+    const ageMs = nowMs - (intent.created_utc || nowMs);
+    if (ageMs < INTENT_DISPATCH_GRACE_MS) return { decision: "hold", reason: "queued_not_due" };
+    return { decision: "phantom" };
+  }
+  return { decision: "none" };
+}
+// Q-062 W-1 — phase-1 write, fail-closed. Returns the record written
+// (or preserved), or null when there is no slot identity / no hash /
+// no KV (dispatch proceeds unchanged in those cases — the hole stays
+// for hash-less posts, which is today's behaviour). Throws on KV
+// failure: the caller refuses the dispatch.
+async function writeIntent(env, page, date, slot, storyHash, headline, dueAtMs, nowMs) {
+  const key = intentKey(page, date, slot);
+  const candidate = {
+    v: 1, state: "intended", page, date, slot,
+    story_hash: storyHash, headline,
+    idempotency_key: intentIdempotencyKey(page, date, slot, storyHash),
+    leg: null, queue_id: null,
+    intended_publish_at: dueAtMs, intended_publish_source: "api_supplied",
+    queued_at: null, max_delay_ms: INTENT_MAX_DELAY_MS,
+    hold_deadline_utc: dueAtMs + INTENT_MAX_DELAY_MS + INTENT_HOLD_GRACE_MS,
+    post_id: null, dedupes: false, confirm_mode: "feedscan",
+    hold_count: 0, created_utc: nowMs, updated_utc: nowMs,
+  };
+  const existing = await env.KAHWA_STATE.get(key, "json");
+  // A live intent for the same story is never clobbered; a `failed`
+  // intent (stale/phantom re-run) or a re-planned slot (different
+  // story) gets a fresh `intended` record on the same key.
+  if (existing && existing.state !== "failed" && existing.story_hash === storyHash) return existing;
+  await env.KAHWA_STATE.put(key, JSON.stringify(candidate), { expirationTtl: KV_TTL_SLOT_S });
+  return candidate;
+}
+// Q-062 W-2 — phase-2 upgrade, best-effort with one retry, fail-open.
+// `walk` is runWalk's success return {postId, leg}. Returns true when
+// upgraded, "skipped" when there is no live `intended` record to
+// upgrade (CAS: the state moved underneath — never clobber), false
+// when the write failed after the retry. Scheduler legs keep the
+// worker-sent dueAt as intended_publish_at; immediate legs get the
+// W-1 time (call time). Immediate legs with a real id collapse
+// straight to `delivered`; a queue id is never written into post_id.
+async function upgradeIntentQueued(env, intent, walk, dueAtMs) {
+  if (!intent || !env.KAHWA_STATE) return "skipped";
+  const legId = walk.leg;
+  const isScheduler = INTENT_SCHEDULER_LEGS.has(legId);
+  const collapses = INTENT_IMMEDIATE_LEGS.has(legId) && walk.postId;
+  const nowMs = Date.now();
+  const maxDelay = intentMaxDelayMs(legId);
+  const intendedAt = isScheduler ? dueAtMs : intent.created_utc;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const cur = await env.KAHWA_STATE.get(intentKey(intent.page, intent.date, intent.slot), "json");
+      if (!cur || cur.state !== "intended") return "skipped";
+      const next = {
+        ...cur,
+        state: collapses ? "delivered" : "queued",
+        leg: legId,
+        queue_id: walk.postId ?? null,
+        queued_at: nowMs,
+        intended_publish_at: intendedAt,
+        intended_publish_source: isScheduler ? "api_supplied" : "sync",
+        max_delay_ms: maxDelay,
+        hold_deadline_utc: intendedAt + maxDelay + INTENT_HOLD_GRACE_MS,
+        confirm_mode: isScheduler ? "feedscan" : (collapses ? "postid" : "feedscan"),
+        dedupes: false,
+        post_id: collapses ? walk.postId : null,
+        ...(collapses ? { delivered_at_utc_ms: nowMs } : {}),
+        updated_utc: nowMs,
+      };
+      await env.KAHWA_STATE.put(intentKey(intent.page, intent.date, intent.slot), JSON.stringify(next), { expirationTtl: KV_TTL_SLOT_S });
+      return true;
+    } catch { /* one retry, then fail-open */ }
+  }
+  return false;
+}
+// Q-062 W-3 — async promotion to `delivered`. CAS: only an
+// `intended`/`queued`/`failed` record promotes (a delivered record
+// stays untouched). postId must be a real Facebook object id or null
+// (feed-scan promotion carries no id). Returns true when promoted.
+async function markIntentDelivered(env, intent, postId, nowMs) {
+  if (!intent || !env.KAHWA_STATE) return false;
+  try {
+    const cur = await env.KAHWA_STATE.get(intentKey(intent.page, intent.date, intent.slot), "json");
+    if (!cur || cur.state === "delivered") return cur?.state === "delivered";
+    await env.KAHWA_STATE.put(intentKey(intent.page, intent.date, intent.slot), JSON.stringify({ ...cur, state: "delivered", post_id: postId || null, delivered_at_utc_ms: nowMs, updated_utc: nowMs }), { expirationTtl: KV_TTL_SLOT_S });
+    return true;
+  } catch { return false; }
+}
 async function recordBackstopDispatch(env, { page, date, storyId, message, leg, legPostId, legsAttempted, channelId, dispatchMode, dueAtMs }) {
   const nowMs = Date.now();
   const fingerprint = await backstopFingerprint(message).catch(() => null);
@@ -14463,6 +14628,60 @@ async function sweepRecover(env, date, jobs) {
     // sweep re-posted. Legacy records without a headline fall back to
     // the title (same behaviour as before for those).
     if (state?.story_hash && (state?.headline || state?.story_title)) {
+      // Q-062 W-sweep — read the intent record FIRST; it guards the
+      // sweep's re-fire decision (the publish path never consults it).
+      // No intent record -> exactly today's behaviour below.
+      let intent = null;
+      let intentRefire = null; // { reason: "stale" | "phantom" } — the record is marked failed only on a confirmed miss (evidence-gated)
+      try {
+        intent = await readIntent(env, page, date, slot);
+      } catch {
+        log("sweep_intent_unknown", { date, slot, page });
+        continue;
+      }
+      if (intent) {
+        const verdict = intentHoldState(intent, nowMs);
+        if (verdict.decision === "hold") {
+          // HOLD, reason queued_not_due: no downgrade, no re-fire, no
+          // status change. Skip the feed scan entirely for this slot
+          // (the scan cannot prove anything before dueAt).
+          const held = { ...intent, hold_count: (intent.hold_count || 0) + 1, updated_utc: nowMs };
+          try { await env.KAHWA_STATE.put(intentKey(page, date, slot), JSON.stringify(held), { expirationTtl: KV_TTL_SLOT_S }); } catch { /* hold stands; the counter write is best effort */ }
+          log("sweep_intent_hold", { date, slot, page, reason: verdict.reason, state: intent.state, intent_age_ms: nowMs - (intent.created_utc || nowMs), hold_until_ms: intent.hold_deadline_utc || null, hold_count: held.hold_count });
+          if (held.hold_count >= INTENT_HOLD_ESCALATE_COUNT) {
+            // 3-hold alert-only escalation on the intent's OWN counter
+            // (the feed-null streak counter is never touched by intent
+            // holds — positive knowledge "queued, due at T" is never
+            // mislabelled as an unverifiable check). Same observability
+            // surface as noteFeedCheckNull, reason "queued_not_due".
+            // Alert-only: it never converts a hold into a re-fire.
+            log("sweep_feed_check_unresolved", { date, slot, page, reason: "queued_not_due", holdsInRow: held.hold_count, intent_state: intent.state, hold_until_ms: intent.hold_deadline_utc || null });
+            try { await env.KAHWA_STATE.put(sweepHoldEscalatedKey(date, slot), JSON.stringify({ date, slot, page, reason: "queued_not_due", at: nowMs, holdsInRow: held.hold_count }), { expirationTtl: KV_TTL_SLOT_S }); } catch { /* flag write is observability, never blocks the hold */ }
+          }
+          continue;
+        }
+        if (verdict.decision === "phantom") {
+          // Phantom rule: `intended` past DISPATCH_GRACE — nothing was
+          // queued, UNLESS the slot record shows a successful leg
+          // (Crash C: the W-2 upgrade write failed after a leg
+          // genuinely queued). Second witness: the slot record's
+          // successful leg (status "done" + sched_leg).
+          if (state?.status === "done" && state?.sched_leg) {
+            const held = { ...intent, hold_count: (intent.hold_count || 0) + 1, updated_utc: nowMs };
+            try { await env.KAHWA_STATE.put(intentKey(page, date, slot), JSON.stringify(held), { expirationTtl: KV_TTL_SLOT_S }); } catch { /* best effort */ }
+            log("sweep_intent_hold", { date, slot, page, reason: "phantom_blocked_by_witness", state: intent.state, intent_age_ms: nowMs - (intent.created_utc || nowMs), hold_until_ms: intent.hold_deadline_utc || null, hold_count: held.hold_count, leg: state.sched_leg });
+            continue;
+          }
+          intentRefire = { reason: "phantom" };
+        } else if (verdict.decision === "stale") {
+          // Stale rule: `queued` past hold_deadline_utc — the final
+          // feed scan below is the confirmation; the record is marked
+          // failed only when it finds no match (time- AND
+          // evidence-gated, never on count or age alone).
+          intentRefire = { reason: "stale" };
+        }
+        // "delivered" and "none" fall through to the feed check below.
+      }
       const slotStartMs = slotStartMsSafe(date, slot);
       // W3-F07 check order: (1) a real Facebook object id is checked
       // FIRST via verifyFbPostId — only its `true` is decisive, a
@@ -14491,6 +14710,14 @@ async function sweepRecover(env, date, jobs) {
         // F3: the post IS on the Page — the record is now verified, so
         // a later sweep trusts it and never re-checks this slot.
         await env.KAHWA_STATE.put(slotKey(page, date, slot), JSON.stringify({ ...state, status: "done", leg: "sweep-verified", verified: "fb-id", updated_utc: Date.now() }), { expirationTtl: KV_TTL_SLOT_S }).catch(() => {});
+        // Q-062 W-3 — async promotion: the intent is delivered too.
+        // post_id is the real Facebook object id only when the check
+        // ran post-id-first (verifySlotStory confirmed state.post_id);
+        // a feed-scan match carries no id, so post_id stays null.
+        if (intent && intent.state !== "delivered") {
+          const promoted = await markIntentDelivered(env, intent, check.method === "post-id" ? (state.post_id || null) : null, nowMs);
+          if (promoted) log("intent_delivered_observed", { date, slot, page, method: check.method || null, leg: intent.leg || null });
+        }
         log("sweep_found_on_page", { date, slot, page, reason: check.reason, method: check.method || "feed-scan" });
         try { await env.KAHWA_STATE.delete(sweepFeedNullKey(page, date, slot)).catch(() => {}); } catch { /* best effort */ }
         continue;
@@ -14498,6 +14725,13 @@ async function sweepRecover(env, date, jobs) {
       // W3-F07: confirmed missing (coverage proven) — the null streak
       // is over; fall through to the downgrade / re-fire below.
       log("sweep_feed_check_miss", { date, slot, page, reason: check.reason, pagesFetched: check.pagesFetched || 0 });
+      if (intentRefire) {
+        // Q-062 stale/phantom rule: one re-run reusing the intent's
+        // idempotency key (the re-run re-enters the normal publish
+        // path and re-passes the 14c-a check with the same key).
+        try { await env.KAHWA_STATE.put(intentKey(page, date, slot), JSON.stringify({ ...intent, state: "failed", updated_utc: nowMs }), { expirationTtl: KV_TTL_SLOT_S }); } catch { /* the re-fire below still runs; the record stays as it was */ }
+        log("intent_stale_refire", { date, slot, page, reason: intentRefire.reason, leg: intent.leg || null });
+      }
       try { await env.KAHWA_STATE.delete(sweepFeedNullKey(page, date, slot)).catch(() => {}); } catch { /* best effort */ }
     }
     // F3 (2026-11-21): a "done"-but-unverified record must not block the
