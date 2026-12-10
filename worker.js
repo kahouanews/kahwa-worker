@@ -8913,6 +8913,17 @@ async function recordPublishIdempotency(env, page, key, postId, leg) {
   }
 }
 
+// Q-065-14c: count dispatches that reach a keyed leg with no key
+// (empty storyHash), so the owner can tell whether empty hashes are
+// exceptional or routine. Day-keyed KV counter via the shared-budget
+// claim (best effort — a failed write never blocks the post). One
+// count per leg invocation; the diagnostic carries the leg, so
+// per-leg counts stay separable.
+async function countIdemUnavailable(env) {
+  if (!env.KAHWA_STATE) return;
+  await budgetClaim(env, "kahwa:publish-idem-unavailable:" + utcDayKey(), 48 * 3600);
+}
+
 // Walk the ordered scheduler legs top→bottom and return the first
 // successful publish, or { ok: false }. Rules (research report §5.2):
 // - 401/403 → key expired/revoked: OPEN immediately (probe hourly),
@@ -9218,9 +9229,9 @@ async function publishViaScheduler(env, page, category, message, storyHash, medi
 
         else if (leg.kind === "woopsocial") res = await callWoopSocial(env, page, message, dueAtMs);
         else if (leg.kind === "shapeless") res = await callShapeless(env, page, message, dueAtMs, mediaUrl);
-        else if (leg.kind === "hermoso") res = await callHermoso(env, page, message, dueAtMs, mediaUrl);
+        else if (leg.kind === "hermoso") res = await callHermoso(env, page, message, dueAtMs, mediaUrl, publishIdemKey, slotId);
         else if (leg.kind === "webhook") res = await callSchedulerWebhook(env, webhookUrl, page, category, message, storyHash, leg.payload || "legacy");
-        else if (leg.kind === "status200") res = await callStatus200(env, page, message, storyHash, dueAtMs);
+        else if (leg.kind === "status200") res = await callStatus200(env, page, message, storyHash, dueAtMs, publishIdemKey, slotId);
         else if (leg.kind === "ampli") res = await callAmpli(env, page, message, storyHash, dueAtMs);
       } catch (e) {
         res = { ok: false, status: 0 };
@@ -9699,6 +9710,10 @@ async function vohoDryRunPhotoProbe(env, page, imageUrl) {
   }
 }
 
+// Q-065-14c: no idempotency key is sent on this leg — no native
+// idempotency support is documented for this provider, and an
+// ignored header would mask the real guard (the 14c-a pre-send
+// check + backstop + sweep).
 async function callVoholabs(env, page, message, dueAtMs, mediaUrl) {
   const base = (env.VOHO_API_BASE || "").replace(/\/$/, "");
   const key = env.VOHO_API_KEY;
@@ -9982,8 +9997,10 @@ async function bbUploadImage(base, key, url) {
 // breaker treats them identically. The media URL is never logged.
 // TEXT posts send the caption as-is (plain text, no HTML wrapper —
 // BrightBean takes a plain caption, unlike Voholabs' <p> wrapper).
-// No idempotencyKey is sent: no stable post id reaches this leg, so
-// a retry after a 5xx could re-create the post — the sweep's
+// No idempotencyKey is sent (Q-065-14c): no native idempotency
+// support is documented for this provider, and an ignored header
+// would mask the real guard (the 14c-a pre-send check + backstop +
+// sweep). A retry after a 5xx could re-create the post — the sweep's
 // story_hash dedupe on the Page feed is the backstop, same as the
 // other legs (Buffer/Voholabs send none either).
 async function callBrightBean(env, page, message, dueAtMs, mediaUrl) {
@@ -10063,6 +10080,10 @@ async function callBrightBean(env, page, message, dueAtMs, mediaUrl) {
 // Response: the created post object; its id is the parent post id.
 // Do NOT flip the flag until a live API test passes (a DRAFT post
 // via the API, verified in the WoopSocial dashboard, then deleted).
+// Q-065-14c: no idempotency key is sent on this leg — no native
+// idempotency support is documented for this provider, and an
+// ignored header would mask the real guard (the 14c-a pre-send
+// check + backstop + sweep).
 async function callWoopSocial(env, page, message, dueAtMs) {
   const key = env.WOOPSOCIAL_API_KEY;
   const accountId = env["WOOPSOCIAL_ACCOUNT_ID_" + page.toUpperCase()];
@@ -10195,22 +10216,31 @@ async function callSchedulerWebhook(env, url, page, category, message, storyHash
 }
 
 // Status 200 Uploads (rank 12, emergency): REST API on Free, 30
-// successful posts/mo. Idempotency-Key = the story_hash (a retry
-// of the same post is a no-op server-side). 429 monthly_limit_reached
+// successful posts/mo. Idempotency-Key = the deterministic 14c key
+// pubidem:{page}:{slotId}:{storyHash} (a retry of the same post is
+// a no-op server-side — OpenAPI spec status200uploads.com/openapi.yaml,
+// POST /api/v2/posts, verified 2026-11-10). 429 monthly_limit_reached
 // carries error.resets_at = 1st of next month — honour it.
 // Endpoint is a var (STATUS200_ENDPOINT, empty = skipped) — verify
 // the exact path at deploy.
-async function callStatus200(env, page, message, storyHash, dueAtMs) {
+async function callStatus200(env, page, message, storyHash, dueAtMs, publishIdemKey, slotId) {
   const endpoint = env.STATUS200_ENDPOINT || "";
   const key = env.STATUS200_API_KEY;
   if (!endpoint || !key) return { ok: false, code: "not_configured" };
+  // Q-065-14c (b): the header carries the walk-threaded deterministic
+  // key pubidem:{page}:{slotId}:{storyHash} — never recomputed here.
+  // storyHash alone was page- and slot-blind. No key (empty
+  // storyHash) -> no header at all; diagnostic + count, walk on.
+  const s200Headers = { "Content-Type": "application/json", Authorization: `Bearer ${key}` };
+  if (publishIdemKey) s200Headers["Idempotency-Key"] = publishIdemKey;
+  else { log("publish_idempotency_unavailable", { page, slot: slotId || null, leg: "status200", reason: "empty_story_hash" }); await countIdemUnavailable(env); }
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
   try {
     const res = await fetch(endpoint, {
       method: "POST",
       signal: ctrl.signal,
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}`, "Idempotency-Key": storyHash },
+      headers: s200Headers,
       // Real API shape (verified 2026-11-10 from the OpenAPI spec
       // status200uploads.com/openapi.yaml): POST /api/v2/posts with
       // body {post:{accountId, platform, content:{text}, scheduledFor?}}.
@@ -10288,6 +10318,10 @@ async function callStatus200(env, page, message, storyHash, dueAtMs) {
 // Kahwa news = 1986, Kahwa sports = 1987, Haya tech = 2125. A page with
 // no id here is skipped by the dispatcher (see the ampli guard
 // in publishViaScheduler) — it is never a leg failure.
+// Q-065-14c: no idempotency key is sent on this leg — no native
+// idempotency support is documented for this provider, and an
+// ignored header would mask the real guard (the 14c-a pre-send
+// check + backstop + sweep).
 const AMPLI_ACCOUNT_BY_PAGE = { news: "1986", sports: "1987", haya: "2125" };
 async function callAmpli(env, page, message, storyHash, dueAtMs) {
   const endpoint = env.AMPLI_ENDPOINT || "";
@@ -10543,6 +10577,10 @@ async function fetchWithTimeout(url, init = {}) {
 // path). A failed create keeps the budget claim (goalbot rule),
 // except 402/429/auth/no-id and 5xx/408 (round 9 RV-022: a definitive
 // error response — no post id — refunds it), which refund it.
+// Q-065-14c: no idempotency key is sent on this leg — no native
+// idempotency support is documented for this provider, and an
+// ignored header would mask the real guard (the 14c-a pre-send
+// check + backstop + sweep).
 async function callShapeless(env, page, message, dueAtMs, mediaUrl) {
   const key = env.SHAPELESS_KEY;
   const conn = shapelessConnFor(env, page);
@@ -10667,10 +10705,15 @@ async function callShapeless(env, page, message, dueAtMs, mediaUrl) {
 // SHARED across pages — the claim is made before the create call
 // and refunded on 402/429/auth/no-id and 5xx/408 (round 9 RV-022;
 // goalbot rule for the no-response failures that keep it).
-async function callHermoso(env, page, message, dueAtMs, mediaUrl) {
+async function callHermoso(env, page, message, dueAtMs, mediaUrl, publishIdemKey, slotId) {
   const key = env.HERMOSO_KEY;
   const pageId = hermosoPageIdFor(env, page);
   if (!key || !pageId) return { ok: false, code: !key ? "not_configured" : "missing_page_binding" };
+  // Q-065-14c (b): deterministic keys, threaded from the walk — never
+  // recomputed here. No key (empty storyHash) -> no header on either
+  // site; diagnostic + count fire once per leg invocation and the
+  // walk proceeds exactly as today.
+  if (!publishIdemKey) { log("publish_idempotency_unavailable", { page, slot: slotId || null, leg: "hermoso", reason: "empty_story_hash" }); await countIdemUnavailable(env); }
   const monthKey = "kahwa:hermoso-month:" + utcMonthKey();
   const monthN = await budgetRead(env, monthKey);
   if (monthN < 0 || monthN >= HERMOSO_MONTH_CAP) {
@@ -10686,10 +10729,16 @@ async function callHermoso(env, page, message, dueAtMs, mediaUrl) {
   if (media) {
     // Single image (worker passes picked.image). Hermoso hosts it
     // first; any failure fails closed (no text downgrade).
+    // Q-065-14c (b): media upload carries {key}:media:{sha256(mediaUrl)}
+    // — a different operation from the post create, so a different
+    // idempotency namespace. No key -> no header (diagnostic logged
+    // once above, at the top of this function).
+    const mediaHeaders = { ...A };
+    if (publishIdemKey) mediaHeaders["idempotency-key"] = publishIdemKey + ":media:" + (await backstopSha256Hex(media));
     try {
       const u = await fetchWithTimeout(`${base}/media?url=${encodeURIComponent(media)}`, {
         method: "POST",
-        headers: { ...A, "idempotency-key": crypto.randomUUID() },
+        headers: mediaHeaders,
       });
       const uj = await u.json().catch(() => ({}));
       if (u.status === 401 || u.status === 403) return { ok: false, status: u.status, authFailed: true };
@@ -10717,9 +10766,15 @@ async function callHermoso(env, page, message, dueAtMs, mediaUrl) {
   try {
     const body = { channels: ["facebook"], caption: message, targets: { pageId } };
     if (mediaArr.length) body.media = mediaArr;
+    // Q-065-14c (b): post create carries the bare canonical key —
+    // identical to Status200's key for the same slot and to the
+    // 14c-a record key. No key -> no header (diagnostic logged once
+    // above, at the top of this function).
+    const postHeaders = { ...A, "content-type": "application/json" };
+    if (publishIdemKey) postHeaders["idempotency-key"] = publishIdemKey;
     const res = await fetchWithTimeout(`${base}/posts`, {
       method: "POST",
-      headers: { ...A, "content-type": "application/json", "idempotency-key": crypto.randomUUID() },
+      headers: postHeaders,
       body: JSON.stringify(body),
     });
     const j = await res.json().catch(() => null);
