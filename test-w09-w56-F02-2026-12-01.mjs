@@ -5,6 +5,7 @@
 // advanced a normal attempts=1 record to 2 and the backup was refused
 // outright), and (2) log a failed downgrade write instead of swallowing it.
 //   node test-w09-w56-F02-2026-12-01.mjs   (exit 0 = all pass)
+// BL-03 (10 Dec 2026): TITLE switched to Arabic — see note at TITLE.
 import { sweepRecover } from "./worker.js";
 
 // Relative slot date: sweepRecover refuses slots older than
@@ -14,7 +15,11 @@ import { sweepRecover } from "./worker.js";
 // enough to run, old enough that slot 1 has certainly started.
 const algiersToday = () => new Date(Date.now() + 3600 * 1000).toISOString().slice(0, 10);
 const DATE = new Date(Date.parse(algiersToday() + "T00:00:00Z") - 24 * 3600 * 1000).toISOString().slice(0, 10);
-const TITLE = "FIFA victim of cyber attack, files related to World Cup stake selloff unaffected";
+// BL-03 P1-4a: the needle must be Arabic — a non-Arabic needle now holds
+// (unknown_non_arabic_needle) instead of confirming a miss, so the
+// confirmed-miss / downgrade paths below would never run with an English
+// title. Same story as before, Arabic wording (as AR_TITLE in w3-f07).
+const TITLE = "فيفا ضحية هجوم سيبراني وملفات تتعلق ببيع حصة كأس العالم لم تتأثر";
 const SLOT_KEY = `slot:sports:${DATE}:1`;
 
 let passed = 0;

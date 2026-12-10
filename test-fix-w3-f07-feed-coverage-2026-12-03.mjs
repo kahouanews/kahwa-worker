@@ -12,6 +12,10 @@
 import worker, { pageFeedHasStory, checkFeedForStory, newFeedSnapshot, sweepFeedNullKey, sweepHoldEscalatedKey, sweepRecover } from "./worker.js";
 
 const TITLE = "FIFA victim of cyber attack, files related to World Cup stake selloff unaffected";
+// BL-03 P1-4a: scan-mechanics fixtures use this Arabic headline as the
+// needle — an English needle now holds before any scan, so TITLE can no
+// longer drive a feed scan. TITLE stays for the non-scanning fixtures.
+const AR_TITLE = "فيفا ضحية هجوم سيبراني وملفات تتعلق ببيع حصة كأس العالم لم تتأثر";
 const NOW = Date.now();
 const H = 3600e3;
 const GLUE_KEY = "test-glue-key";
@@ -107,7 +111,7 @@ function post(i, ageMs, message) {
 function burstFeed(n, stepMs, matchAt = -1) {
   const feed = [];
   for (let i = 0; i < n; i++) {
-    feed.push(post(i, i * stepMs, i === matchAt ? `roundup: ${TITLE}` : undefined));
+    feed.push(post(i, i * stepMs, i === matchAt ? `roundup: ${TITLE} — ${AR_TITLE}` : undefined));
   }
   return feed;
 }
@@ -140,9 +144,9 @@ async function oldPageFeedHasStory(env, category, storyTitle) {
 // ---------- 1. same-day recovery -> true, 1 GET ----------
 {
   const env = mockEnv();
-  const feed = [post(0, 1 * H), post(1, 2 * H), post(2, 3 * H, `roundup: ${TITLE}`)];
+  const feed = [post(0, 1 * H), post(1, 2 * H), post(2, 3 * H, `roundup: ${AR_TITLE}`)];
   const g = stubGraph({ feed });
-  const r = await checkFeedForStory(env, "sports", TITLE, { slotStartMs: NOW - 10 * H });
+  const r = await checkFeedForStory(env, "sports", AR_TITLE, { slotStartMs: NOW - 10 * H });
   check("same-day recovery -> true, 1 GET", r.result === true && r.reason === "feed_hit" && g.feedGets === 1, JSON.stringify({ result: r.result, reason: r.reason, gets: g.feedGets }));
   restoreFetch();
 }
@@ -152,7 +156,7 @@ async function oldPageFeedHasStory(env, category, storyTitle) {
   const env = mockEnv();
   const feed = burstFeed(70, 40 * 60e3, 61); // match is the 62nd post
   const g = stubGraph({ feed });
-  const r = await checkFeedForStory(env, "sports", TITLE, { slotStartMs: NOW - 47 * H });
+  const r = await checkFeedForStory(env, "sports", AR_TITLE, { slotStartMs: NOW - 47 * H });
   check("48h burst recovery -> true, 1 GET", r.result === true && r.reason === "feed_hit" && g.feedGets === 1, JSON.stringify({ result: r.result, reason: r.reason, gets: g.feedGets }));
   // Regression proof: the OLD 25-post code on the SAME fixture -> false.
   const old = await oldPageFeedHasStory(env, "sports", TITLE);
@@ -164,7 +168,7 @@ async function oldPageFeedHasStory(env, category, storyTitle) {
   const env = mockEnv();
   const feed = burstFeed(70, 40 * 60e3, 61);
   const g = stubGraph({ feed });
-  const r = await checkFeedForStory(env, "sports", TITLE, { slotStartMs: NOW - 47 * H, pageSize: 25 });
+  const r = await checkFeedForStory(env, "sports", AR_TITLE, { slotStartMs: NOW - 47 * H, pageSize: 25 });
   check("48h burst, pageSize=25 -> true, 3 GETs", r.result === true && g.feedGets === 3, JSON.stringify({ result: r.result, gets: g.feedGets, pages: r.pagesFetched }));
   restoreFetch();
 }
@@ -175,7 +179,7 @@ async function oldPageFeedHasStory(env, category, storyTitle) {
   const feed = [];
   for (let i = 0; i < 30; i++) feed.push(post(i, (i + 1) * 100 * 60e3));
   const g = stubGraph({ feed });
-  const r = await checkFeedForStory(env, "sports", TITLE, { slotStartMs: NOW - 47 * H });
+  const r = await checkFeedForStory(env, "sports", AR_TITLE, { slotStartMs: NOW - 47 * H });
   check("absent + coverage proven -> false (exhausted)", r.result === false && r.reason === "feed_miss_exhausted" && r.coverageProven === true && g.feedGets === 1, JSON.stringify({ result: r.result, reason: r.reason, gets: g.feedGets }));
   restoreFetch();
 }
@@ -185,7 +189,7 @@ async function oldPageFeedHasStory(env, category, storyTitle) {
   const env = mockEnv();
   const feed = burstFeed(400, 5 * 60e3);
   const g = stubGraph({ feed });
-  const r = await checkFeedForStory(env, "sports", TITLE, { slotStartMs: NOW - 47 * H });
+  const r = await checkFeedForStory(env, "sports", AR_TITLE, { slotStartMs: NOW - 47 * H });
   check("absent + budget used up -> null after 3 GETs", r.result === null && r.reason === "unknown_budget" && g.feedGets === 3, JSON.stringify({ result: r.result, reason: r.reason, gets: g.feedGets }));
   restoreFetch();
 }
@@ -195,7 +199,7 @@ async function oldPageFeedHasStory(env, category, storyTitle) {
   const env = mockEnv();
   const feed = burstFeed(150, 10 * 60e3);
   const g = stubGraph({ feed, failAtPage: 2 });
-  const r = await checkFeedForStory(env, "sports", TITLE, { slotStartMs: NOW - 47 * H });
+  const r = await checkFeedForStory(env, "sports", AR_TITLE, { slotStartMs: NOW - 47 * H });
   check("error on page 2 -> null", r.result === null && r.reason === "unknown_graph_error" && g.feedGets === 2, JSON.stringify({ result: r.result, reason: r.reason, gets: g.feedGets }));
   restoreFetch();
 }
@@ -206,9 +210,9 @@ async function oldPageFeedHasStory(env, category, storyTitle) {
   const feed = burstFeed(150, 10 * 60e3, 5); // match on page 1
   const g = stubGraph({ feed, failAtPage: 2 });
   const snap = newFeedSnapshot(env, "sports", NOW - 47 * H - 15 * 60e3);
-  const a = await checkFeedForStory(env, "sports", "a title that matches nothing at all here", { slotStartMs: NOW - 47 * H, snapshot: snap });
+  const a = await checkFeedForStory(env, "sports", "عنوان لا يطابق أي شيء هنا على الإطلاق", { slotStartMs: NOW - 47 * H, snapshot: snap });
   check("match-later-fail setup: first check null (page 2 fails)", a.result === null && a.reason === "unknown_graph_error", JSON.stringify({ result: a.result, reason: a.reason }));
-  const b = await checkFeedForStory(env, "sports", TITLE, { slotStartMs: NOW - 47 * H, snapshot: snap });
+  const b = await checkFeedForStory(env, "sports", AR_TITLE, { slotStartMs: NOW - 47 * H, snapshot: snap });
   check("match on page 1 + page 2 failed -> true", b.result === true && b.reason === "feed_hit" && g.feedGets === 2, JSON.stringify({ result: b.result, reason: b.reason, gets: g.feedGets }));
   restoreFetch();
 }
@@ -218,7 +222,7 @@ async function oldPageFeedHasStory(env, category, storyTitle) {
   const env = mockEnv();
   const feed = burstFeed(150, 10 * 60e3);
   const g = stubGraph({ feed, loopBackPage: 2 });
-  const r = await checkFeedForStory(env, "sports", TITLE, { slotStartMs: NOW - 47 * H });
+  const r = await checkFeedForStory(env, "sports", AR_TITLE, { slotStartMs: NOW - 47 * H });
   check("cursor loop -> null", r.result === null && r.reason === "unknown_cursor_loop" && g.feedGets === 2, JSON.stringify({ result: r.result, reason: r.reason, gets: g.feedGets }));
   restoreFetch();
 }
@@ -231,7 +235,7 @@ async function oldPageFeedHasStory(env, category, storyTitle) {
   for (let i = 1; i <= 5; i++) feed.push(post(i, i * H));
   for (let i = 6; i < 150; i++) feed.push(post(i, (i - 5) * H));
   const g = stubGraph({ feed });
-  const r = await checkFeedForStory(env, "sports", TITLE, { slotStartMs: NOW - 47 * H });
+  const r = await checkFeedForStory(env, "sports", AR_TITLE, { slotStartMs: NOW - 47 * H });
   check("pinned old post first, not exhausted -> null (no fake coverage)", r.result === null && r.reason === "unknown_cursor_loop" && g.feedGets === 1, JSON.stringify({ result: r.result, reason: r.reason, gets: g.feedGets }));
   restoreFetch();
 }
@@ -241,7 +245,7 @@ async function oldPageFeedHasStory(env, category, storyTitle) {
   const feed = [post(0, 5 * 24 * H, "pinned announcement from five days ago")];
   for (let i = 1; i <= 5; i++) feed.push(post(i, i * H));
   const g = stubGraph({ feed });
-  const r = await checkFeedForStory(env, "sports", TITLE, { slotStartMs: NOW - 47 * H });
+  const r = await checkFeedForStory(env, "sports", AR_TITLE, { slotStartMs: NOW - 47 * H });
   check("pinned old post first, exhausted -> false", r.result === false && r.reason === "feed_miss_exhausted" && g.feedGets === 1, JSON.stringify({ result: r.result, reason: r.reason, gets: g.feedGets }));
   restoreFetch();
 }
@@ -257,7 +261,7 @@ async function oldPageFeedHasStory(env, category, storyTitle) {
   let allResolved = true;
   for (let k = 0; k < 12; k++) {
     const slotStartMs = NOW - (5 + k * 4) * H; // floors from ~5 h to ~49 h
-    const r = await checkFeedForStory(env, "sports", `unrelated title number ${k} that matches nothing`, { slotStartMs, snapshot: snap });
+    const r = await checkFeedForStory(env, "sports", `عنوان غير مرتبط رقم ${k} لا يطابق أي شيء`, { slotStartMs, snapshot: snap });
     if (r.result !== false || r.coverageProven !== true) allResolved = false;
   }
   check("snapshot sharing: 12 slots -> <=3 GETs total", g.feedGets <= 3 && allResolved, JSON.stringify({ gets: g.feedGets, allResolved }));
@@ -284,9 +288,9 @@ const DATE = algiersDateStr(0);
   const env = mockEnv();
   env.store.set(slotKey("sports", DATE, 1), JSON.stringify({
     page: "sports", status: "done", leg: "worker", story_hash: "abc123",
-    headline: TITLE, post_id: "111_999", updated_utc: NOW,
+    headline: AR_TITLE, post_id: "111_999", updated_utc: NOW,
   }));
-  const feed = [post(0, 1 * H, `roundup: ${TITLE}`)];
+  const feed = [post(0, 1 * H, `roundup: ${AR_TITLE}`)];
   const g = stubGraph({ feed, goodIds: new Set() });
   await sweepRecover(env, DATE, [{ page: "sports", slot: 1 }]);
   const after = JSON.parse(env.store.get(slotKey("sports", DATE, 1)));
@@ -298,7 +302,7 @@ const DATE = algiersDateStr(0);
   const env = mockEnv();
   env.store.set(slotKey("sports", DATE, 1), JSON.stringify({
     page: "sports", status: "done", leg: "worker", story_hash: "abc123",
-    headline: TITLE, post_id: "111_999", updated_utc: NOW,
+    headline: AR_TITLE, post_id: "111_999", updated_utc: NOW,
   }));
   const feed = [post(0, 1 * H), post(1, 2 * H)];
   const g = stubGraph({ feed, goodIds: new Set() });
@@ -313,7 +317,7 @@ const DATE = algiersDateStr(0);
   const env = mockEnv();
   const feed = [post(0, 48 * H), post(1, 50 * H)]; // older than the since floor: Graph ignored since
   const g = stubGraph({ feed });
-  const r = await checkFeedForStory(env, "sports", TITLE, { slotStartMs: NOW - 47 * H });
+  const r = await checkFeedForStory(env, "sports", AR_TITLE, { slotStartMs: NOW - 47 * H });
   const sentSince = g.urls.some((u) => u.includes("since="));
   check("since ignored -> false via created_time", r.result === false && r.coverageProven === true && sentSince, JSON.stringify({ result: r.result, sentSince }));
   restoreFetch();
@@ -399,9 +403,9 @@ function releaseLogs() { console.log = realLog; }
   const yDate = algiersDateStr(-1);
   env.store.set(slotKey("sports", yDate, 1), JSON.stringify({
     page: "sports", status: "done", leg: "worker", story_hash: "abc123",
-    headline: TITLE, updated_utc: NOW,
+    headline: AR_TITLE, updated_utc: NOW,
   }));
-  const feed = [post(0, 1 * H, `roundup: ${TITLE}`)];
+  const feed = [post(0, 1 * H, `roundup: ${AR_TITLE}`)];
   stubGraph({ feed });
   const req = new Request(`https://worker.test/sweep?date=${yDate}&plan=1`, { headers: { Authorization: `Bearer ${GLUE_KEY}` } });
   const waitUntilCalls = [];
@@ -425,10 +429,10 @@ function releaseLogs() { console.log = realLog; }
 // ---------- 15. debug endpoint ----------
 {
   const env = mockEnv();
-  const feed = [post(0, 1 * H, `roundup: ${TITLE}`)];
+  const feed = [post(0, 1 * H, `roundup: ${AR_TITLE}`)];
   stubGraph({ feed });
   const floorIso = new Date(NOW - 47 * H).toISOString();
-  const req = new Request(`https://worker.test/debug/feed-has-story?page=sports&title=${encodeURIComponent(TITLE)}&floor=${encodeURIComponent(floorIso)}`, { headers: { Authorization: `Bearer ${GLUE_KEY}` } });
+  const req = new Request(`https://worker.test/debug/feed-has-story?page=sports&title=${encodeURIComponent(AR_TITLE)}&floor=${encodeURIComponent(floorIso)}`, { headers: { Authorization: `Bearer ${GLUE_KEY}` } });
   const res = await worker.fetch(req, env, { waitUntil() {} });
   const body = await res.json();
   check("debug endpoint: match -> true, no KV writes", res.status === 200 && body.ok === true && body.result === true && body.reason === "feed_hit" && env.puts.length === 0, JSON.stringify({ status: res.status, result: body.result, reason: body.reason, puts: env.puts.length }));
@@ -451,15 +455,15 @@ function releaseLogs() { console.log = realLog; }
 {
   const env = mockEnv();
   stubGraph({ feed: [], failAtPage: 1 });
-  const r = await pageFeedHasStory(env, "sports", TITLE);
+  const r = await pageFeedHasStory(env, "sports", AR_TITLE);
   check("wrapper: Graph 500 -> null", r === null, JSON.stringify(r));
   restoreFetch();
 }
 {
   const env = mockEnv();
-  const feed = [post(0, 1 * H, `roundup: ${TITLE}`)];
+  const feed = [post(0, 1 * H, `roundup: ${AR_TITLE}`)];
   stubGraph({ feed });
-  const r = await pageFeedHasStory(env, "sports", TITLE, { slotStartMs: NOW - 10 * H });
+  const r = await pageFeedHasStory(env, "sports", AR_TITLE, { slotStartMs: NOW - 10 * H });
   check("wrapper: match -> true", r === true, JSON.stringify(r));
   restoreFetch();
 }

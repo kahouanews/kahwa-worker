@@ -7,6 +7,7 @@
 // it is not a posting attempt, so attempts stay as recorded and the
 // backup runSlot proceeds (a failed backup then consumes the budget).
 // Usage: node test-wave6-w4-f1-sweep-downgrade.mjs
+// BL-03 (10 Dec 2026): TITLE switched to Arabic — see note at TITLE.
 // No network, no keys, no secrets. Exit 0 = pass, 1 = fail.
 import { sweepRecover, runSlot } from "./worker.js";
 
@@ -17,7 +18,11 @@ import { sweepRecover, runSlot } from "./worker.js";
 // old — fresh enough to run, old enough that slot 1 has certainly started.
 const algiersToday = () => new Date(Date.now() + 3600 * 1000).toISOString().slice(0, 10);
 const DATE = new Date(Date.parse(algiersToday() + "T00:00:00Z") - 24 * 3600 * 1000).toISOString().slice(0, 10);
-const TITLE = "FIFA victim of cyber attack, files related to World Cup stake selloff unaffected";
+// BL-03 P1-4a: the needle must be Arabic — a non-Arabic needle now holds
+// (unknown_non_arabic_needle) instead of confirming a miss, so the
+// confirmed-miss / downgrade paths below would never run with an English
+// title. Same story as before, Arabic wording (as AR_TITLE in w3-f07).
+const TITLE = "فيفا ضحية هجوم سيبراني وملفات تتعلق ببيع حصة كأس العالم لم تتأثر";
 const SLOT_KEY = `slot:sports:${DATE}:1`;
 
 let passed = 0, failed = 0;
