@@ -1,7 +1,12 @@
 // test-o-new2-worker-post-enabled-2026-12-06.mjs — O-NEW2 worker follow-up:
 // GET /slot-state carries `post_enabled` (bool) on BOTH response objects
 // (missing slot + slot with a record), computed with runSlot steps
-// 3b/3c/3d per-page defaults: haya false / news true / sports false.
+// 3b/3c/3d per-page defaults: haya false / news false / sports false.
+// Q-044 (W7-W1-N1, 9 Dec 2026): the News default flipped "true" -> "false",
+// so a missing/blanked NEWS_POST_ENABLED now reports post_enabled false.
+// This test pinned the old news default in two checks; both are updated
+// here (the design's V3 list named only the truth-table test — this file
+// is the third shipped pin of the old default, found at implementation time).
 // Deliberately computed via pagePostEnabled() (BACKSTOP-D1-ALIGN: the
 // single source of truth). The old backstopPageStopped() treated a
 // missing var as enabled for every page, which disagreed with step 3b
@@ -55,7 +60,7 @@ async function call(env, path, opts = {}) {
   const haya = await call(env, `/slot-state?date=${DATE}&slot=1&page=haya`);
   check("missing + haya + var absent -> post_enabled false (step 3b default)", haya.body?.status === "missing" && haya.body?.post_enabled === false, JSON.stringify(haya.body));
   const news = await call(env, `/slot-state?date=${DATE}&slot=1&page=news`);
-  check("missing + news + var absent -> post_enabled true (step 3c default)", news.body?.status === "missing" && news.body?.post_enabled === true, JSON.stringify(news.body));
+  check("missing + news + var absent -> post_enabled false (Q-044 step 3c default)", news.body?.status === "missing" && news.body?.post_enabled === false, JSON.stringify(news.body));
   const sports = await call(env, `/slot-state?date=${DATE}&slot=1&page=sports`);
   check("missing + sports + var absent -> post_enabled false (step 3d default)", sports.body?.status === "missing" && sports.body?.post_enabled === false, JSON.stringify(sports.body));
 }
@@ -89,7 +94,7 @@ async function call(env, path, opts = {}) {
 
   env.store.set(slotKey("news", DATE, 4), JSON.stringify({ page: "news", status: "claimed", leg: "worker", updated_utc: Date.now() - 5 * 60 * 1000 }));
   const news = await call(env, `/slot-state?date=${DATE}&slot=4&page=news`);
-  check("claimed + news + var absent -> post_enabled true, record intact", news.body?.status === "claimed" && news.body?.post_enabled === true && news.body?.leg === "worker", JSON.stringify(news.body));
+  check("claimed + news + var absent -> post_enabled false, record intact (Q-044)", news.body?.status === "claimed" && news.body?.post_enabled === false && news.body?.leg === "worker", JSON.stringify(news.body));
 
   env.store.set(slotKey("sports", DATE, 4), JSON.stringify({ page: "sports", status: "claimed", leg: "worker", updated_utc: Date.now() - 5 * 60 * 1000 }));
   const sports = await call(env, `/slot-state?date=${DATE}&slot=4&page=sports`);

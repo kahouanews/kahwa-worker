@@ -117,10 +117,12 @@ const HAYA_NODE = node("haya-1", HAYA_CH, "2026-12-05T10:00:00Z", "live haya pos
 
 // --- 0. Constants + page-stopped semantics ---
 // BACKSTOP-D1-ALIGN (trio FINAL 3/3): the scan now reads the shared
-// pageStopped() (step-3b defaults: haya false / news true / sports false).
-// Missing haya/sports count as STOPPED (fail-closed); only missing news
-// counts as enabled. The old "(same as inline gates)" label was false
-// for 2 of 3 pages — it is replaced by the accurate split below.
+// pageStopped() (step-3b defaults: haya false / news false / sports false).
+// Q-044 (W7-W1-N1, 9 Dec 2026): the News default flipped "true" -> "false",
+// so a missing NEWS_POST_ENABLED now counts as STOPPED like the other two
+// pages — no missing var counts as enabled any more. The old
+// "(same as inline gates)" label was false for 2 of 3 pages — it is
+// replaced by the accurate split below.
 check("stop constant is the 4 Dec 00:54 CET bulletin stop", BACKSTOP_GATE_LEAK_STOP_MS === Date.parse(STOP_ISO), String(BACKSTOP_GATE_LEAK_STOP_MS));
 {
   const { env } = makeEnv([]);
@@ -129,7 +131,7 @@ check("stop constant is the 4 Dec 00:54 CET bulletin stop", BACKSTOP_GATE_LEAK_S
   check("haya enabled (var true)", pageStopped(env, "haya") === false);
   const missingNews = { ...env };
   delete missingNews.NEWS_POST_ENABLED;
-  check("missing news -> enabled (news default true)", pageStopped(missingNews, "news") === false);
+  check("missing news -> stopped (Q-044 fail-closed default)", pageStopped(missingNews, "news") === true);
   const missingHaya = { ...env };
   delete missingHaya.HAYA_POST_ENABLED;
   check("missing haya -> stopped (fail-closed default)", pageStopped(missingHaya, "haya") === true);
