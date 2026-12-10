@@ -128,10 +128,29 @@ installStub();
   // record per successful dispatch (backstop:<page>:<date>:<key>),
   // written inside publishViaScheduler before the story-event
   // record — 2 posts -> 2 backstop puts, total 6 puts.
-  check("a burst: writes seen + counter + 2 story records + 2 backstop records (6 puts)",
-    keys.length === 6 && keys[0].startsWith("backstop:haya:2026-11-26:") && keys[1] === "story:events:haya:2026-11-26"
-    && keys[2].startsWith("backstop:haya:2026-11-26:") && keys[3] === "story:events:haya:2026-11-26"
-    && keys[4] === "kahwa:seen:2026-11-26" && keys[5] === "kahwa:count:haya:2026-11-26",
+  // P7-14c (Q-065-14c, 8 Dec 2026): +1 publish-idempotency record
+  // per successful post (pubidem:<page>:<slot>:<storyHash>), written
+  // inside publishViaScheduler after the post succeeds, before the
+  // story-event record — 2 posts -> 2 idem puts, total 8 puts.
+  // The assertions below pin the pre-idempotency spine exactly and
+  // the idempotency records by burst-slot name, with the total as a
+  // floor (>=) so the next legitimate +1 record does not re-break
+  // the test the way the backstop and idempotency puts did.
+  const nonIdem = keys.filter((k) => !k.startsWith("pubidem:"));
+  const idem = keys.filter((k) => k.startsWith("pubidem:"));
+  const idem1 = keys.find((k) => k.startsWith("pubidem:haya:burst:haya:2026-11-26:1:"));
+  const idem2 = keys.find((k) => k.startsWith("pubidem:haya:burst:haya:2026-11-26:2:"));
+  const storyIdx1 = keys.indexOf("story:events:haya:2026-11-26");
+  const storyIdx2 = keys.lastIndexOf("story:events:haya:2026-11-26");
+  check("a burst: writes seen + counter + 2 story records + 2 backstop records (6 non-idempotency puts)",
+    keys.length >= 6 && nonIdem.length === 6 && nonIdem[0].startsWith("backstop:haya:2026-11-26:") && nonIdem[1] === "story:events:haya:2026-11-26"
+    && nonIdem[2].startsWith("backstop:haya:2026-11-26:") && nonIdem[3] === "story:events:haya:2026-11-26"
+    && nonIdem[4] === "kahwa:seen:2026-11-26" && nonIdem[5] === "kahwa:count:haya:2026-11-26",
+    JSON.stringify(keys));
+  check("a burst: one publish-idempotency record per post, named by burst slot (P7-14c)",
+    idem.length === 2 && !!idem1 && !!idem2
+    && keys.indexOf(idem1) > keys.indexOf(nonIdem[0]) && keys.indexOf(idem1) < storyIdx1
+    && keys.indexOf(idem2) > keys.indexOf(nonIdem[2]) && keys.indexOf(idem2) < storyIdx2,
     JSON.stringify(keys));
   check("a burst: zero puts to any burst: key", keys.filter((k) => k.startsWith("burst:")).length === 0, JSON.stringify(keys));
   check("a burst: counter counts both posts", env.KAHWA_STATE.store.get("kahwa:count:haya:2026-11-26") === "2",
@@ -184,8 +203,19 @@ installStub();
   // W3-F07-TOKENFREE (4 Dec 2026): +1 backstop dispatch-evidence
   // record (backstop:<page>:<date>:<key>), written inside
   // publishViaScheduler before the story-event record — total 5 puts.
-  check("c slot success: exactly 5 puts (claim + backstop + story-record + seen + done)",
-    keys.length === 5 && keys[0] === "slot:haya:2026-11-26:9" && keys[1].startsWith("backstop:haya:2026-11-26:") && keys[2] === "story:events:haya:2026-11-26" && keys[3] === "kahwa:seen:2026-11-26" && keys[4] === "slot:haya:2026-11-26:9",
+  // P7-14c (Q-065-14c, 8 Dec 2026): +1 publish-idempotency record
+  // (pubidem:haya:slot:haya:2026-11-26:9:<storyHash>), written after
+  // the post succeeds, before the story-event record — total 6 puts.
+  // Spine pinned exactly, idempotency record by slot name, total as
+  // a floor (>=) — same pattern as section (a).
+  const nonIdemC = keys.filter((k) => !k.startsWith("pubidem:"));
+  const idemC = keys.find((k) => k.startsWith("pubidem:haya:slot:haya:2026-11-26:9:"));
+  check("c slot success: 5 non-idempotency puts (claim + backstop + story-record + seen + done)",
+    keys.length >= 5 && nonIdemC.length === 5 && nonIdemC[0] === "slot:haya:2026-11-26:9" && nonIdemC[1].startsWith("backstop:haya:2026-11-26:") && nonIdemC[2] === "story:events:haya:2026-11-26" && nonIdemC[3] === "kahwa:seen:2026-11-26" && nonIdemC[4] === "slot:haya:2026-11-26:9",
+    JSON.stringify(keys));
+  check("c slot success: one publish-idempotency record, named by slot (P7-14c)",
+    keys.filter((k) => k.startsWith("pubidem:")).length === 1 && !!idemC
+    && keys.indexOf(idemC) > keys.indexOf(nonIdemC[1]) && keys.indexOf(idemC) < keys.indexOf(nonIdemC[2]),
     JSON.stringify(keys));
   check("c slot success: slot record goes claimed -> done",
     JSON.stringify(putStatuses(env.KAHWA_STATE, "slot:haya:2026-11-26:9")) === JSON.stringify(["claimed", "done"]),
@@ -222,7 +252,21 @@ installStub();
   // Budget: breaking posts stay <= 13/day -> +26 puts/day worst case.
   // W3-F07-TOKENFREE (4 Dec 2026): +1 backstop dispatch-evidence
   // record — total 9 puts.
-  check("d breaking: exactly 9 puts", keys.length === 9, JSON.stringify(keys));
+  // P7-14c (Q-065-14c, 8 Dec 2026): +1 publish-idempotency record
+  // (pubidem:sports:<record-key>:<storyHash>), written after the post
+  // succeeds, before the story-event record — total 10 puts. The 9
+  // non-idempotency puts keep their exact count; the total is a floor
+  // (>=) and the idempotency record is pinned by its full name,
+  // derived from the record key — no magic hash in the test.
+  const nonIdemD = keys.filter((k) => !k.startsWith("pubidem:"));
+  const idemD = keys.find((k) => k.startsWith(`pubidem:sports:brk:sports:${algiersToday}:`));
+  const backstopD = keys.find((k) => k.startsWith(`backstop:sports:${algiersToday}:`));
+  check("d breaking: 9 non-idempotency puts", keys.length >= 9 && nonIdemD.length === 9, JSON.stringify(keys));
+  check("d breaking: one publish-idempotency record, named by record key (P7-14c)",
+    keys.filter((k) => k.startsWith("pubidem:")).length === 1 && !!idemD && !!recKey
+    && idemD === `pubidem:sports:${recKey}:${recKey.split(":").pop()}`
+    && keys.indexOf(idemD) > keys.indexOf(backstopD) && keys.indexOf(idemD) < keys.lastIndexOf(`story:events:sports:${algiersToday}`),
+    JSON.stringify(keys));
   check("d breaking: shared story key written (claim + record)", keys.filter((k) => k === `story:events:sports:${algiersToday}`).length === 2, JSON.stringify(keys));
   check("d breaking: record key written claim -> done",
     !!recKey && JSON.stringify(putStatuses(env.KAHWA_STATE, recKey)) === JSON.stringify(["claimed", "done"]),
