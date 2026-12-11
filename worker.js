@@ -15038,6 +15038,7 @@ async function sweepRecover(env, date, jobs) {
     return;
   }
   const sweepReconcileMode = sweepReconcile.mode;
+  const live = isLive(env);
   const sweepShadow = sweepReconcileMode === "shadow";
   for (const { page, slot } of jobs) {
     // U3 C7: repair any slotsync:fail marker for this slot first —
@@ -15070,7 +15071,7 @@ async function sweepRecover(env, date, jobs) {
     // the feed check below is what verifies them (F3), and a DO
     // `done` there is the expected state, not a conflict. Shadow:
     // reconcile + log, decision stays as today.
-    if (sweepReconcileMode !== "off" && state?.status !== "done" && state?.status !== "dry-run-done") {
+    if (sweepReconcileMode !== "off" && state?.status !== "done" && !(state?.status === "dry-run-done" && !live)) {
       const cf = await confirmFree(env, page, date, slot, state);
       if (cf.verdict === "unknown") {
         log("sweep_do_unavailable", { date, slot, page, ...(sweepShadow ? { shadow: true } : {}) });
@@ -15225,7 +15226,13 @@ async function sweepRecover(env, date, jobs) {
     // Worker-only extra slots (9-12) have no CircleCI slot: re-firing
     // would burn a pipeline run on a slot the engine does not know.
     // Go straight to the Worker backup for them.
-    const refired = slot <= CIRCLECI_SLOT_COUNT ? await reFireCircleCI(env, date, slot, page) : false;
+    // A live dry-run-done slot (Haya slots 1/3, 11 Dec) already ran
+    // the CircleCI leg in dry-run: re-firing it loops dry-run ->
+    // sweep -> dry-run and the Worker backup never runs (terminal).
+    // Go straight to the Worker backup, which posts for real.
+    const dryRunLive = state?.status === "dry-run-done" && live;
+    if (dryRunLive) log("sweep_dry_run_live_backup", { date, slot, page, leg: state.leg || null });
+    const refired = !dryRunLive && slot <= CIRCLECI_SLOT_COUNT ? await reFireCircleCI(env, date, slot, page) : false;
     if (refired) continue;
     // No per-page skip here: runSlot step 3b (HAYA_POST_ENABLED) is
     // the single gate for Haya — "false" skips with no record,
@@ -21120,7 +21127,8 @@ export default {
       );
       // A slot is "expected" once its start + 30 min has passed.
       const expected = entries.map(({ slot }) => now > slotStartUtcMs(date, slot) + 30 * 60 * 1000);
-      const done = states.map((s) => s?.status === "done" || s?.status === "dry-run-done");
+      const live = isLive(env);
+      const done = states.map((s) => s?.status === "done" || (s?.status === "dry-run-done" && !live));
       const todayDone = done.filter(Boolean).length;
       // P7-14: only a LIVE claim excuses a missed slot — a claim
       // whose lease expired (or a publishing claim, which is live by
@@ -21374,6 +21382,11 @@ export default {
       // A late "claimed" / "failed" / "dry-run-done" from CircleCI
       // must not overwrite it — only a "done" (the post happened)
       // may replace a photo hold/terminal.
+      // A dry-run report must never destroy evidence (empty pick_stats
+      // / failed attempts — Haya slots 1/3): mirror writeDryRunRecord.
+      if (status === "dry-run-done" && (existing?.status === "empty" || existing?.status === "failed")) {
+        return Response.json({ recorded: false, key, reason: "dry-run must not overwrite " + existing.status + " evidence" });
+      }
       const photoHeld = existing?.status === "held_photo_pending" || existing?.status === "failed_photo";
       if (photoHeld && status !== "done") {
         if (status === "claimed") {
