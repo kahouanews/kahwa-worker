@@ -1981,6 +1981,7 @@ const LLM_SLOT_PROMPT_HAYA =
   "العنوان عربي أولاً: اكتب المصطلح التقني بالعربية، وأبقِ الاسم الإنجليزي بين قوسين فقط " +
   "عندما لا يوجد له مقابل عربي واضح، مثل «الذكاء الاصطناعي (AI)» و«وحدة معالجة الرسومات (GPU)»؛ " +
   "لا تكتب جملة إنجليزية كاملة ولا اسماً إنجليزياً طويلاً في العنوان أو الخلاصة. " +
+  "العنوان أقل من 90 حرفاً وأغلبه عربي: مصطلح إنجليزي قصير واحد على الأكثر، ولا كلمة لاتينية أطول من 12 حرفاً. " +
   "الإجمالي أقل من 600 حرف. " +
   "الخلاصة يجب أن تذكر حقيقة ملموسة من الخبر: اسم شركة أو منتج أو تقنية، ورقم أو تاريخ أو نتيجة — " +
   "فقط إن ذكرها الخبر حرفياً. لا تذكر أي رقم أو تاريخ أو اسم غير موجود حرفياً في الخبر؛ " +
@@ -2997,7 +2998,14 @@ async function callLLM(env, item, opts = {}) {
         quotaDirty = true;
       }
     }
-    if (res.ok && validLlmText(res.text, opts.bannedCheck) && (!opts.arabicOnly || arabicRatio(res.text) >= 0.7)) {
+    // Haya Arabic-gate fix (2026-12-11): opts.acceptText is the SAME
+    // diagnoseSlotLlm gate the caller applies downstream. A draft that
+    // passes whole-text ratio but fails headline/body separately must
+    // NOT stop the walk (slot10 13:35: fanar llm_ok, then gate fail,
+    // remaining legs never tried).
+    const acceptDiag = (res.ok && validLlmText(res.text, opts.bannedCheck) && opts.acceptText)
+      ? opts.acceptText(res.text) : null;
+    if (res.ok && validLlmText(res.text, opts.bannedCheck) && (!opts.arabicOnly || arabicRatio(res.text) >= 0.7) && (!acceptDiag || acceptDiag.ok)) {
       if (breakers[leg.id]) { delete breakers[leg.id]; dirty = true; }
       // W1-F1 §4.3: any HTTP 200 on the leg resets consecutive429
       // (the quota record goes away with it).
@@ -3015,9 +3023,15 @@ async function callLLM(env, item, opts = {}) {
     // after 3 quality fails — the 14:30 trace shows gemini-flashlite
     // status 0 + a Fanar gate fail; the primary must not be breaker-
     // opened by bad Arabic, only by being down.)
+    if (acceptDiag && !acceptDiag.ok) {
+      const score = Math.min(acceptDiag.headlineRatio || 0, acceptDiag.bodyRatio || 0);
+      if (!best || score > (best.score ?? best.ratio ?? 0)) best = { text: res.text, ratio: arabicRatio(res.text), score };
+      log("llm_gate_fail", { leg: leg.id, reason: acceptDiag.reason, headlineRatio: +(acceptDiag.headlineRatio || 0).toFixed(2), bodyRatio: +(acceptDiag.bodyRatio || 0).toFixed(2) });
+      continue;
+    }
     if (res.ok && validLlmText(res.text, opts.bannedCheck) && opts.arabicOnly && arabicRatio(res.text) < 0.7) {
       const r = arabicRatio(res.text);
-      if (!best || r > best.ratio) best = { text: res.text, ratio: r };
+      if (!best || r > (best.score ?? best.ratio ?? 0)) best = { text: res.text, ratio: r, score: r };
       log("llm_quality_fail", { leg: leg.id, ratio: +r.toFixed(2) });
       continue;
     }
@@ -13238,7 +13252,8 @@ async function postPickedItem(env, page, date, picked, seen, recordKey, base, at
     message = lad.message;
     matchKey = lad.matchKey || null;
   } else {
-    llmText = await callLLM(env, picked, opts.breakingRewrite ? opts : { ...opts, systemPrompt: category === "tech" ? LLM_SLOT_PROMPT_HAYA : LLM_SLOT_PROMPT, arabicOnly: true });
+    const slotPacer = opts.geminiPacer || newGeminiPacer();
+    llmText = await callLLM(env, picked, opts.breakingRewrite ? opts : { ...opts, systemPrompt: category === "tech" ? LLM_SLOT_PROMPT_HAYA : LLM_SLOT_PROMPT, arabicOnly: true, returnBest: true, geminiPacer: slotPacer, acceptText: (t) => diagnoseSlotLlm(t, { strictFiller: category === "sports" }) });
     // BREAKING + ORIGINALITY (owner 19 Nov, FATEFUL — Facebook "Limited
     // Originality of Content"): a breaking post is LLM-only and must be
     // a real rewrite. No draft, or a draft too close to the source, means
@@ -13325,8 +13340,21 @@ async function postPickedItem(env, page, date, picked, seen, recordKey, base, at
       matchKey = extractMatchKey(body, "ar") || extractMatchKey(body, "en");
     } else {
       let parsed = parseSlotLlm(llmText, { strictFiller: category === "sports" });
+      if (!parsed && llmText) {
+        // One bounded repair pass on the best gate-failed draft
+        // (Arabic-strong repair legs); re-diagnosed with the same gate.
+        // Fact/writer-meaning gates below still run unchanged.
+        const rep = await repairSlotLlm(env, picked, llmText, Date.now() + SLOT_LADDER_DEADLINE_MS, slotPacer).catch(() => null);
+        if (rep?.text) {
+          const rd = diagnoseSlotLlm(rep.text, { strictFiller: category === "sports" });
+          log("llm_repair_gate", { leg: rep.leg, ok: rd.ok, reason: rd.ok ? null : rd.reason });
+          if (rd.ok) { llmText = rep.text; parsed = { headline: rd.headline, body: rd.body }; }
+        }
+      }
       if (!parsed) {
-        log("slot_failed", { ...base, reason: "arabic gate: no usable Arabic headline+body, skipped" });
+        const diag = diagnoseSlotLlm(llmText || "", { strictFiller: category === "sports" });
+        if (!isBurstRecord) await env.KAHWA_STATE.put(recordKey, JSON.stringify({ page, status: "failed", reason: "arabic gate", diag_reason: diag.reason, headlineRatio: +diag.headlineRatio.toFixed(2), bodyRatio: +diag.bodyRatio.toFixed(2), leg: "worker", attempts: attempt, story_hash: picked.hash, story_title: picked.title, updated_utc: now }), { expirationTtl: KV_TTL_SLOT_S }).catch(() => {});
+        log("slot_failed", { ...base, reason: "arabic gate: no usable Arabic headline+body, skipped", diag_reason: diag.reason, headlineRatio: +diag.headlineRatio.toFixed(2), bodyRatio: +diag.bodyRatio.toFixed(2) });
         return { ok: false, reason: "arabic gate" };
       }
       // 2026-11-23 (posts 122113745997518080 + 122113770801518080):
