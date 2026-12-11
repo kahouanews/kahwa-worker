@@ -294,14 +294,18 @@ const FEEDS = {
     // (عالم التقنية, WordPress RSS like AIT, verified live 11 Dec:
     // freshest item same-day 08:32Z) joins as corroboration/fallback —
     // the FEEDS ceiling is 3 per category, so this fills it.
-    { name: "عرب هاردوير", url: "https://arabhardware.net/feed", type: "rss" },
-    { name: "أخبار جوجل تكنولوجيا", url: "https://news.google.com/rss/search?q=when%3A6h+(%D8%AA%D9%83%D9%86%D9%88%D9%84%D9%88%D8%AC%D9%8A%D8%A7%20OR%20%D8%AA%D9%82%D9%86%D9%8A%D8%A9%20OR%20%22%D8%B0%D9%83%D8%A7%D8%A1%20%D8%A7%D8%B5%D8%B7%D9%86%D8%A7%D8%B9%D9%8A%22)&hl=ar&gl=EG&ceid=EG:ar", type: "rss" },
+    // Supply core (11 Dec 2026 ROOT1+ROOT2): AIT dead 30h+ removed;
+    // GN split into entity + gaming queries (pool 40, date-sorted —
+    // relevance order starved the pool); Arageek (only continuous
+    // Arabic tech feed, ~65/day) with /tech/ link filter; Raqami
+    // candidate; عالم التقنية kept as corroboration. Global pool:
+    // no feed-1 primacy for tech (see pickFreshItem).
+    { name: "عرب هاردوير", url: "https://arabhardware.net/feed", type: "rss", stripBoilerplate: true },
+    { name: "أخبار جوجل شركات", url: "https://news.google.com/rss/search?q=when%3A6h%20%28%D8%A2%D8%A8%D9%84%20OR%20%D8%B3%D8%A7%D9%85%D8%B3%D9%88%D9%86%D8%AC%20OR%20%D8%AC%D9%88%D8%AC%D9%84%20OR%20%D9%85%D8%A7%D9%8A%D9%83%D8%B1%D9%88%D8%B3%D9%88%D9%81%D8%AA%20OR%20%D9%85%D9%8A%D8%AA%D8%A7%20OR%20OpenAI%29&hl=ar&gl=EG&ceid=EG:ar", type: "rss", maxItems: 40, dateSort: true },
+    { name: "أخبار جوجل ألعاب", url: "https://news.google.com/rss/search?q=when%3A6h%20%28%D8%A3%D9%84%D8%B9%D8%A7%D8%A8%20OR%20%D8%A8%D9%84%D8%A7%D9%8A%D8%B3%D8%AA%D9%8A%D8%B4%D9%86%20OR%20%D8%A5%D9%83%D8%B3%20%D8%A8%D9%88%D9%83%D8%B3%20OR%20%D9%86%D9%8A%D9%86%D8%AA%D9%86%D8%AF%D9%88%29&hl=ar&gl=EG&ceid=EG:ar", type: "rss", maxItems: 40, dateSort: true },
+    { name: "أراجيك", url: "https://arageek.com/feed", type: "rss", linkIncludes: "/tech/" },
+    { name: "رقمي", url: "https://raqamitv.com/feed/", type: "rss" },
     { name: "عالم التقنية", url: "https://www.tech-wd.com/wd/feed/", type: "rss" },
-    // Widening-2 (11 Dec, Momo go-ahead): Arab Hardware verified live
-    // (freshest 09:20Z same day, 3/5 pass gates) becomes feed 1; AIT
-    // demoted to last (25h stale); GN tightened when:12h -> when:6h
-    // (63/99 fresh live). Feed-1 primary, rest fallback/corroboration.
-    { name: "AIT News", url: "https://aitnews.com/feed/", type: "rss" },
   ],
 };
 
@@ -1313,7 +1317,7 @@ async function readCappedText(res, maxBytes) {
   return new TextDecoder().decode(buf);
 }
 
-async function fetchCappedText(url, maxBytes, timeoutMs) {
+async function fetchCappedTextMeta(url, maxBytes, timeoutMs) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
@@ -1324,13 +1328,17 @@ async function fetchCappedText(url, maxBytes, timeoutMs) {
         Accept: "application/rss+xml, application/atom+xml, application/xml, text/xml, application/json;q=0.9",
       },
     });
-    if (!res.ok || !res.body) return null;
-    return await readCappedText(res, maxBytes);
+    if (!res.ok || !res.body) return { text: null, status: res.status || 0, bytes: 0 };
+    const text = await readCappedText(res, maxBytes);
+    return { text, status: res.status, bytes: new TextEncoder().encode(text).length };
   } catch {
-    return null; // timeout / network error / abort — caller treats as "no feed"
+    return { text: null, status: 0, bytes: 0 }; // timeout / network error / abort
   } finally {
     clearTimeout(timer);
   }
+}
+async function fetchCappedText(url, maxBytes, timeoutMs) {
+  return (await fetchCappedTextMeta(url, maxBytes, timeoutMs)).text;
 }
 
 // ------------------------------------------------------------------
@@ -1629,14 +1637,15 @@ async function upgradeGuardianPhotos(...lists) {
   return attempts;
 }
 
-function parseRssItems(xml, feedUrl, maxItems = MAX_ITEMS_PER_FEED) {
+function parseRssItemsMeta(xml, feedUrl, maxItems = MAX_ITEMS_PER_FEED, opts = {}) {
   const items = [];
   // RSS <item> blocks first, then Atom <entry> blocks.
   const blocks = [...xml.matchAll(/<item(?:\s[^>]*)?>([\s\S]*?)<\/item>/gi)].map((m) => m[1]); // attribute-tolerant: RDF <item rdf:about="…"> parsed to zero items
   if (blocks.length === 0) {
     for (const m of xml.matchAll(/<entry(?:\s[^>]*)?>([\s\S]*?)<\/entry>/gi)) blocks.push(m[1]); // same: namespaced Atom <entry xmlns:…> parsed to zero items
   }
-  for (const b of blocks.slice(0, maxItems)) {
+  let filteredOut = 0;
+  for (const b of blocks) {
     const title = tagContent(b, "title");
     if (!title) continue;
     // Atom links are <link href="..."/>; RSS links are <link>...</link>.
@@ -1648,7 +1657,11 @@ function parseRssItems(xml, feedUrl, maxItems = MAX_ITEMS_PER_FEED) {
       if (lm) link = lm[1];
     }
     const guid = tagContent(b, "guid") || link || title;
-    const desc = tagContent(b, "description") || tagContent(b, "summary") || tagContent(b, "content:encoded") || tagContent(b, "content") || "";
+    if (opts.linkIncludes && !(link || "").includes(opts.linkIncludes)) { filteredOut++; continue; }
+    let desc = tagContent(b, "description") || tagContent(b, "summary") || tagContent(b, "content:encoded") || tagContent(b, "content") || "";
+    // ArabHardware boilerplate desc ("The post X appeared first on
+    // عرب هاردوير") carries no facts and pollutes scoring/writing.
+    if (opts.stripBoilerplate && /^the post .* appeared first on/i.test(desc.trim())) desc = "";
     // 2026-11-26 (radical freshness fix, audit A H1): NO `updated`
     // fallback — in Atom <updated> is last-modified, not publish time,
     // so a live-blog item published 12 h ago but updated 5 min ago
@@ -1669,7 +1682,12 @@ function parseRssItems(xml, feedUrl, maxItems = MAX_ITEMS_PER_FEED) {
     }
     items.push(item);
   }
-  return items;
+  const parsed = items.length + filteredOut;
+  if (opts.dateSort) items.sort((a, b) => (Date.parse(b.pubDate || "") || 0) - (Date.parse(a.pubDate || "") || 0));
+  return { items: items.slice(0, maxItems), parsed, filteredOut };
+}
+function parseRssItems(xml, feedUrl, maxItems = MAX_ITEMS_PER_FEED, opts = {}) {
+  return parseRssItemsMeta(xml, feedUrl, maxItems, opts).items;
 }
 
 function parseJsonFeed(text, feedUrl, maxItems = MAX_ITEMS_PER_FEED) {
@@ -1694,10 +1712,18 @@ function parseJsonFeed(text, feedUrl, maxItems = MAX_ITEMS_PER_FEED) {
   }
 }
 
+async function fetchFeedMeta(feed, maxItems = MAX_ITEMS_PER_FEED) {
+  const { text, status, bytes } = await fetchCappedTextMeta(feed.url, MAX_FEED_BYTES, FETCH_TIMEOUT_MS);
+  if (!text) return { items: [], status, bytes, parsed: 0, filteredOut: 0 };
+  if (feed.type === "json") {
+    const items = parseJsonFeed(text, feed.url, maxItems);
+    return { items, status, bytes, parsed: items.length, filteredOut: 0 };
+  }
+  const r = parseRssItemsMeta(text, feed.url, maxItems, feed);
+  return { items: r.items, status, bytes, parsed: r.parsed, filteredOut: r.filteredOut };
+}
 async function fetchFeed(feed, maxItems = MAX_ITEMS_PER_FEED) {
-  const text = await fetchCappedText(feed.url, MAX_FEED_BYTES, FETCH_TIMEOUT_MS);
-  if (!text) return [];
-  return feed.type === "json" ? parseJsonFeed(text, feed.url, maxItems) : parseRssItems(text, feed.url, maxItems);
+  return (await fetchFeedMeta(feed, maxItems)).items;
 }
 
 // ------------------------------------------------------------------
@@ -12267,6 +12293,11 @@ const SLOT_MIN_SCORE = 25;
 // excluding yesterday's stories (the F1 age tests now use 300 min
 // for "stale"). Slots are hourly; breaking keeps its own 30-min gate.
 const SLOT_MAX_AGE_MIN = 240;
+// T0 (11 Dec 2026 ROOT2): tech age window 6h — Arabic tech outlets
+// batch-publish; the flat 240m cap rejected 91% of the slot5 pool
+// (freshest 241m). News/Sports keep 240 (parity pin). Older tiers
+// T1/T2 are shadow-log only in this PR (never publish).
+const TECH_SLOT_MAX_AGE_MIN = 360;
 const SLOT_SCORE_RE = /(?<![\d-])\d{1,3}\s*-\s*\d{1,3}(?![\d-])/; // "2-1" — bounded so ISO dates / year ranges (2026-11-30, 2024-2026) do not score as results (w6w41, w45-F02 partial; month-led ranges excluded by hasScoreline below, fix-everything w07)
 // Month names (Arabic + English): a "10-12 ديسمبر" date range is not a
 // scoreline (w45-F02 residual). A scoreline is never immediately
@@ -12347,6 +12378,60 @@ const SLOT_NEWS_ENTITIES = ["ايران", "سوريا", "لبنان", "اليم�
 // past tense أطلقت/طرحت (folded اطلقت) scored 0. Same event, same
 // signal, every gender/tense; English past forms likewise.
 const SLOT_TECH_VERBS = ["يطلق", "تطلق", "اطلق", "اطلقت", "يطرح", "تطرح", "طرحت", "تكشف", "يكشف", "كشفت", "تحذر", "يحذر", "حذرت", "تبرم", "يبرم", "أبرمت", "تحديث", "ميزة جديدة", "launches", "launched", "unveils", "unveiled", "releases", "released", "rolls out", "debuts", "ships"];
+// Scorer completion, TECH-SCOPED (11 Dec 2026 ROOT2): applied only
+// when scoreSlotItem(it, {tech:true}) — News/Sports scores stay
+// byte-identical (parity pin in test-haya-supply-core). Hamza-folded
+// storage (text is folded by stripDiacritics; base "أبرمت" never
+// matched — the folded ابرمت lives here). Company entity +5 so a
+// bare launch by a named company reaches 25; promo penalty so deals
+// do not ride the new verbs.
+const SLOT_TECH_EXTRA_VERBS = ["اطلاق", "الاعلان عن", "يظهر", "تظهر", "ظهرت", "تصل", "يصل", "وصلت", "تتيح", "يتيح", "اتاحت", "يضيف", "تضيف", "تتصدر", "يتصدر", "تفتتح", "يفتتح", "تحصل علي", "يحصل علي", "تصدر", "يصدر", "ابرمت", "يستحوذ", "تستحوذ", "استحواذ", "يسرح", "تسرح", "تسريح", "يحظر", "تحظر", "حظر", "يستدعي", "تستدعي", "استدعاء", "تمويل", "غرامة", "يغرم", "تغرم", "عطل", "اعطال"];
+const SLOT_TECH_ENTITIES = ["سامسونج", "جوجل", "مايكروسوفت", "ميتا", "هواوي", "شاومي", "امازون", "نتفليكس", "تسلا", "انتل", "انفيديا", "كوالكوم", "سوني", "نينتندو", "بلايستيشن", "واتساب", "apple", "samsung", "google", "microsoft", "meta", "openai", "nvidia", "huawei", "xiaomi", "amazon", "netflix", "tesla", "intel", "amd", "qualcomm", "sony", "nintendo", "playstation", "xbox", "whatsapp"];
+const SLOT_TECH_PROMO = ["عروض", "خصم", "خصومات", "تخفيضات", "تخفيض"];
+// EN rescue scorer (11 Dec 2026, Momo zero-empty order): EN tech
+// verbs the Arabic-centric scorer was blind to. Tech+EN scoped only.
+const SLOT_EN_TECH_VERBS = ["raises", "raised", "acquires", "acquired", "acquisition", "partners", "bans", "banned", "fines", "fined", "sues", "sued", "recalls", "recalled", "delays", "delayed", "cancels", "cancelled", "canceled", "layoffs", "lays off", "invests", "invested", "valuation", "launches", "launched", "unveils", "unveiled", "releases", "released", "rolls out", "warns", "hacked", "breach", "outage"];
+const EN_TOPIC_BLOCK = ["deal", "deals", "discount", "how to", "review", "gift guide", "podcast", "sponsored", "presented by", "opinion", "congress", "senate", "military", "crypto price", "best ", "save on", "sale ends"];
+const EN_BANNED_VARIANTS = ["emirati", "moroccan", "algerian", "dubai", "abu dhabi", "tel aviv", "casablanca", "algiers"];
+const EN_RESCUE_FEEDS = [
+  { name: "BBC Tech", url: "https://feeds.bbci.co.uk/news/technology/rss.xml", type: "rss" },
+  { name: "TechCrunch", url: "https://techcrunch.com/feed/", type: "rss" },
+  { name: "Engadget", url: "https://www.engadget.com/rss.xml", type: "rss" },
+];
+function enTopicBlocked(it) {
+  const text = ((it.title || "") + " " + (it.description || "")).toLowerCase();
+  return EN_TOPIC_BLOCK.some((w) => text.includes(w));
+}
+// Cross-language dedupe: EN item vs posted Arabic story — same
+// company entity (alias pair) + same event class = duplicate.
+const EN_AR_ENTITY_ALIASES = [["google", "جوجل"], ["apple", "ابل"], ["samsung", "سامسونج"], ["microsoft", "مايكروسوفت"], ["meta", "ميتا"], ["openai", "اوبن"], ["nvidia", "انفيديا"], ["huawei", "هواوي"], ["amazon", "امازون"], ["tesla", "تسلا"], ["sony", "سوني"], ["nintendo", "نينتندو"]];
+const EN_AR_EVENT_CLASSES = [
+  [["launch", "unveil", "release", "roll"], ["اطلاق", "تطلق", "يطلق", "اطلقت"]],
+  [["hack", "breach", "outage", "leak"], ["اختراق", "ثغرة", "تعطل", "تسريب"]],
+  [["acquire", "buy", "deal"], ["استحواذ", "تستحوذ"]],
+  [["ban", "fine", "sue", "recall"], ["حظر", "غرامة", "استدعاء"]],
+  [["layoff", "cuts jobs"], ["تسريح"]],
+];
+function crossLangDup(it, events) {
+  const en = ((it.title || "") + " " + (it.description || "")).toLowerCase();
+  const ents = EN_AR_ENTITY_ALIASES.filter(([e]) => new RegExp("\\b" + e + "\\b").test(en));
+  if (!ents.length) return false;
+  const classes = EN_AR_EVENT_CLASSES.filter(([ev]) => ev.some((w) => en.includes(w)));
+  if (!classes.length) return false;
+  return (events || []).some((ev) => {
+    const ar = stripDiacritics(String(ev.title || ""));
+    return ents.some(([, a]) => ar.includes(a)) && classes.some(([, av]) => av.some((w) => ar.includes(w)));
+  });
+}
+function framingOkForTier(text, picked) {
+  const t = stripDiacritics(String(text || ""));
+  if (picked?.tier >= 1 || picked?.evergreen) {
+    if (/(اليوم|الان|عاجل|قبل قليل)/.test(t)) return false;
+  }
+  if (picked?.digest && !t.includes("ملخص")) return false;
+  if (picked?.evergreen && !t.includes("شرح")) return false;
+  return true;
+}
 // Stopwords for hasNamedPerson: capitalized words that are competitions,
 // outlets, places or generic title words, not person names. (fix 2026-12-01,
 // w6w41, w46-F03: continents/countries/institutions counted as people, so a bare
@@ -12410,7 +12495,7 @@ function slotTermMatches(text, term) {
 // "draw" is deliberately NOT a result verb: a live-blog title such as
 // "Nations League draw; Premier League news" would otherwise score
 // like a result. It only earns the small draw-event +10 below.
-function scoreSlotItem(it) {
+function scoreSlotItem(it, opts = {}) {
   const text = stripDiacritics(((it.title || "") + " " + (it.description || "")).toLowerCase());
   const title = (it.title || "").toLowerCase().trim();
   const desc = (it.description || "").toLowerCase().trim();
@@ -12426,6 +12511,12 @@ function scoreSlotItem(it) {
   if (has(...SLOT_EVENT_NOUNS)) add(10, "event-noun");
   if (has(...SLOT_NEWS_ENTITIES)) add(5, "news-entity");
   if (has(...SLOT_TECH_VERBS)) add(20, "tech-launch");
+  if (opts.tech) {
+    if (has(...SLOT_TECH_EXTRA_VERBS)) add(20, "tech-event");
+    if (has(...SLOT_TECH_ENTITIES) || /(^|\s)ابل(?=\s|$|[.,:;،؛])/.test(text)) add(5, "tech-entity"); // ابل whole-word: substring would fire inside قابل
+    if (has(...SLOT_TECH_PROMO)) add(-15, "promo");
+    if (opts.en && has(...SLOT_EN_TECH_VERBS)) add(20, "en-tech-event");
+  }
   if (has(...SLOT_OFFICIAL_MARKERS)) add(15, "official");
   if (SLOT_DIGIT_RE.test(text)) add(10, "digit");
   if (has(...SLOT_KNOCKOUT_MARKERS)) add(15, "knockout");
@@ -12440,7 +12531,7 @@ function scoreSlotItem(it) {
   // markers, and question titles/descriptions are not news.
   if (title.startsWith("'") || title.startsWith('"') || title.startsWith("‘") ||
       text.includes("i felt") || text.includes("i was") || text.includes("i'm ")) add(-20, "quote-led");
-  if (has(...SLOT_EXPLAINER_MARKERS)) add(-20, "explainer");
+  if (!opts.explainerOff && has(...SLOT_EXPLAINER_MARKERS)) add(-20, "explainer");
   if (title.endsWith("?") || desc.endsWith("?") || text.includes("what's it like")) add(-15, "question");
   return { score: Math.max(0, Math.min(100, score)), reasons };
 }
@@ -12449,12 +12540,14 @@ function scoreSlotItem(it) {
 // concrete news fact (a digit, a score, a news verb, or a named
 // knockout stage + top competition)? The ghost teaser fails every
 // branch — the LLM must never be asked to invent facts from it.
-function hasConcreteFact(it) {
+function hasConcreteFact(it, opts = {}) {
   const text = stripDiacritics(((it.title || "") + " " + (it.description || "")).toLowerCase());
   if (SLOT_DIGIT_RE.test(text)) return true;
   if (hasScoreline(text)) return true;
   const has = (...terms) => terms.some((w) => slotTermMatches(text, w));
   if (has(...SLOT_RESULT_VERBS) || has(...SLOT_ANNOUNCE_VERBS) || has(...SLOT_TRANSFER_VERBS) || has(...SLOT_ACCUSE_VERBS) || has(...SLOT_REPORT_VERBS) || has(...SLOT_EVENT_NOUNS) || has(...SLOT_NEWS_ENTITIES) || has(...SLOT_TECH_VERBS)) return true;
+  if (opts.tech && has(...SLOT_TECH_EXTRA_VERBS)) return true;
+  if (opts.en && has(...SLOT_EN_TECH_VERBS)) return true;
   if (has(...SLOT_KNOCKOUT_MARKERS) && has(...SLOT_TOP_COMPETITIONS)) return true;
   return false;
 }
@@ -12477,7 +12570,10 @@ const KEENABLE_QUERIES = {
 };
 // Widening-2: rotating tech queries (hour-bucketed) so consecutive
 // empty slots do not repeat the same rescue search; 20 results/call.
-const KEENABLE_TECH_ROTATION = ["آخر أخبار التكنولوجيا", "أخبار الذكاء الاصطناعي اليوم", "إطلاق هواتف وتحديثات جديدة", "أخبار شركات التقنية الكبرى"];
+// Entity wording (11 Dec 2026 ROOT1): generic "آخر أخبار
+// التكنولوجيا" underperforms exactly like the old GN query;
+// company-name queries carry hard news the scorer rewards.
+const KEENABLE_TECH_ROTATION = ["أخبار آبل وسامسونج وجوجل اليوم", "أخبار مايكروسوفت وميتا وOpenAI اليوم", "إطلاق هواتف سامسونج وآبل وشاومي", "ألعاب بلايستيشن وإكس بوكس ونينتندو اليوم"];
 async function searchKeenable(env, page) {
   const key = env.KEENABLE_API_KEY || "";
   if (!key) { log("search_keen_skip", { page, reason: "no key" }); return []; }
@@ -12833,6 +12929,55 @@ function dedupCandidatePool(list) {
   }
   return out;
 }
+// Corroboration across a whole pool (11 Dec 2026 ROOT2): same story
+// in two DIFFERENT sources earns +10 — feeds vs feeds and search vs
+// feeds/search alike (search items could never earn it before).
+// Token sets precomputed once per item (pool can hold ~150 titles).
+function markCorroboration(items, pool) {
+  const sets = new Map();
+  const setOf = (it) => { if (!sets.has(it)) sets.set(it, new Set(normTokens(it.title))); return sets.get(it); };
+  for (const it of items || []) {
+    const ta = setOf(it);
+    if (ta.size === 0) continue;
+    for (const c of pool || []) {
+      if (c === it || c.sourceName === it.sourceName) continue;
+      const tb = setOf(c);
+      if (tb.size === 0) continue;
+      const [small, big] = ta.size <= tb.size ? [ta, tb] : [tb, ta];
+      let hit = 0;
+      for (const w of small) if (big.has(w)) hit++;
+      if (hit / small.size >= 0.6) { it.corroborated = true; c.corroborated = true; break; }
+    }
+  }
+}
+// T1/T2 shadow classes (11 Dec 2026 ROOT2): whitelist/blacklist for
+// the would-pick shadow log only — nothing older than T0 publishes.
+const TECH_T1_WHITELIST = ["اطلاق", "تطلق", "يطلق", "تحديث", "ميزة جديدة", "ثغرة", "اختراق", "استحواذ", "تمويل", "غرامة", "حظر", "تسريح", "تتيح", "يضيف", "تصدر"];
+const TECH_T1_BLACKLIST = ["عطل", "تعطل", "انقطاع", "عروض", "خصم", "تخفيض", "جوائز", "جائزة", "سعر", "أسعار", "اسعار"];
+function techShadowClassOk(it, ageMin) {
+  const text = stripDiacritics(((it.title || "") + " " + (it.description || "")).toLowerCase());
+  const has = (...terms) => terms.some((w) => slotTermMatches(text, w));
+  if (!has(...TECH_T1_WHITELIST)) return false;
+  if (ageMin > 720 && has(...TECH_T1_BLACKLIST)) return false;
+  return true;
+}
+// Tier caps (zero-empty order): EN rescue <=2/day non-consecutive,
+// T1 <=3/day non-consecutive, T2/evergreen <=1/day, digest <=2/day.
+// Reserved at pick time in KV; a failed publish burns the slot's
+// reservation (conservative — caps are ceilings, not quotas).
+async function reserveTier(env, page, date, kind, cap, minGapMin) {
+  const key = "haya:tier:" + page + ":" + date;
+  try {
+    const cur = (await env.KAHWA_STATE.get(key, "json").catch(() => null)) || {};
+    const now = Date.now();
+    if ((cur[kind] || 0) >= cap) return false;
+    if (minGapMin && cur[kind + "_at"] && now - cur[kind + "_at"] < minGapMin * 60000) return false;
+    cur[kind] = (cur[kind] || 0) + 1;
+    cur[kind + "_at"] = now;
+    await env.KAHWA_STATE.put(key, JSON.stringify(cur), { expirationTtl: 48 * 3600 });
+    return true;
+  } catch { return false; }
+}
 async function pickFreshItem(env, page, date, extraSeen = new Set(), extraMatches = new Set()) {
   const category = pageToCategory(page);
   const feeds = FEEDS[category] || [];
@@ -12851,47 +12996,62 @@ async function pickFreshItem(env, page, date, extraSeen = new Set(), extraMatche
   // came back empty — per-feed supply, rejection counts by gate, and
   // search-leg outcomes. Returned on every path; runSlot records it
   // on the empty slot record so a dry slot is never silent again.
-  const pickStats = { feeds: [], rejected: {}, search: [] };
+  const pickStats = { feeds: [], rejected: {}, search: [],
+    near_miss: { max_score_fresh: null, best_age_rejected: null, would_pick_t1: false, would_pick_t2: false } };
   const rej = (k) => { pickStats.rejected[k] = (pickStats.rejected[k] || 0) + 1; };
+  // Parallel feed fetch: a blocked feed (GN 503 from Worker egress,
+  // 6-10s) must not serialise the slot behind every other feed.
+  const feedMetas = await Promise.all(feeds.map((f) =>
+    fetchFeedMeta(f, f.maxItems || (category === "tech" ? TECH_ITEMS_PER_FEED : MAX_ITEMS_PER_FEED))));
   for (let fi = 0; fi < feeds.length; fi++) {
-    const items = await fetchFeed(feeds[fi], category === "tech" ? TECH_ITEMS_PER_FEED : MAX_ITEMS_PER_FEED);
+    const meta = feedMetas[fi];
+    const items = meta.items;
     {
       const ages = items.map((it) => Date.now() - Date.parse(it.pubDate || "")).filter((a) => Number.isFinite(a) && a >= 0);
+      // Per-feed observability (ROOT2): failure != empty — status/
+      // bytes/parsed/filtered distinguish a blocked feed (GN=0 from
+      // Worker egress was undiagnosable) from a dry one.
       pickStats.feeds.push({ name: feeds[fi].name, items: items.length,
-        freshest_age_min: ages.length ? Math.round(Math.min(...ages) / 60000) : null });
+        freshest_age_min: ages.length ? Math.round(Math.min(...ages) / 60000) : null,
+        status: meta.status, bytes: meta.bytes, parsed: meta.parsed, filtered_out: meta.filteredOut });
     }
     if (items.length === 0) continue;
-    if (fi === 0) {
-      candidates = items.map((it) => ({ ...it, sourceName: feeds[fi].name }));
+    const mapped = items.map((it) => ({ ...it, sourceName: feeds[fi].name }));
+    if (category === "tech") {
+      // Global pool (ROOT2): feed-1 primacy let a stale feed-1 passer
+      // beat a fresher fallback story. Tech selects from one pool
+      // ordered by score/freshness; corroboration across all feeds.
+      markCorroboration(mapped, candidates);
+      candidates.push(...mapped);
+    } else if (fi === 0 || candidates.length === 0) {
+      if (fi > 0) markCorroboration(mapped, candidates);
+      candidates = mapped;
     } else {
-      // Second feed: prefer a story that matches a first-feed story.
-      for (const it of items) {
-        const match = candidates.find((c) => tokenOverlap(c.title, it.title) >= 0.6);
-        if (match) { match.corroborated = true; it.corroborated = true; }
-      }
-      if (candidates.length === 0) candidates = items.map((it) => ({ ...it, sourceName: feeds[fi].name }));
-      else {
-        const mapped = items.map((it) => ({ ...it, sourceName: feeds[fi].name }));
-        // Supply widening (11 Dec 2026): corroboration (+10, often the
-        // margin over SLOT_MIN_SCORE) only ever matched fallback items
-        // against feed 1 — when feed 1 is the stale one (AIT 25h+),
-        // two fallback feeds carrying the SAME story earned nothing.
-        // Match fallback-vs-fallback across DIFFERENT sources too.
-        for (const it of mapped) {
-          const match = fallbackCandidates.find((c) => c.sourceName !== it.sourceName && tokenOverlap(c.title, it.title) >= 0.6);
-          if (match) { match.corroborated = true; it.corroborated = true; }
+      markCorroboration(mapped, [...candidates, ...fallbackCandidates]);
+      fallbackCandidates.push(...mapped);
+    }
+  }
+  // Story bank (ROOT3 bank-and-release): yesterday's unpublished
+  // candidates stay available inside the FRESH window (6h hard
+  // cap, Momo 18:08) instead of vanishing when feeds rotate. Merged into the
+  // tech pool; refreshed below from today's pool. Best-effort KV.
+  if (category === "tech") {
+    try {
+      const bank = await env.KAHWA_STATE.get("haya:bank", "json").catch(() => null);
+      if (Array.isArray(bank)) {
+        const have = new Set(candidates.map((c) => c.guid || c.link));
+        for (const b of bank) {
+          if (b && (b.guid || b.link) && !have.has(b.guid || b.link)) candidates.push({ ...b, banked: true });
         }
-        fallbackCandidates.push(...mapped);
       }
-    }
-    if (candidates.length > 0 && fi === 0) {
-      // Feed 1 gave candidates; still fetch the later feeds once to corroborate.
-      continue;
-    }
-    // Fetch every feed for corroboration (fix 2026-11-20: the old break
-    // after feed 2 meant a 3rd feed was never fetched when feed 1 had
-    // items). With 2 feeds this is identical behaviour.
-    if (candidates.length > 0 && fi === feeds.length - 1) break;
+      const fresh = dedupCandidatePool(candidates)
+        .filter((c) => { const a = Date.now() - Date.parse(c.pubDate || ""); return Number.isFinite(a) && a >= 0 && a <= TECH_SLOT_MAX_AGE_MIN * 60000 && !containsBanned(c.title + " " + c.description); })
+        .sort((a, b) => Date.parse(b.pubDate) - Date.parse(a.pubDate)).slice(0, 80)
+        .map((c) => ({ title: c.title, link: c.link, guid: c.guid, description: c.description, pubDate: c.pubDate, sourceName: c.sourceName }));
+      const bankKey = (arr) => arr.map((c) => c.guid || c.link).sort().join("|");
+      if (!Array.isArray(bank) || bankKey(bank) !== bankKey(fresh))
+        await env.KAHWA_STATE.put("haya:bank", JSON.stringify(fresh), { expirationTtl: 48 * 3600 }).catch(() => {});
+    } catch { /* bank is best-effort; feeds still drive the pick */ }
   }
   // F-WAVE F-7 (27 Nov 2026): the seen read must fail CLOSED. The old
   // `.catch(() => null)` swallowed a transient KV error, left `seen`
@@ -12979,26 +13139,56 @@ async function pickFreshItem(env, page, date, extraSeen = new Set(), extraMatche
   // page-content rule, not a quality gate.
   // Selection pass (shared by the feed-1 list and the fallback list):
   // highest scorer first, then the age / score / facts / photo gates.
-  const selectFrom = (list) => {
+  const isTech = category === "tech";
+  const ageLimitMin = isTech ? TECH_SLOT_MAX_AGE_MIN : SLOT_MAX_AGE_MIN;
+  // opts.shadow: T1/T2 would-pick evaluation — same gates, older age
+  // window, no rejection counting, result NEVER publishes.
+  const selectFrom = (list, opts = {}) => {
     const ordered = reorderFreshestTop([...list]
-      .map((it) => ({ ...it, slotScore: scoreSlotItem(it).score }))
-      .sort((a, b) => (b.slotScore - a.slotScore) || ((b.corroborated ? 1 : 0) - (a.corroborated ? 1 : 0))), nowMs);
+      .map((it) => { const sc = scoreSlotItem(it, { tech: isTech, en: !!opts.en, explainerOff: !!opts.explainerOff }).score;
+        const ageMin = (nowMs - Date.parse(it.pubDate || "")) / 60000;
+        // Prefer <=4h (Momo 18:08): beyond 240m, ordering score decays
+        // 1pt/30m (gate still uses raw slotScore via minScore check
+        // on effScore only for ordering — see below).
+        const eff = isTech && Number.isFinite(ageMin) && ageMin > 240 ? sc - (ageMin - 240) / 30 : sc;
+        return { ...it, slotScore: sc, effScore: eff }; })
+      .sort((a, b) => ((b.effScore ?? b.slotScore) - (a.effScore ?? a.slotScore)) || ((b.corroborated ? 1 : 0) - (a.corroborated ? 1 : 0))), nowMs);
     for (const it of ordered) {
       const hash = fnv1a((it.guid || it.link || it.title).trim());
-      if (seen.has(hash) || extraSeen.has(hash)) { rej("seen"); continue; } // already posted today
-      if (containsBanned(it.title + " " + it.description)) { rej("banned"); continue; } // HANDOVER §3
+      if (seen.has(hash) || extraSeen.has(hash)) { if (!opts.shadow) rej("seen"); continue; } // already posted today
+      if (containsBanned(it.title + " " + it.description)) { if (!opts.shadow) rej("banned"); continue; } // HANDOVER §3
+      if (opts.en && EN_BANNED_VARIANTS.some((w) => ((it.title || "") + " " + (it.description || "")).toLowerCase().includes(w))) { rej("banned"); continue; }
+      if (opts.en && enTopicBlocked(it)) { rej("en_topic"); continue; }
+      if (opts.en && crossLangDup(it, storyEvents)) { rej("cross_lang_dup"); continue; }
       // Tech roundup filter (re-anchor 2026-11-22, option A): the GN
       // mirror returns multi-story digests ("العالم هذا الصباح.. story
       // .. story .. story") — one item, three stories, no single story
       // to write from. Two or more ".." separators = a roundup, never
       // a single-story headline (AIT: 0/10, GN: 2/100). Skip it so a
       // digest can never post on Haya; the search legs rescue the slot.
-      if (category === "tech" && (it.title || "").split("..").length > 2) { rej("roundup"); continue; }
-      if (category === "sports" && isNonSoccerSports(it.title + " " + it.description)) { rej("non_soccer"); continue; } // soccer-only (fix 2026-11-20)
+      if (category === "tech" && (it.title || "").split("..").length > 2) { if (!opts.shadow) rej("roundup"); continue; }
+      if (category === "sports" && isNonSoccerSports(it.title + " " + it.description)) { if (!opts.shadow) rej("non_soccer"); continue; } // soccer-only (fix 2026-11-20)
       const ageMs = nowMs - Date.parse(it.pubDate || "");
-      if (!it.pubDate || Number.isNaN(ageMs) || ageMs < 0 || ageMs > SLOT_MAX_AGE_MIN * 60000) { rej("age"); continue; } // stale or undated
-      if (it.slotScore < SLOT_MIN_SCORE) { rej("score"); continue; } // not news, not fresh enough
-      if (!hasConcreteFact(it)) { rej("fact"); continue; } // no fact to write from
+      const ageMin = ageMs / 60000;
+      // Near-miss observability (ROOT2): best fresh score + best
+      // age-rejected candidate, so a dry slot shows how close it was.
+      if (!opts.shadow && isTech && Number.isFinite(ageMin) && ageMin >= 0) {
+        if (ageMin <= ageLimitMin) {
+          if (pickStats.near_miss.max_score_fresh === null || it.slotScore > pickStats.near_miss.max_score_fresh)
+            pickStats.near_miss.max_score_fresh = it.slotScore;
+        } else if (ageMin <= 2880) {
+          const cur = pickStats.near_miss.best_age_rejected;
+          if (!cur || it.slotScore > cur.score || (it.slotScore === cur.score && ageMin < cur.age_min))
+            pickStats.near_miss.best_age_rejected = { age_min: Math.round(ageMin), score: it.slotScore, title_hash: fnv1a((it.title || "").trim()) };
+        }
+      }
+      const minAge = opts.minAgeMin || 0;
+      const maxAge = opts.maxAgeMin || ageLimitMin;
+      if (!it.pubDate || Number.isNaN(ageMs) || ageMs < 0 || (minAge > 0 && ageMin <= minAge) || ageMin > maxAge) { if (!opts.shadow) rej("age"); continue; } // stale or undated
+      const minScore = opts.minScore ? opts.minScore(it) : SLOT_MIN_SCORE;
+      if (it.slotScore < minScore) { if (!opts.shadow) rej("score"); continue; } // not news, not fresh enough
+      if (opts.shadow && !techShadowClassOk(it, ageMin)) continue;
+      if (!hasConcreteFact(it, { tech: isTech, en: !!opts.en })) { if (!opts.shadow) rej("fact"); continue; } // no fact to write from
       // MATCH-DEDUP pick-time (2026-11-23): a different article about
       // a match already posted in the last 72 h is a duplicate even
       // though its hash is new (Leeds–Chelsea, 21 Nov). Only match
@@ -13016,11 +13206,11 @@ async function pickFreshItem(env, page, date, extraSeen = new Set(), extraMatche
       if (mk) {
         it.matchKey = mk;
         const dupKey = (mkEn && postedMatchKeys.has(mkEn)) ? mkEn : (mkAr && postedMatchKeys.has(mkAr)) ? mkAr : null;
-        if (dupKey) { log("slot_skip_match_dup", { page, date, key: dupKey, title: (it.title || "").slice(0, 80) }); log("registry:duplicate_blocked", { page, date, site: "pick", key: dupKey, title: (it.title || "").slice(0, 80) }); rej("match_dup"); continue; }
+        if (dupKey) { if (!opts.shadow) log("slot_skip_match_dup", { page, date, key: dupKey, title: (it.title || "").slice(0, 80) }); if (!opts.shadow) log("registry:duplicate_blocked", { page, date, site: "pick", key: dupKey, title: (it.title || "").slice(0, 80) }); if (!opts.shadow) rej("match_dup"); continue; }
         // W4-F5: with an unreadable registry EVERY match-keyed
         // candidate is refused (the registry is "everything
         // posted"); non-match candidates still pass below.
-        if (registryUnknown) { registryBlocked++; rej("registry_unknown"); continue; }
+        if (registryUnknown) { if (!opts.shadow) { registryBlocked++; rej("registry_unknown"); } continue; }
       }
       // SHARED STORY-EVENT DEDUPE (fix 2026-11-26, FIFA 26 Nov): a
       // story already posted on THIS page — by a slot, a breaking
@@ -13039,7 +13229,7 @@ async function pickFreshItem(env, page, date, extraSeen = new Set(), extraMatche
       if (!mk) {
         const sid = extractStoryIdentity(it.title, it.description);
         if (sid) it.storyIdentity = sid;
-        if (storyEventMatches(sid, it.title, storyEvents, nowMs)) { log("slot_skip_story_dup", { page, date, identity: sid || null, title: (it.title || "").slice(0, 80) }); rej("story_dup"); continue; }
+        if (storyEventMatches(sid, it.title, storyEvents, nowMs)) { if (!opts.shadow) log("slot_skip_story_dup", { page, date, identity: sid || null, title: (it.title || "").slice(0, 80) }); if (!opts.shadow) rej("story_dup"); continue; }
       }
       // Photo filter (fix 2026-11-20, slot-quality, revision before PR):
       // the size gate must ALSO run here, not only in postPickedItem —
@@ -13050,8 +13240,8 @@ async function pickFreshItem(env, page, date, extraSeen = new Set(), extraMatche
       // TEXT_ONLY (owner 2026-11-20): when on, the filter is skipped —
       // an imageless item may win the pick and posts as text.
       if (!isTextOnly(env)) {
-        if (!it.image) { rej("photo_missing"); continue; } // slot needs a photo (postPickedItem refuses text-only)
-        if (!(it.imageWidth >= 800 && it.imageHeight >= 450)) { rej("photo_small"); continue; } // photo too small
+        if (!it.image) { if (!opts.shadow) rej("photo_missing"); continue; } // slot needs a photo (postPickedItem refuses text-only)
+        if (!(it.imageWidth >= 800 && it.imageHeight >= 450)) { if (!opts.shadow) rej("photo_small"); continue; } // photo too small
       }
       return { ...it, hash, corroborated: !!it.corroborated };
     }
@@ -13067,7 +13257,31 @@ async function pickFreshItem(env, page, date, extraSeen = new Set(), extraMatche
   // TEXT_ONLY its imageless items may post as text, and when photos
   // return the photo gate above blocks them again automatically.
   const picked = selectFrom(candidates) || (fallbackCandidates.length > 0 ? selectFrom(fallbackCandidates) : null);
-  if (picked) return { picked, seen, feedsChecked: feeds.length, pickStats, allCandidates: dedupCandidatePool([...candidates, ...fallbackCandidates, ...searchPool]) };
+  if (picked) { pickStats.tier_used = "t0"; return { picked, seen, feedsChecked: feeds.length, pickStats, allCandidates: dedupCandidatePool([...candidates, ...fallbackCandidates, ...searchPool]) }; }
+  // EN rescue tier (Momo zero-empty order 11 Dec 18:07 CET): lazy —
+  // fetched ONLY when the Arabic pool is empty, never overrides an
+  // Arabic pick. Fresh (T0 age) EN hard news, EN scorer/filters/
+  // banned variants/cross-lang dedupe, cap 2/day non-consecutive.
+  // Arabic-first preserved: EN is rescue, not primary.
+  if (isTech) {
+    const enItems = [];
+    const enMetas = await Promise.all(EN_RESCUE_FEEDS.map((f) => fetchFeedMeta(f, TECH_ITEMS_PER_FEED)));
+    for (let ei = 0; ei < EN_RESCUE_FEEDS.length; ei++) {
+      const f = EN_RESCUE_FEEDS[ei];
+      const meta = enMetas[ei];
+      pickStats.feeds.push({ name: f.name, items: meta.items.length, status: meta.status, bytes: meta.bytes,
+        parsed: meta.parsed, filtered_out: meta.filteredOut, freshest_age_min: null, en_rescue: true });
+      enItems.push(...meta.items.map((it) => ({ ...it, sourceName: f.name })));
+    }
+    markCorroboration(enItems, [...candidates, ...searchPool]);
+    searchPool.push(...enItems);
+    const enPicked = selectFrom(enItems, { en: true });
+    if (enPicked && await reserveTier(env, page, date, "en", 2, 90)) {
+      pickStats.tier_used = "en-rescue";
+      return { picked: { ...enPicked, enRescue: true }, seen, feedsChecked: feeds.length, pickStats,
+        allCandidates: dedupCandidatePool([...candidates, ...fallbackCandidates, ...searchPool]) };
+    }
+  }
   // Search fallback (Keenable, 2026-11-22): the feeds yielded no pick —
   // one realtime search, same gates, never overrides a feed pick. A
   // search failure (or a 402) returns [] and the slot stays empty,
@@ -13076,7 +13290,7 @@ async function pickFreshItem(env, page, date, extraSeen = new Set(), extraMatche
   let viaSerper = false;
   try {
     const searchItems = await searchKeenable(env, page);
-    if (searchItems.length > 0) { searchPool.push(...searchItems); searchPicked = selectFrom(searchItems); }
+    if (searchItems.length > 0) { markCorroboration(searchItems, [...candidates, ...fallbackCandidates, ...searchPool]); searchPool.push(...searchItems); searchPicked = selectFrom(searchItems); }
     pickStats.search.push({ leg: "keenable", attempted: true, items: searchItems.length, picked: !!searchPicked });
   } catch { pickStats.search.push({ leg: "keenable", attempted: true, items: 0, picked: false, error: true }); /* the search leg never fails the slot */ }
   // Search fallback 2 (Serper, 2026-11-22): only when the feeds AND
@@ -13087,6 +13301,7 @@ async function pickFreshItem(env, page, date, extraSeen = new Set(), extraMatche
     try {
       const serperItems = await searchSerper(env, page);
       if (serperItems.length > 0) {
+        markCorroboration(serperItems, [...candidates, ...fallbackCandidates, ...searchPool]);
         searchPool.push(...serperItems);
         searchPicked = selectFrom(serperItems);
         viaSerper = !!searchPicked;
@@ -13104,6 +13319,7 @@ async function pickFreshItem(env, page, date, extraSeen = new Set(), extraMatche
     try {
       const youcomItems = await searchYoucom(env, page);
       if (youcomItems.length > 0) {
+        markCorroboration(youcomItems, [...candidates, ...fallbackCandidates, ...searchPool]);
         searchPool.push(...youcomItems);
         searchPicked = selectFrom(youcomItems);
         viaYoucom = !!searchPicked;
@@ -13112,7 +13328,7 @@ async function pickFreshItem(env, page, date, extraSeen = new Set(), extraMatche
     } catch { pickStats.search.push({ leg: "youcom", attempted: true, items: 0, picked: false, error: true }); /* the search leg never fails the slot */ }
   }
   for (const leg of ["keenable", "serper", "youcom"]) if (!pickStats.search.some((x) => x.leg === leg)) pickStats.search.push({ leg, attempted: false, items: 0, picked: false });
-  if (searchPicked) return { picked: searchPicked, seen, feedsChecked: feeds.length, viaSearch: true, viaSerper, viaYoucom, pickStats, allCandidates: dedupCandidatePool([...candidates, ...fallbackCandidates, ...searchPool]) };
+  if (searchPicked) { pickStats.tier_used = "search"; return { picked: searchPicked, seen, feedsChecked: feeds.length, viaSearch: true, viaSerper, viaYoucom, pickStats, allCandidates: dedupCandidatePool([...candidates, ...fallbackCandidates, ...searchPool]) }; }
   // W4-F5: no pick, and at least one match-keyed candidate was
   // refused only because the registry is unreadable — hold the slot
   // with the registry reason (the T+90 sweep retries next tick). A
@@ -13121,6 +13337,43 @@ async function pickFreshItem(env, page, date, extraSeen = new Set(), extraMatche
   if (registryBlocked > 0) {
     log("registry:hold", { page, date, site: "pick", reason: reg.meta.reason, key: postedMatchesKey(page), entries: "unknown", blocked: registryBlocked, lkg: reg.meta.lkg || false });
     return { picked: null, reason: "match_registry_" + reg.state, seen, feedsChecked: feeds.length, pickStats };
+  }
+  // Fresh digest backfill (Momo 18:08 CET correction: news must be
+  // NEW — T1/T2 older publishing and evergreen CANCELLED; fresh
+  // only, T0 max 6h). >=3 minor FRESH (<=6h) unpublished items ->
+  // one labelled roundup. Never old, never seen/banned recycled.
+  if (isTech && registryBlocked === 0) {
+    const pool = dedupCandidatePool([...candidates, ...fallbackCandidates, ...searchPool]);
+    const minor = pool.filter((it) => {
+      const ageMin = (nowMs - Date.parse(it.pubDate || "")) / 60000;
+      const hash = fnv1a((it.guid || it.link || it.title).trim());
+      return Number.isFinite(ageMin) && ageMin >= 0 && ageMin <= TECH_SLOT_MAX_AGE_MIN && !seen.has(hash) && !extraSeen.has(hash)
+        && !containsBanned(it.title + " " + it.description) && (it.title || "").split("..").length <= 2;
+    }).sort((a, b) => Date.parse(b.pubDate) - Date.parse(a.pubDate)).slice(0, 3);
+    if (minor.length >= 3 && await reserveTier(env, page, date, "digest", 2, 90)) {
+      const digestItem = {
+        title: "ملخص تقني: " + minor.map((m) => m.title).join("؛ "),
+        description: minor.map((m) => m.title + ". " + (m.description || "")).join(" "),
+        link: minor[0].link, guid: "digest:" + date + ":" + minor.map((m) => fnv1a((m.guid || m.title).trim())).join("-"),
+        pubDate: minor[0].pubDate, sourceName: "ملخص", digest: true,
+      };
+      digestItem.hash = fnv1a(digestItem.guid);
+      if (!seen.has(digestItem.hash)) {
+        pickStats.tier_used = "digest";
+        return { picked: digestItem, seen, feedsChecked: feeds.length, pickStats, allCandidates: pool };
+      }
+    }
+  }
+  // T1/T2 shadow-log (ROOT2 rollout step 2): would an older tier
+  // have picked? Logged in pickStats only — NEVER publishes. T1:
+  // 6-18h, >=35 or >=30+corroborated, class whitelist/blacklist.
+  // T2: 18-48h, >=40+corroborated, explainer penalty scoped off.
+  if (isTech) {
+    const shadowPool = dedupCandidatePool([...candidates, ...fallbackCandidates, ...searchPool]);
+    pickStats.near_miss.would_pick_t1 = !!selectFrom(shadowPool, { shadow: true, minAgeMin: TECH_SLOT_MAX_AGE_MIN, maxAgeMin: 1080,
+      minScore: (it) => (it.corroborated ? 30 : 35) });
+    pickStats.near_miss.would_pick_t2 = !!selectFrom(shadowPool, { shadow: true, explainerOff: true, minAgeMin: 1080, maxAgeMin: 2880,
+      minScore: (it) => (it.corroborated ? 40 : 101) });
   }
   return { picked: null, reason: "no fresh news item", seen, feedsChecked: feeds.length, pickStats };
 }
@@ -13152,13 +13405,13 @@ async function hcPingHaya(env, ok, detail) {
 // Missing/unparseable pubDate fails (unverifiable). Pure function —
 // the caller logs slot_publish_stale and returns WITHOUT writing a
 // KV claim, so the T+90 sweep retries with a fresh pick.
-function checkPublishFreshness(picked, isBreaking, nowMs, newerItems = []) {
+function checkPublishFreshness(picked, isBreaking, nowMs, newerItems = [], opts = {}) {
   const pub = Date.parse(picked?.pubDate || "");
   if (Number.isNaN(pub)) return { ok: false, reason: "publish-stale", bad: ["publish-stale:undated"] };
   const now = nowMs === undefined ? Date.now() : nowMs;
   const ageMin = (now - pub) / 60000;
   // w49-F02 (1 Dec 2026): single source of truth — was literals 30/240.
-  const limitMin = isBreaking ? BREAKING_MAX_AGE_MIN : SLOT_MAX_AGE_MIN;
+  const limitMin = isBreaking ? BREAKING_MAX_AGE_MIN : (opts.tech ? TECH_SLOT_MAX_AGE_MIN : SLOT_MAX_AGE_MIN);
   if (ageMin < 0 || ageMin > limitMin) return { ok: false, reason: "publish-stale", bad: ["publish-stale:" + Math.round(ageMin) + "min>limit" + limitMin], ageMin };
   // 2026-11-27 (audit E6): a legal-age pick can still be stale when a
   // newer update on the same story is in the candidate pool — prefer
@@ -13168,6 +13421,18 @@ function checkPublishFreshness(picked, isBreaking, nowMs, newerItems = []) {
   return { ok: true, ageMin };
 }
 
+// KV dry-run overwrite guard (11 Dec 2026 ROOT2): a dry-run-done
+// write must never destroy a slot record carrying evidence
+// (empty pick_stats / done / failed) — slot1/slot3 empty stats were
+// overwritten by CircleCI dry-run writes. Returns true if written.
+async function writeDryRunRecord(env, recordKey, record) {
+  try {
+    const existing = await env.KAHWA_STATE.get(recordKey, "json").catch(() => null);
+    if (existing && ["empty", "done", "failed"].includes(existing.status)) return false;
+    await env.KAHWA_STATE.put(recordKey, JSON.stringify(record), { expirationTtl: KV_TTL_SLOT_S });
+    return true;
+  } catch { return false; }
+}
 async function postPickedItem(env, page, date, picked, seen, recordKey, base, attempt, opts = {}) {
   const now = Date.now();
   // U3-FIX (2026-12-07): SlotClaimDO mode flag (KV, kahwa:slotdo:worker).
@@ -13219,7 +13484,7 @@ async function postPickedItem(env, page, date, picked, seen, recordKey, base, at
   // teaser had zero facts and the model invented generic filler. A
   // missed slot is better than a bad post; the T+90 sweep retries the
   // next slot. Breaking is exempt (urgency outweighs it).
-  if (!opts.breakingRewrite && !hasConcreteFact(picked)) {
+  if (!opts.breakingRewrite && !picked.digest && !hasConcreteFact(picked, { tech: category === "tech", en: !!picked.enRescue })) {
     log("slot_failed", { ...base, reason: "no concrete fact in source, skipped" });
     return { ok: false, reason: "no concrete fact" };
   }
@@ -13253,7 +13518,12 @@ async function postPickedItem(env, page, date, picked, seen, recordKey, base, at
     matchKey = lad.matchKey || null;
   } else {
     const slotPacer = opts.geminiPacer || newGeminiPacer();
-    llmText = await callLLM(env, picked, opts.breakingRewrite ? opts : { ...opts, systemPrompt: category === "tech" ? LLM_SLOT_PROMPT_HAYA : LLM_SLOT_PROMPT, arabicOnly: true, returnBest: true, geminiPacer: slotPacer, acceptText: (t) => diagnoseSlotLlm(t, { strictFiller: category === "sports" }) });
+    const hayaSuffix = picked.digest
+      ? " هذا ملخص لعدة أخبار قصيرة: ابدأ العنوان بكلمة «ملخص» واذكر كل خبر في جملة مستقلة دون اختراع تفاصيل."
+      : picked.enRescue
+        ? " المصدر إنجليزي: اكتب بالعربية بأسلوبك الخاص لا ترجمة حرفية، وحافظ على التحفظ إن وجد (reportedly = وفق تقارير، leak = تسريب)."
+        : "";
+    llmText = await callLLM(env, picked, opts.breakingRewrite ? opts : { ...opts, systemPrompt: (category === "tech" ? LLM_SLOT_PROMPT_HAYA + hayaSuffix : LLM_SLOT_PROMPT), arabicOnly: true, returnBest: true, geminiPacer: slotPacer, acceptText: (t) => { const d = diagnoseSlotLlm(t, { strictFiller: category === "sports" }); return d.ok && framingOkForTier(t, picked) ? d : { ...d, ok: false, reason: d.ok ? "framing" : d.reason }; } });
     // BREAKING + ORIGINALITY (owner 19 Nov, FATEFUL — Facebook "Limited
     // Originality of Content"): a breaking post is LLM-only and must be
     // a real rewrite. No draft, or a draft too close to the source, means
@@ -13346,7 +13616,7 @@ async function postPickedItem(env, page, date, picked, seen, recordKey, base, at
         // Fact/writer-meaning gates below still run unchanged.
         const rep = await repairSlotLlm(env, picked, llmText, Date.now() + SLOT_LADDER_DEADLINE_MS, slotPacer).catch(() => null);
         if (rep?.text) {
-          const rd = diagnoseSlotLlm(rep.text, { strictFiller: category === "sports" });
+          const rd0 = diagnoseSlotLlm(rep.text, { strictFiller: category === "sports" }); const rd = rd0.ok && framingOkForTier(rep.text, picked) ? rd0 : { ...rd0, ok: false, reason: rd0.ok ? "framing" : rd0.reason };
           log("llm_repair_gate", { leg: rep.leg, ok: rd.ok, reason: rd.ok ? null : rd.reason });
           if (rd.ok) { llmText = rep.text; parsed = { headline: rd.headline, body: rd.body }; }
         }
@@ -13488,14 +13758,14 @@ async function postPickedItem(env, page, date, picked, seen, recordKey, base, at
     // nothing was posted, so the real run must still be able to
     // pick this story.
     const dryRunRecord = { page, status: "dry-run-done", leg: "worker", attempts: attempt, story_hash: picked.hash, updated_utc: now };
-    if (!isBurstRecord) await env.KAHWA_STATE.put(recordKey, JSON.stringify(dryRunRecord), { expirationTtl: KV_TTL_SLOT_S }).catch(() => {});
+    if (!isBurstRecord) await writeDryRunRecord(env, recordKey, dryRunRecord);
     // U3 C5 (shadow mode, Haya only): exercise the DO path without
     // publishing — claim -> renew -> release — then restore the
     // dry-run-done record (the DO write-throughs overwrite it).
     // Failures are swallowed (log-only, never blocking).
     if (slotDoMode === "shadow" && page === "haya" && !isBurstRecord && recordKey.startsWith("slot:")) {
       await slotDoDryRunExercise(env, recordKey, page, base).catch(() => {});
-      await env.KAHWA_STATE.put(recordKey, JSON.stringify(dryRunRecord), { expirationTtl: KV_TTL_SLOT_S }).catch(() => {});
+      await writeDryRunRecord(env, recordKey, dryRunRecord);
     }
     log("dry_run_post", { ...base, pageIdVar: meta.pageIdVar, corroborated: picked.corroborated, llm: !!llmText, message });
     // Dry-run photo probe (Voholabs leg proof): a dry-run slot that picks
@@ -13526,9 +13796,9 @@ async function postPickedItem(env, page, date, picked, seen, recordKey, base, at
   // both slot and breaking paths (opts.breakingRewrite selects the
   // limit). On fail: no KV claim is written, so the T+90 sweep
   // retries the slot with a fresh pick instead of publishing stale.
-  const pf = checkPublishFreshness(picked, !!opts.breakingRewrite, Date.now(), newerItems || []);
+  const pf = checkPublishFreshness(picked, !!opts.breakingRewrite, Date.now(), newerItems || [], { tech: category === "tech" });
   if (!pf.ok) {
-    log("slot_publish_stale", { ...base, ageMin: pf.ageMin === undefined ? null : Math.round(pf.ageMin * 10) / 10, limitMin: opts.breakingRewrite ? BREAKING_MAX_AGE_MIN : SLOT_MAX_AGE_MIN });
+    log("slot_publish_stale", { ...base, ageMin: pf.ageMin === undefined ? null : Math.round(pf.ageMin * 10) / 10, limitMin: opts.breakingRewrite ? BREAKING_MAX_AGE_MIN : (category === "tech" ? TECH_SLOT_MAX_AGE_MIN : SLOT_MAX_AGE_MIN) });
     return { ok: false, reason: "publish-stale" };
   }
 
@@ -21830,7 +22100,7 @@ export default {
 // statement placed BEFORE the existing export list (still the
 // end-of-file export section) — the existing list is untouched, and
 // the two-post fix's change to that list's line stays a clean merge.
-export { reorderFreshestTop, checkPublishFreshness, breakingAgeMin, parseRssItems };
+export { reorderFreshestTop, checkPublishFreshness, breakingAgeMin, parseRssItems, writeDryRunRecord, markCorroboration };
 // F-WAVE F-7 (27 Nov 2026): test-only export for the breaking-picker
 // regression test (test-fwave-f7-f18-2026-11-27.mjs). No runtime behaviour.
 export { pickBreakingItem };

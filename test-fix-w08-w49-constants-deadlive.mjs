@@ -25,7 +25,7 @@ check("F02 normal 239 min still publishes", checkPublishFreshness(pick(239), fal
 check("F02 normal 241 min still publish-stale", checkPublishFreshness(pick(241), false, now, []).ok === false);
 check("F02 literal limit line is gone", !src.includes("const limitMin = isBreaking ? 30 : 240;"));
 check("F02 literal log line is gone", !src.includes("opts.breakingRewrite ? 30 : 240"));
-check("F02 named constants are used", src.includes("const limitMin = isBreaking ? BREAKING_MAX_AGE_MIN : SLOT_MAX_AGE_MIN;"));
+check("F02 named constants are used", src.includes("const limitMin = isBreaking ? BREAKING_MAX_AGE_MIN : (opts.tech ? TECH_SLOT_MAX_AGE_MIN : SLOT_MAX_AGE_MIN);"));
 
 // ---------- w49-F04: dead `live` gone, the shadow untouched ----------
 // postPickedItem's dead declaration sat between the meta line and the

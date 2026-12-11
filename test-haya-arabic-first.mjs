@@ -49,7 +49,7 @@ check("Haya prompt fact line does NOT say player/team",
 
 // ---- (2) Wiring: Haya (tech) slots get the Haya prompt --------------------
 check("postPickedItem picks the Haya prompt for category tech",
-  SRC.includes('systemPrompt: category === "tech" ? LLM_SLOT_PROMPT_HAYA : LLM_SLOT_PROMPT'));
+  SRC.includes('systemPrompt: (category === "tech" ? LLM_SLOT_PROMPT_HAYA + hayaSuffix : LLM_SLOT_PROMPT)'));
 check("breaking path untouched (no Haya prompt in the breaking branch)",
   !SRC.includes("breakingRewrite ? opts : { ...opts, systemPrompt: LLM_SLOT_PROMPT_HAYA"));
 
