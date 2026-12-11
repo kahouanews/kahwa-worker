@@ -64,13 +64,13 @@ globalThis.fetch = async (url) => {
   const env = { KAHWA_STATE: makeKV(), TEXT_ONLY: "true" };
   const r = await pickFreshItem(env, "haya", "2026-12-11");
   check("d deep-pool fallback item picked (position 8)", !!r.picked, JSON.stringify(r.pickStats));
-  check("d pick_stats lists 4 tech feeds", r.pickStats.feeds.length === 4, JSON.stringify(r.pickStats.feeds));
+  check("d pick_stats lists 6 tech feeds (supply core)", r.pickStats.feeds.length === 6, JSON.stringify(r.pickStats.feeds));
   check("d GN pool parsed deeper than 5", (r.pickStats.feeds[1]?.items || 0) > 5, JSON.stringify(r.pickStats.feeds));
   check("d fallback-vs-fallback corroboration", r.picked?.corroborated === true, JSON.stringify(r.picked));
 }
 
 // (f) widening-2: Arab Hardware feed1, AIT last, scorer vocab, keenable20
-check("f arabhardware before aitnews", src.indexOf("arabhardware.net") < src.indexOf("aitnews.com"));
+check("f arabhardware before arageek, AIT gone (supply core)", src.indexOf("arabhardware.net") < src.indexOf("arageek.com") && !src.includes("aitnews.com/feed"));
 check("f keenable max_results 20 + rotation", src.includes("max_results: 20") && src.includes("KEENABLE_TECH_ROTATION"));
 check("f تكشف scores", s("جوجل تكشف عن نموذج جديد") >= 20, String(s("جوجل تكشف عن نموذج جديد")));
 check("f تحذر scores", s("مايكروسوفت تحذر من ثغرة خطيرة") >= 20, String(s("مايكروسوفت تحذر من ثغرة خطيرة")));

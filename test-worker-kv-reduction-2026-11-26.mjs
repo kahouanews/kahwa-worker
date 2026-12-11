@@ -143,7 +143,7 @@ installStub();
   // the idempotency records by burst-slot name, with the total as a
   // floor (>=) so the next legitimate +1 record does not re-break
   // the test the way the backstop and idempotency puts did.
-  const nonIdem = keys.filter((k) => !k.startsWith("pubidem:"));
+  const nonIdem = keys.filter((k) => !k.startsWith("pubidem:") && k !== "haya:bank"); // +1 bank put/pick (supply core, change-detected)
   const idem = keys.filter((k) => k.startsWith("pubidem:"));
   const idem1 = keys.find((k) => k.startsWith("pubidem:haya:burst:haya:2026-11-26:1:"));
   const idem2 = keys.find((k) => k.startsWith("pubidem:haya:burst:haya:2026-11-26:2:"));
@@ -198,8 +198,8 @@ installStub();
   const r = await runSlot(env, "haya", 9, "cron", "2026-11-26");
   check("b empty slot: returns no fresh clean item", r.ok === false && r.reason === "no fresh clean item", JSON.stringify(r));
   const utcToday = new Date().toISOString().slice(0, 10);
-  check("b empty slot: youcom-day claim + streak + empty record (3 puts)",
-    JSON.stringify(putKeys(env.KAHWA_STATE)) === JSON.stringify(["kahwa:youcom-day:" + utcToday, "slot_empty_streak:haya", "slot:haya:2026-11-26:9"]),
+  check("b empty slot: bank + youcom-day claim + streak + empty record (4 puts)",
+    JSON.stringify(putKeys(env.KAHWA_STATE)) === JSON.stringify(["haya:bank", "kahwa:youcom-day:" + utcToday, "slot_empty_streak:haya", "slot:haya:2026-11-26:9"]),
     JSON.stringify(putKeys(env.KAHWA_STATE)));
   const rec = JSON.parse(env.KAHWA_STATE.store.get("slot:haya:2026-11-26:9") || "null");
   check("b empty slot: record status empty with pick stats",
@@ -227,7 +227,7 @@ installStub();
   // 7 non-idempotency. Same pattern as P7-14c (Q-071 G1 PR #403).
   // Spine pinned exactly, idempotency record by slot name, total as
   // a floor (>=) — same pattern as section (a).
-  const nonIdemC = keys.filter((k) => !k.startsWith("pubidem:"));
+  const nonIdemC = keys.filter((k) => !k.startsWith("pubidem:") && k !== "haya:bank");
   const idemC = keys.find((k) => k.startsWith("pubidem:haya:slot:haya:2026-11-26:9:"));
   check("c slot success: 7 non-idempotency puts (claim + intent W-1 + backstop + intent W-2 + story-record + seen + done)",
     keys.length >= 7 && nonIdemC.length === 7 && nonIdemC[0] === "slot:haya:2026-11-26:9" && nonIdemC[1] === "kahwa:intent:haya:2026-11-26:9" && nonIdemC[2].startsWith("backstop:haya:2026-11-26:") && nonIdemC[3] === "kahwa:intent:haya:2026-11-26:9" && nonIdemC[4] === "story:events:haya:2026-11-26" && nonIdemC[5] === "kahwa:seen:2026-11-26" && nonIdemC[6] === "slot:haya:2026-11-26:9",
@@ -321,7 +321,7 @@ installStub();
   // with no successful leg in the slot record permits one re-run.
   // Those two are the only other puts here.
   check("e failed slot: only other puts are the pre-existing sched-breaker save + the Q-062 intended record",
-    keys.length === 4 && keys.includes("kahwa:sched-breakers") && keys.includes("kahwa:intent:haya:2026-11-26:9"), JSON.stringify(keys));
+    keys.length === 5 && keys.includes("haya:bank") && keys.includes("kahwa:sched-breakers") && keys.includes("kahwa:intent:haya:2026-11-26:9"), JSON.stringify(keys));
 }
 // ---------- (f) w75-F01: failed lane-counter put is logged, post still ships ----------
 {
