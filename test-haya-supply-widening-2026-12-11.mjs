@@ -3,7 +3,7 @@
 // had no freshness operator, pools truncated to 5/feed before gates,
 // corroboration never matched fallback-vs-fallback, and the tech
 // scorer missed feminine/past launch verbs (تطرح scored 10 live).
-// Fix: GN when:12h + wider terms, third feed (عالم التقنية), tech
+// Fix: GN when:6h + wider terms, third feed (عالم التقنية), tech
 // pool 20/feed, fallback corroboration, verb-form completion,
 // search rescue legs 10/call, /slot-state exposes pick_stats.
 // No gate/threshold/publishing change. Run: node <this file>
@@ -15,7 +15,7 @@ const check = (name, cond, extra = "") => { console.log((cond ? "PASS" : "FAIL")
 const src = readFileSync(new URL("./worker.js", import.meta.url), "utf8");
 
 // (a) feed config: GN freshness + third feed
-check("a GN tech query carries when:12h", /news\.google\.com\/rss\/search\?q=when%3A12h/.test(src));
+check("a GN tech query carries when:6h", /news\.google\.com\/rss\/search\?q=when%3A6h/.test(src));
 check("a third tech feed عالم التقنية present", src.includes("https://www.tech-wd.com/wd/feed/"));
 
 // (b) scorer verb forms: feminine/past launch = same signal as masculine
@@ -54,6 +54,7 @@ const STORY = { id: "s1", t: "جوجل تطلق نموذج ذكاء اصطناع
 const filler = (i) => ({ id: "f" + i, t: `خبر من الإمارات رقم ${i} عن التقنية`, d: "تفاصيل الخبر التقني الجديد اليوم." });
 globalThis.fetch = async (url) => {
   const u = String(url);
+  if (u.includes("arabhardware.net")) return new Response(rss([STORY], 30 * 60), { status: 200 });
   if (u.includes("aitnews.com")) return new Response(rss([STORY], 30 * 60), { status: 200 });
   if (u.includes("news.google.com")) return new Response(rss([...Array.from({ length: 7 }, (_, i) => filler(i)), STORY], 20), { status: 200 });
   if (u.includes("tech-wd.com")) return new Response(rss([{ ...STORY, id: "s2" }], 25), { status: 200 });
@@ -63,10 +64,16 @@ globalThis.fetch = async (url) => {
   const env = { KAHWA_STATE: makeKV(), TEXT_ONLY: "true" };
   const r = await pickFreshItem(env, "haya", "2026-12-11");
   check("d deep-pool fallback item picked (position 8)", !!r.picked, JSON.stringify(r.pickStats));
-  check("d pick_stats lists 3 tech feeds", r.pickStats.feeds.length === 3, JSON.stringify(r.pickStats.feeds));
+  check("d pick_stats lists 4 tech feeds", r.pickStats.feeds.length === 4, JSON.stringify(r.pickStats.feeds));
   check("d GN pool parsed deeper than 5", (r.pickStats.feeds[1]?.items || 0) > 5, JSON.stringify(r.pickStats.feeds));
   check("d fallback-vs-fallback corroboration", r.picked?.corroborated === true, JSON.stringify(r.picked));
 }
+
+// (f) widening-2: Arab Hardware feed1, AIT last, scorer vocab, keenable20
+check("f arabhardware before aitnews", src.indexOf("arabhardware.net") < src.indexOf("aitnews.com"));
+check("f keenable max_results 20 + rotation", src.includes("max_results: 20") && src.includes("KEENABLE_TECH_ROTATION"));
+check("f تكشف scores", s("جوجل تكشف عن نموذج جديد") >= 20, String(s("جوجل تكشف عن نموذج جديد")));
+check("f تحذر scores", s("مايكروسوفت تحذر من ثغرة خطيرة") >= 20, String(s("مايكروسوفت تحذر من ثغرة خطيرة")));
 
 // (e) /slot-state exposes pick fields (source pin; handler is not exported)
 check("e slot-state returns pick_reason/pick_stats/empty_streak",
