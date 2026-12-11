@@ -919,97 +919,121 @@ async function ttsCap(env, body, stub) { // Q-048: one TTS-cap DO call; pass a s
   return (await s.fetch("https://x/", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) })).json();
 }
 
-// Q-048: DO-lease for the /gemini TTS daily cap. One instance per Algiers day
-// (idFromName("tts:" + today())); one JSON blob under key "cap" holds the whole
-// day's state, so the per-model count and the per-day total can never diverge.
-// Claim debits immediately and holds a 60 s lease; confirm keeps the debit,
-// release (or lease expiry) returns the slot. Single-threaded DO fetch = atomic.
+// Q-048 v2 (11 Dec 2026): DO-lease for the /gemini TTS daily cap. One instance per
+// Algiers day (idFromName("tts:" + today())); one JSON blob under key "cap" holds the
+// whole day's state. Confirmed and pending are SEPARATE: claim adds a pending lease
+// only (60 s), confirm moves it to confirmed, release drops it, expiry prunes it to an
+// "expired" tombstone kept to day end. Admission: confirmed[m] + livePending(m) >= cap.
+// A confirm on a tombstone still re-debits confirmed (truth over cap: the voice call
+// really succeeded); a release on a tombstone just deletes it. Reads expose confirmed
+// (monotonic within the day) apart from pending, so tts_today never goes backwards.
+// The KV mirror/seed/fallback sunset with v2 (the 7-day cutover is discharged early):
+// the DO is the only store. A v1 blob migrates on first load, mid-day safe.
 export class TtsCapDO {
-  constructor(state, env) { this.st = state.storage; this.env = kvSafe(env); this.writes = 0; }
+  constructor(state, env) { this.st = state.storage; this.state = state; this.env = kvSafe(env); this.writes = 0; }
   async _put(blob) { await this.st.put("cap", blob); this.writes++; } // "cap" is the only storage key this class defines
-  async _load() { return (await this.st.get("cap")) || { day: today(), perModel: {}, total: 0, pending: {}, seeded: false, seeded_from_kv: false }; }
-  _prune(blob, now) { // expired pending leases return their slot: drop the entry AND undo the claim-time debit
+  _fresh() { return { v: 2, day: today(), confirmed: {}, totalConfirmed: 0, pending: {}, expired: {}, seeded: true, latency: { n: 0, sumMs: 0, maxMs: 0, buckets: [0, 0, 0, 0, 0] } }; }
+  _migrate(b) { // v1 {perModel (incl. pending debits), total, pending:{id:{m,exp}}} -> v2.
+    // confirmed[m] = perModel[m] minus that model's pending leases, so admission
+    // (confirmed + livePending) is unchanged and totalConfirmed = total - pending count.
+    const blob = this._fresh(); blob.day = b.day || today(); blob.seeded = !!b.seeded;
+    const pendByModel = {};
+    for (const [id, p] of Object.entries(b.pending || {})) {
+      blob.pending[id] = { m: p.m, at: (p.exp || 0) - 60000, exp: p.exp };
+      pendByModel[p.m] = (pendByModel[p.m] || 0) + 1;
+    }
+    for (const [m, n] of Object.entries(b.perModel || {})) blob.confirmed[m] = Math.max(0, (+n || 0) - (pendByModel[m] || 0));
+    blob.totalConfirmed = Object.values(blob.confirmed).reduce((a, n) => a + n, 0);
+    return blob;
+  }
+  async _load() { // returns {blob, migrated}; caller persists when migrated or mutated
+    const b = await this.st.get("cap");
+    if (!b) return { blob: this._fresh(), migrated: false };
+    if (b.v !== 2) return { blob: this._migrate(b), migrated: true };
+    if (!b.latency) b.latency = { n: 0, sumMs: 0, maxMs: 0, buckets: [0, 0, 0, 0, 0] };
+    if (!b.expired) b.expired = {};
+    return { blob: b, migrated: false };
+  }
+  _prune(blob, now) { // expired pending leases become tombstones (kept to day end); no count moves
     let changed = false;
     for (const [id, p] of Object.entries(blob.pending)) {
-      if (p.exp <= now) { delete blob.pending[id]; blob.perModel[p.m] = Math.max(0, (blob.perModel[p.m] || 0) - 1); blob.total = Math.max(0, blob.total - 1); changed = true; }
+      if (p.exp <= now) { delete blob.pending[id]; blob.expired[id] = { m: p.m, at: p.at }; changed = true; }
     }
     return changed;
   }
-  async _seed(blob) { // first claim/read of a fresh day-object: best-effort one-time seed from the KV mirror; never fails the op
-    if (blob.seeded) return false;
-    blob.seeded = true;
-    try {
-      const day = blob.day, kv = this.env.KV;
-      let found = false;
-      const list = await kv.list({ prefix: "tts:" + day + ":" });
-      for (const k of (list.keys || [])) {
-        const model = String(k.name || "").slice(("tts:" + day + ":").length);
-        if (!model) continue;
-        const v = await kv.get(k.name);
-        if (v !== null && v !== undefined) { blob.perModel[model] = +v || 0; found = true; }
-      }
-      blob.seeded_from_kv = found;
-    } catch { blob.seeded_from_kv = false; }
-    // Q-048 CORR (research §3.7): the seeded total is the SUM of the seeded per-model
-    // counts by construction — never the KV "tts:<day>" total key, which the old two-put
-    // RMW could leave divergent from the sum. That key is read only as a divergence
-    // diagnostic (a failed read is ignored; the seed is best-effort). Set AFTER the
-    // try/catch so a mid-seed KV failure cannot leave a divergent blob either.
-    blob.total = Object.values(blob.perModel).reduce((a, b) => a + b, 0);
-    try {
-      const kvTotal = await this.env.KV.get("tts:" + blob.day);
-      if (kvTotal !== null && kvTotal !== undefined && (+kvTotal || 0) !== blob.total) console.log("tts seed: kv total diverges from per-model sum", blob.day, kvTotal, blob.total);
-    } catch {}
-    return true;
+  _pend(blob, m) { let n = 0; for (const p of Object.values(blob.pending)) if (!m || p.m === m) n++; return n; }
+  _latency(blob, ms) { // confirm latency stats for Q48-5: buckets <5s,<15s,<30s,<45s,>=45s
+    const L = blob.latency, d = Math.max(0, ms);
+    L.n++; L.sumMs += d; if (d > L.maxMs) L.maxMs = d;
+    L.buckets[d < 5000 ? 0 : d < 15000 ? 1 : d < 30000 ? 2 : d < 45000 ? 3 : 4]++;
   }
   async _arm(blob) { // alarm at the earliest pending expiry; a failed setAlarm only loses the sweep — every op prunes lazily too
     try { await this.st.setAlarm(Math.min(...Object.values(blob.pending).map((p) => p.exp))); } catch {}
   }
+  _counts(blob, m) { const c = blob.confirmed[m] || 0, p = this._pend(blob, m); return { confirmed: c, pending: p, used: c + p, totalConfirmed: blob.totalConfirmed, totalPending: this._pend(blob), total: blob.totalConfirmed + this._pend(blob) }; }
   async fetch(req) {
-    const b = await req.json().catch(() => ({})), now = Date.now();
-    if (b.op === "wc") return Response.json({ writes: this.writes });
+    const b = await req.json().catch(() => ({}));
+    const run = () => this._op(b);
+    // Serialise load->mutate->put per op; a real DO provides blockConcurrencyWhile,
+    // test doubles may not (fall back to direct execution there).
+    return this.state && this.state.blockConcurrencyWhile ? this.state.blockConcurrencyWhile(run) : run();
+  }
+  async _op(b) {
+    const now = Date.now();
+    if (b.op === "wc") { const { blob, migrated } = await this._load(); if (migrated) await this._put(blob); return Response.json({ writes: this.writes, latency: blob.latency }); }
     if (b.op === "claim") {
       if (!b.m || typeof b.m !== "string") return Response.json({ err: "m" }, { status: 400 });
-      const blob = await this._load(), seeded = await this._seed(blob), pruned = this._prune(blob, now);
-      // NOTE (Q-048): perModel already includes live pending claims — the claim debits
-      // at claim time and confirm only drops the pending entry ("the count was already
-      // debited at claim"), so the cap check is perModel[m] >= cap. Adding livePending(m)
-      // here would double-count pending claims and 429 a call while a slot is free.
-      if ((blob.perModel[b.m] || 0) >= (+b.cap || 0)) { if (seeded || pruned) await this._put(blob); return Response.json({ err: "tts cap reached" }, { status: 429 }); }
-      const claimId = crypto.randomUUID();
-      blob.perModel[b.m] = (blob.perModel[b.m] || 0) + 1; blob.total += 1;
-      blob.pending[claimId] = { m: b.m, exp: now + 60000 }; // lease TTL 60,000 ms always; ttl_ms is accepted but ignored
+      const { blob, migrated } = await this._load(), pruned = this._prune(blob, now);
+      const wantId = typeof b.claimId === "string" && /^[0-9a-f]{64}$/.test(b.claimId) ? b.claimId : null;
+      if (wantId && (blob.pending[wantId] || blob.expired[wantId])) { // idempotent retry: existing claim, no re-debit
+        if (migrated || pruned) await this._put(blob);
+        return Response.json({ ok: true, claimId: wantId, dup: true, ...this._counts(blob, b.m) });
+      }
+      if ((blob.confirmed[b.m] || 0) + this._pend(blob, b.m) >= (+b.cap || 0)) { if (migrated || pruned) await this._put(blob); return Response.json({ err: "tts cap reached" }, { status: 429 }); }
+      const claimId = wantId || crypto.randomUUID();
+      blob.pending[claimId] = { m: b.m, at: now, exp: now + 60000 }; // lease TTL 60,000 ms always; ttl_ms is accepted but ignored
       await this._put(blob); await this._arm(blob);
-      return Response.json({ ok: true, claimId, used: blob.perModel[b.m], total: blob.total });
+      return Response.json({ ok: true, claimId, ...this._counts(blob, b.m) });
     }
     if (b.op === "confirm") {
-      const blob = await this._load(), pruned = this._prune(blob, now), p = blob.pending[b.claimId];
-      if (!p) { if (pruned) await this._put(blob); return Response.json({ ok: true, noop: true }); }
-      delete blob.pending[b.claimId];
+      const { blob, migrated } = await this._load(), pruned = this._prune(blob, now);
+      const p = blob.pending[b.claimId], t = blob.expired[b.claimId];
+      if (!p && !t) { if (migrated || pruned) await this._put(blob); return Response.json({ ok: true, noop: true }); }
+      const m = (p || t).m;
+      if (p) delete blob.pending[b.claimId]; else delete blob.expired[b.claimId]; // tombstone confirm re-debits: truth over cap
+      blob.confirmed[m] = (blob.confirmed[m] || 0) + 1; blob.totalConfirmed += 1;
+      this._latency(blob, now - ((p || t).at || now));
       await this._put(blob);
-      return Response.json({ ok: true, used: blob.perModel[p.m] || 0, total: blob.total });
+      return Response.json({ ok: true, ...(t ? { late: true } : {}), ...this._counts(blob, m) });
     }
     if (b.op === "release") {
-      const blob = await this._load(), pruned = this._prune(blob, now), p = blob.pending[b.claimId];
-      if (!p) { if (pruned) await this._put(blob); return Response.json({ ok: true, noop: true }); }
-      delete blob.pending[b.claimId];
-      blob.perModel[p.m] = Math.max(0, (blob.perModel[p.m] || 0) - 1); blob.total = Math.max(0, blob.total - 1);
+      const { blob, migrated } = await this._load(), pruned = this._prune(blob, now);
+      const p = blob.pending[b.claimId], t = blob.expired[b.claimId];
+      if (!p && !t) { if (migrated || pruned) await this._put(blob); return Response.json({ ok: true, noop: true }); }
+      if (p) delete blob.pending[b.claimId]; else delete blob.expired[b.claimId];
       await this._put(blob);
       return Response.json({ ok: true });
     }
     if (b.op === "read") {
-      const blob = await this._load(), seeded = await this._seed(blob), pruned = this._prune(blob, now);
-      if (seeded || pruned) await this._put(blob);
-      return Response.json({ day: blob.day, used: b.m ? (blob.perModel[b.m] || 0) : blob.perModel, total: blob.total, pending: Object.keys(blob.pending).length, cap: typeof b.cap === "number" ? b.cap : null });
+      const { blob, migrated } = await this._load(), pruned = this._prune(blob, now);
+      if (migrated || pruned) await this._put(blob);
+      const totalPending = this._pend(blob);
+      const base = { day: blob.day, totalConfirmed: blob.totalConfirmed, totalPending, total: blob.totalConfirmed + totalPending, source: "do", latency: blob.latency, writes: this.writes, cap: typeof b.cap === "number" ? b.cap : null };
+      if (b.m) { const c = this._counts(blob, b.m); return Response.json({ ...base, confirmed: c.confirmed, pending: c.pending, used: c.used }); }
+      const used = {}; for (const m of new Set([...Object.keys(blob.confirmed), ...Object.values(blob.pending).map((p) => p.m)])) used[m] = (blob.confirmed[m] || 0) + this._pend(blob, m);
+      return Response.json({ ...base, confirmed: { ...blob.confirmed }, pending: totalPending, used });
     }
     return Response.json({ err: "op" }, { status: 400 });
   }
-  async alarm() { // prune expired pending; re-arm at the next expiry only while pending remain, else stop
-    const blob = await this._load(), pruned = this._prune(blob, Date.now());
-    if (pruned) await this._put(blob);
-    const exps = Object.values(blob.pending).map((p) => p.exp);
-    if (exps.length) { try { await this.st.setAlarm(Math.min(...exps)); } catch {} }
-    else { try { await this.st.deleteAlarm(); } catch {} }
+  async alarm() { // prune expired pending to tombstones; re-arm at the next expiry only while pending remain, else stop
+    const run = async () => {
+      const { blob, migrated } = await this._load(), pruned = this._prune(blob, Date.now());
+      if (migrated || pruned) await this._put(blob);
+      const exps = Object.values(blob.pending).map((p) => p.exp);
+      if (exps.length) { try { await this.st.setAlarm(Math.min(...exps)); } catch {} }
+      else { try { await this.st.deleteAlarm(); } catch {} }
+    };
+    return this.state && this.state.blockConcurrencyWhile ? this.state.blockConcurrencyWhile(run) : run();
   }
 }
 
@@ -1026,17 +1050,18 @@ export default {
       const d = u.searchParams.get("date") || today();
       const m = u.searchParams.get("m");
       const cv = await claimGet(env, "item:" + d);
-      let ttsToday, ttsModel; // Q-048: DO-first read, KV mirror fallback for the 7-day cutover (§4.3)
+      // Q-048 v2: tts_today/tts_model are CONFIRMED counts (monotonic within the day);
+      // pending leases ride separately. KV mirror sunset: a failed DO read answers
+      // null (honest unknown), never a stale mirror value.
+      let ttsToday = null, ttsModel = m ? null : undefined, ttsPending = null, ttsModelPending = m ? null : undefined;
       try {
         const tr = await ttsCap(env, { op: "read", ...(m ? { m } : {}) });
-        if (!tr || typeof tr.total !== "number") throw new Error("tts read failed");
-        ttsToday = tr.total; ttsModel = m ? (typeof tr.used === "number" ? tr.used : 0) : undefined;
-      } catch {
-        ttsToday = +(await env.KV.get("tts:" + today()) || 0);
-        ttsModel = m ? +(await env.KV.get(`tts:${today()}:${m}`) || 0) : undefined;
-      }
+        if (!tr || typeof tr.totalConfirmed !== "number") throw new Error("tts read failed");
+        ttsToday = tr.totalConfirmed; ttsPending = tr.totalPending;
+        if (m) { ttsModel = typeof tr.confirmed === "number" ? tr.confirmed : 0; ttsModelPending = typeof tr.pending === "number" ? tr.pending : 0; }
+      } catch {}
       return J({ date: d, posted: (await env.KV.get("posted:" + d)) || cv, claim: cv, story_claim: await claimGet(env, "story:" + d), skipped: await env.KV.get("skip:" + d), story: await env.KV.get("story:" + d),
-        tts_today: ttsToday, tts_model: ttsModel,
+        tts_today: ttsToday, tts_model: ttsModel, tts_pending: ttsPending, tts_model_pending: ttsModelPending,
         last: JSON.parse((await env.KV.get("last:" + d)) || "null") });
     }
 
@@ -1061,10 +1086,13 @@ export default {
       let claim = null, ttsStub = null, capDay = "";
       if (isTts) { // Q-048: DO-lease claim BEFORE the voice call (per-model daily cap; free tier = 10 req/day/model; 3 videos/day use 3)
         const cap = +(env.TTS_DAILY || 8); // default 8, not 9 — a raise is a separate owner decision
-        capDay = today(); // resolved once: the stub AND the KV mirror below use this day, so a midnight straddle stays exact (§5.1)
+        capDay = today(); // resolved once so a midnight straddle stays exact (§5.1)
         try {
           ttsStub = env.TTSCAP.get(env.TTSCAP.idFromName("tts:" + capDay));
-          claim = await ttsCap(env, { op: "claim", m, cap }, ttsStub);
+          const idem = req.headers.get("x-idempotency-key");
+          let claimId;
+          if (idem) { const h = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(capDay + idem)); claimId = [...new Uint8Array(h)].map((x) => x.toString(16).padStart(2, "0")).join(""); }
+          claim = await ttsCap(env, { op: "claim", m, cap, ...(claimId ? { claimId } : {}) }, ttsStub);
         } catch { return new Response('{"err":"tts counter unavailable (fail-closed) for ' + m + '"}', { status: 429 }); }
         if (!claim.ok) return new Response('{"err":"tts daily cap reached in gateway for ' + m + '"}', { status: 429 }); // Q-048 CORR (research §3.11): the OLD L575 message, restored — the DO's internal err stays "tts cap reached"
       }
@@ -1072,22 +1100,15 @@ export default {
       try {
         r = await env.VOICE.fetch(`https://voice/raw?t=${env.VOICE_TOKEN}&m=${m}`, {
           method: "POST", headers: { "content-type": "application/json", "user-agent": "curl/8" }, body: await req.text(),
+          signal: AbortSignal.timeout(50000), // Q-048 v2: bound the voice call inside the 60 s lease
         });
       } catch (e) {
         if (isTts) { try { await ttsCap(env, { op: "release", claimId: claim.claimId }, ttsStub); } catch (e2) { console.log("tts release failed", String(e2).slice(0, 160)); } }
         throw e;
       }
-      if (isTts) { // Q-048: confirm on 2xx, release on non-2xx (F04 behaviour, now atomic via the DO lease — the KV race at the cap boundary is closed)
+      if (isTts) { // Q-048 v2: confirm on 2xx (a tombstone confirm still re-debits), release on non-2xx; KV mirror sunset — the DO is the only store
         if (r.ok) {
-          let cf; try { cf = await ttsCap(env, { op: "confirm", claimId: claim.claimId }, ttsStub); } catch (e) { console.log("tts confirm failed", String(e).slice(0, 160)); } // swallowed: the lease expires in <=60 s
-          // Q-048 CORR (research §3.6): KV mirror (§6, 7-day cutover, write-only) FROM the
-          // confirm's returned counts — no RMW read, so a failed KV read can never reset a
-          // key to 1 and concurrent confirms cannot lose an increment. Skipped when confirm
-          // returned noop or threw. The DO is authoritative; the mirror is best-effort.
-          if (cf && cf.ok && !cf.noop) {
-            await env.KV.put(`tts:${capDay}:${m}`, String(cf.used), { expirationTtl: 604800 });
-            await env.KV.put("tts:" + capDay, String(cf.total), { expirationTtl: 604800 });
-          }
+          try { await ttsCap(env, { op: "confirm", claimId: claim.claimId }, ttsStub); } catch (e) { console.log("tts confirm failed", String(e).slice(0, 160)); } // swallowed: the lease expires in <=60 s and a later confirm re-debits via the tombstone
         } else {
           try { await ttsCap(env, { op: "release", claimId: claim.claimId }, ttsStub); } catch (e) { console.log("tts release failed", String(e).slice(0, 160)); } // swallowed: the lease expires in <=60 s
         }
@@ -1105,8 +1126,8 @@ export default {
     if (p === "/dostats") { // #27: DO rows written today (self-counted) for the 70 % alert in kahwa-watchdog / publish-health
       const sc = await sdo(env, { op: "wc" }); let q = null; try { q = await goal(env, "/dostats"); } catch {}
       const total = (+sc.writes || 0) + (+(q && q.writes) || 0);
-      let ttsWrites = null; try { ttsWrites = (await ttsCap(env, { op: "wc" })).writes ?? null; } catch { ttsWrites = null; } // Q-048 CORR (research §3.4): fail-soft like sdo — a TTSCAP failure returns tts: null, never a 500
-      return J({ day: today(), sched: sc.writes ?? null, goalbot: q ? q.writes ?? null : null, tts: ttsWrites, total, limit: 100000, pct: Math.round(total / 1000) }); }
+      let ttsWrites = null, ttsLatency = null; try { const tr = await ttsCap(env, { op: "read" }); ttsWrites = tr.writes ?? null; ttsLatency = tr.latency ?? null; } catch {} // Q-048: fail-soft like sdo — a TTSCAP failure returns tts: null, never a 500; v2 also exposes confirm-latency stats
+      return J({ day: today(), sched: sc.writes ?? null, goalbot: q ? q.writes ?? null : null, tts: ttsWrites, tts_latency: ttsLatency, total, limit: 100000, pct: Math.round(total / 1000) }); }
     if (p === "/wdhb") { // dead-man: kahwa-watchdog heartbeat (its last run) for publish-health on GitHub
       let st = null; try { st = JSON.parse((await G(env).get("wd:state")) || "null"); } catch {}
       return J({ last: st && st.last ? st.last.at : null, hb: st ? st.hb || null : null }); }
