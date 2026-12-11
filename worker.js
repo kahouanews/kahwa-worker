@@ -217,6 +217,15 @@ function pageToCategory(page) { return page === "haya" ? "tech" : page; }
 // = smaller parse cost. Lower them first if CPU exceeds 10 ms.
 const MAX_FEED_BYTES = 96 * 1024;   // bytes read per feed, then stop
 const MAX_ITEMS_PER_FEED = 5;       // items parsed per feed
+// Haya supply widening (11 Dec 2026): the tech pool was truncated to
+// the top 5 items per feed BEFORE the gates ran, and Arabic tech
+// headlines die on those gates at a high rate (banned-country names
+// are endemic in Gulf-tech coverage, GN roundups, already-seen,
+// score/fact) — 5-deep pools starved empty while fresh passable
+// items sat at positions 6-20. Tech feeds parse 20 deep; scoring
+// 60 short items is trivial CPU next to one LLM call. News/sports
+// keep 5 (their feeds are recency-sorted wires, not relevance lists).
+const TECH_ITEMS_PER_FEED = 20;
 const FETCH_TIMEOUT_MS = 8000;      // per HTTP fetch (RSS / LLM / FB)
 const LLM_TIMEOUT_MS = 8000;
 const MAX_POST_CHARS = 600;         // Facebook text post ceiling (ours)
@@ -275,7 +284,19 @@ const FEEDS = {
     // 100/100 Arabic titles). No other page changes (news/sports
     // order untouched).
     { name: "AIT News", url: "https://aitnews.com/feed/", type: "rss" },
-    { name: "أخبار جوجل تكنولوجيا", url: "https://news.google.com/rss/search?q=%D8%AA%D9%83%D9%86%D9%88%D9%84%D9%88%D8%AC%D9%8A%D8%A7&hl=ar&gl=EG&ceid=EG:ar", type: "rss" },
+    // Supply widening (11 Dec 2026 Haya silence, radical fix): AIT's
+    // freshest item was 25h+ old live (10 Dec 09:56Z) and its top items
+    // named a banned country, so feed 1 alone is a single point of
+    // dryness. (1) The GN mirror query carried NO freshness operator —
+    // relevance ranking returned old/roundup items that the age/score
+    // gates then starved; it now carries when:12h (the breaking GN
+    // feeds already use when:24h) and the wider تقنية/ذكاء اصطناعي
+    // terms Haya actually posts. (2) A third Arabic tech feed
+    // (عالم التقنية, WordPress RSS like AIT, verified live 11 Dec:
+    // freshest item same-day 08:32Z) joins as corroboration/fallback —
+    // the FEEDS ceiling is 3 per category, so this fills it.
+    { name: "أخبار جوجل تكنولوجيا", url: "https://news.google.com/rss/search?q=when%3A12h+(%D8%AA%D9%83%D9%86%D9%88%D9%84%D9%88%D8%AC%D9%8A%D8%A7%20OR%20%D8%AA%D9%82%D9%86%D9%8A%D8%A9%20OR%20%22%D8%B0%D9%83%D8%A7%D8%A1%20%D8%A7%D8%B5%D8%B7%D9%86%D8%A7%D8%B9%D9%8A%22)&hl=ar&gl=EG&ceid=EG:ar", type: "rss" },
+    { name: "عالم التقنية", url: "https://www.tech-wd.com/wd/feed/", type: "rss" },
   ],
 };
 
@@ -12299,9 +12320,14 @@ const SLOT_REPORT_VERBS = ["يقول", "تقول", "قال", "اكد", "كشف",
 // the 25 threshold. "data leak" (not bare "leak") — bare "leak" would
 // match "leaked" in a feature title and inflate it. Single line: the
 // test-slot harness extracts this const by its first line.
-const SLOT_EVENT_NOUNS = ["محادثات", "مفاوضات", "هجوم", "انفجار", "اصابة", "قتلي", "اشتباكات", "قصف", "غارة", "زلزال", "مؤتمر", "انتخابات", "حكم", "عقوبات", "صواريخ", "attack", "explosion", "blast", "injured", "killed", "clashes", "strikes", "airstrike", "earthquake", "summit", "conference", "election", "verdict", "sanctions", "missiles", "talks", "negotiations", "hack", "hacked", "hacking", "hacker", "breach", "breached", "cyberattack", "cyber attack", "ransomware", "malware", "vulnerability", "data leak", "outage", "اختراق", "اخترق", "مخترق", "قرصنة", "تسريب", "تسرب", "ثغرة", "ثغرات", "هجوم سيبراني", "هجوم الكتروني", "برمجية خبيثة", "انقطاع"];
+const SLOT_EVENT_NOUNS = ["محادثات", "مفاوضات", "هجوم", "انفجار", "اصابة", "قتلي", "اشتباكات", "قصف", "غارة", "زلزال", "مؤتمر", "انتخابات", "حكم", "عقوبات", "صواريخ", "attack", "explosion", "blast", "injured", "killed", "clashes", "strikes", "airstrike", "earthquake", "summit", "conference", "election", "verdict", "sanctions", "missiles", "talks", "negotiations", "hack", "hacked", "hacking", "hacker", "breach", "breached", "cyberattack", "cyber attack", "ransomware", "malware", "vulnerability", "data leak", "outage", "اختراق", "اخترق", "مخترق", "قرصنة", "تسريب", "تسرب", "ثغرة", "ثغرات", "هجوم سيبراني", "هجوم الكتروني", "برمجية خبيثة", "انقطاع", "تعطل"];
 const SLOT_NEWS_ENTITIES = ["ايران", "سوريا", "لبنان", "اليمن", "السودان", "ليبيا", "العراق", "فلسطين", "اوكرانيا", "روسيا", "الامم المتحدة", "الناتو", "البنك المركزي", "Iran", "Syria", "Lebanon", "Yemen", "Sudan", "Libya", "Iraq", "Palestine", "Ukraine", "Russia", "United Nations", "NATO", "central bank"];
-const SLOT_TECH_VERBS = ["يطلق", "تطلق", "يطرح", "launches", "unveils", "releases", "rolls out", "debuts", "ships"];
+// Verb-form completion (11 Dec 2026 Haya supply): the list held
+// يطلق/تطلق but only يطرح — "سامسونج تطرح هاتفا بكاميرا 200" scored
+// 10 (digit only) live while the masculine form scored 30, and the
+// past tense أطلقت/طرحت (folded اطلقت) scored 0. Same event, same
+// signal, every gender/tense; English past forms likewise.
+const SLOT_TECH_VERBS = ["يطلق", "تطلق", "اطلق", "اطلقت", "يطرح", "تطرح", "طرحت", "launches", "launched", "unveils", "unveiled", "releases", "released", "rolls out", "debuts", "ships"];
 // Stopwords for hasNamedPerson: capitalized words that are competitions,
 // outlets, places or generic title words, not person names. (fix 2026-12-01,
 // w6w41, w46-F03: continents/countries/institutions counted as people, so a bare
@@ -12438,7 +12464,7 @@ async function searchKeenable(env, page) {
   try {
     const res = await fetch(KEENABLE_SEARCH_URL, { method: "POST",
       headers: { Authorization: "Bearer " + key, "Content-Type": "application/json", "User-Agent": "kahwa-worker/1.0" },
-      body: JSON.stringify({ query, mode: "realtime", max_results: 5 }),
+      body: JSON.stringify({ query, mode: "realtime", max_results: 10 }), // supply widening 11 Dec: same 1 call, deeper rescue pool
       signal: AbortSignal.timeout(10000) });
     if (res.status === 402) { log("search_keen_402", { page, reason: "allowance exhausted, leg stopped" }); return []; }
     if (!res.ok) { log("search_keen_fail", { page, status: res.status }); return []; }
@@ -12557,7 +12583,7 @@ async function searchSerper(env, page) {
   try {
     const res = await fetch(SERPER_NEWS_URL, { method: "POST",
       headers: { "X-API-KEY": key, "Content-Type": "application/json", "User-Agent": "kahwa-worker/1.0" },
-      body: JSON.stringify({ q: query, hl: "ar", num: 5 }),
+      body: JSON.stringify({ q: query, hl: "ar", num: 10 }), // supply widening 11 Dec: same 1 credit, deeper rescue pool
       signal: AbortSignal.timeout(10000) });
     if (res.status === 402 || res.status === 403) {
       // w47-F02: mark the leg dead (24 h TTL) so later empty slots skip it.
@@ -12570,7 +12596,7 @@ async function searchSerper(env, page) {
     log("search_serper_used", { page, query, count: results.length });
     return results
       .filter((r) => r && r.link && r.title)
-      .slice(0, 5)
+      .slice(0, 10)
       .map((r) => ({ title: String(r.title), link: String(r.link), guid: String(r.link),
         description: String(r.snippet || ""), pubDate: parseSerperDate(r.date),
         sourceName: "Serper بحث" }));
@@ -12662,11 +12688,14 @@ function mapYoucomResults(result) {
   // the only source with a precise page_age, so it keeps a reserved
   // share: up to 3 web + up to 2 news, then leftovers fill to 5.
   // Order stays web-first and the total cap stays 5.
+  // Supply widening (11 Dec 2026): same reserved-share shape, doubled
+  // — up to 6 web + up to 4 news, leftovers fill to 10, matching the
+  // count:10 request. One call, same daily cap accounting.
   const valid = (rs) => rs.filter((r) => r && r.url && r.title);
   const webItems = valid(web).map((r) => ({ ...r, _youcomKind: "web" }));
   const newsItems = valid(news).map((r) => ({ ...r, _youcomKind: "news" }));
-  const all = [...webItems.slice(0, 3), ...newsItems.slice(0, 2)];
-  for (const r of [...webItems.slice(3), ...newsItems.slice(2)]) { if (all.length >= 5) break; all.push(r); }
+  const all = [...webItems.slice(0, 6), ...newsItems.slice(0, 4)];
+  for (const r of [...webItems.slice(6), ...newsItems.slice(4)]) { if (all.length >= 10) break; all.push(r); }
   return all
     .map((r) => ({ title: String(r.title), link: String(r.url), guid: String(r.url),
       description: String(((r.contents && Array.isArray(r.contents.highlights) ? r.contents.highlights.join(" ") : "") || r.description || "")),
@@ -12695,7 +12724,7 @@ async function searchYoucom(env, page) {
     const res = await fetch(YOUCOM_MCP_URL, { method: "POST",
       headers: { "Content-Type": "application/json", "Accept": "application/json, text/event-stream", "User-Agent": "kahwa-worker/1.0" },
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call",
-        params: { name: "you-search", arguments: { query, count: 5, freshness: "day" } } }),
+        params: { name: "you-search", arguments: { query, count: 10, freshness: "day" } } }),
       signal: AbortSignal.timeout(10000) });
     if (!res.ok) { log("search_youcom_fail", { page, status: res.status }); return []; }
     const result = parseYoucomSSE(await res.text());
@@ -12803,7 +12832,7 @@ async function pickFreshItem(env, page, date, extraSeen = new Set(), extraMatche
   const pickStats = { feeds: [], rejected: {}, search: [] };
   const rej = (k) => { pickStats.rejected[k] = (pickStats.rejected[k] || 0) + 1; };
   for (let fi = 0; fi < feeds.length; fi++) {
-    const items = await fetchFeed(feeds[fi]);
+    const items = await fetchFeed(feeds[fi], category === "tech" ? TECH_ITEMS_PER_FEED : MAX_ITEMS_PER_FEED);
     {
       const ages = items.map((it) => Date.now() - Date.parse(it.pubDate || "")).filter((a) => Number.isFinite(a) && a >= 0);
       pickStats.feeds.push({ name: feeds[fi].name, items: items.length,
@@ -12819,7 +12848,19 @@ async function pickFreshItem(env, page, date, extraSeen = new Set(), extraMatche
         if (match) { match.corroborated = true; it.corroborated = true; }
       }
       if (candidates.length === 0) candidates = items.map((it) => ({ ...it, sourceName: feeds[fi].name }));
-      else fallbackCandidates.push(...items.map((it) => ({ ...it, sourceName: feeds[fi].name })));
+      else {
+        const mapped = items.map((it) => ({ ...it, sourceName: feeds[fi].name }));
+        // Supply widening (11 Dec 2026): corroboration (+10, often the
+        // margin over SLOT_MIN_SCORE) only ever matched fallback items
+        // against feed 1 — when feed 1 is the stale one (AIT 25h+),
+        // two fallback feeds carrying the SAME story earned nothing.
+        // Match fallback-vs-fallback across DIFFERENT sources too.
+        for (const it of mapped) {
+          const match = fallbackCandidates.find((c) => c.sourceName !== it.sourceName && tokenOverlap(c.title, it.title) >= 0.6);
+          if (match) { match.corroborated = true; it.corroborated = true; }
+        }
+        fallbackCandidates.push(...mapped);
+      }
     }
     if (candidates.length > 0 && fi === 0) {
       // Feed 1 gave candidates; still fetch the later feeds once to corroborate.
@@ -21278,8 +21319,13 @@ export default {
           return Response.json({ ok: false, error: "slot-state KV read failed" }, { status: 503 });
         }
       }
-      if (!state) return Response.json({ slot: p.slot, date: p.date, page: p.page, status: "missing", leg: null, post_id: null, story_hash: null, phase: null, owner_token: null, lease_expires_at_ms: null, now_ms: nowMs, updated_utc: null, post_enabled: postEnabled, var_state: postVarState, varAbsent: postVarState === "absent", do_bound: doBound });
-      return Response.json({ slot: p.slot, date: p.date, page: p.page, status: state.status, leg: state.leg || null, post_id: state.post_id || null, story_hash: state.story_hash || null, phase: state.phase || null, owner_token: state.owner_token || null, lease_expires_at_ms: slotLeaseExpiresAtMs(state), now_ms: nowMs, updated_utc: state.updated_utc || null, post_enabled: postEnabled, var_state: postVarState, varAbsent: postVarState === "absent", do_bound: doBound });
+      // Slot-empty observability follow-up (11 Dec 2026): the empty
+      // record carries pick_reason/pick_stats/empty_streak (#409) but
+      // this auth'd read never exposed them, so the cause stayed
+      // unreadable without KV access. Surface them (null when the
+      // record has none) on both answers.
+      if (!state) return Response.json({ slot: p.slot, date: p.date, page: p.page, status: "missing", leg: null, post_id: null, story_hash: null, phase: null, owner_token: null, lease_expires_at_ms: null, now_ms: nowMs, updated_utc: null, post_enabled: postEnabled, var_state: postVarState, varAbsent: postVarState === "absent", do_bound: doBound, pick_reason: null, pick_stats: null, empty_streak: null });
+      return Response.json({ slot: p.slot, date: p.date, page: p.page, status: state.status, leg: state.leg || null, post_id: state.post_id || null, story_hash: state.story_hash || null, phase: state.phase || null, owner_token: state.owner_token || null, lease_expires_at_ms: slotLeaseExpiresAtMs(state), now_ms: nowMs, updated_utc: state.updated_utc || null, post_enabled: postEnabled, var_state: postVarState, varAbsent: postVarState === "absent", do_bound: doBound, pick_reason: state.pick_reason || null, pick_stats: state.pick_stats || null, empty_streak: state.empty_streak ?? null });
     }
 
     // --- GET /debug/feed-has-story: read-only W3-F07 probe ---

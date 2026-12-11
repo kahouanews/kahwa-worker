@@ -69,13 +69,13 @@ check("mapped description falls back to description field",
   MAPPED[1].description === "" && MAPPED[2].description === "وصف ثالث");
 check("mapYoucomResults returns [] on null/garbage result",
   mapYoucomResults(null).length === 0 && mapYoucomResults({}).length === 0);
-check("mapYoucomResults drops items without url/title and caps at 5",
+check("mapYoucomResults drops items without url/title and caps at 10 (supply widening 11 Dec 2026)",
   (() => {
     const big = { content: [{ type: "text", text: JSON.stringify({ results: { web: [
       { url: "", title: "no url" }, { url: "https://x/1", title: "" },
-      ...Array.from({ length: 7 }, (_, i) => ({ url: "https://x/" + i, title: "t" + i, page_age: "2026-11-23T14:00:00" })),
+      ...Array.from({ length: 12 }, (_, i) => ({ url: "https://x/" + i, title: "t" + i, page_age: "2026-11-23T14:00:00" })),
     ] } }) }] };
-    return mapYoucomResults(big).length === 5;
+    return mapYoucomResults(big).length === 10;
   })());
 
 // ---------- (3) searchYoucom with a stubbed fetch ----------
