@@ -17,7 +17,7 @@ function check(name, cond, detail = "") {
   else { fail++; console.log("FAIL " + name + " " + detail); }
 }
 
-const SHIPPED_BUILD_TIME = "1796729323500"; // 6th build, shipped constants
+const SHIPPED_BUILD_TIME = "1796973834646"; // shipped constants, rotated 11 Dec 2026
 const APP_JS = `foo:"production:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",buildTime:"1796800000000",x=\`\${JSON.stringify(n)}${"b".repeat(64)}\``;
 
 function resp(status, body, headers = {}) {
@@ -53,7 +53,7 @@ async function captureLogs(fn) {
   check("success path: exactly one log line", events.length === 1, JSON.stringify(events));
   const e = events[0] || {};
   check("success path: event is fotmob_rederive_ok", e.event === "fotmob_rederive_ok", JSON.stringify(e));
-  check("success path: oldBuildTime is the shipped 6th build", e.oldBuildTime === SHIPPED_BUILD_TIME, JSON.stringify(e));
+  check("success path: oldBuildTime is the shipped build", e.oldBuildTime === SHIPPED_BUILD_TIME, JSON.stringify(e));
   check("success path: newBuildTime is the re-derived build", e.newBuildTime === "1796800000000", JSON.stringify(e));
   check("success path: ageMs is a positive number", typeof e.ageMs === "number" && e.ageMs > 0, JSON.stringify(e));
 }
@@ -68,7 +68,7 @@ async function failCase(name, fetchFn, stage) {
   const e = events[0] || {};
   check(`${name}: event is fotmob_rederive_fail`, e.event === "fotmob_rederive_fail", JSON.stringify(e));
   check(`${name}: stage is ${stage}`, e.stage === stage, JSON.stringify(e));
-  check(`${name}: oldBuildTime is the shipped 6th build`, e.oldBuildTime === SHIPPED_BUILD_TIME, JSON.stringify(e));
+  check(`${name}: oldBuildTime is the shipped build`, e.oldBuildTime === SHIPPED_BUILD_TIME, JSON.stringify(e));
   check(`${name}: ageMs is a positive number`, typeof e.ageMs === "number" && e.ageMs > 0, JSON.stringify(e));
 }
 await failCase("homepage 500", async (url) => {
