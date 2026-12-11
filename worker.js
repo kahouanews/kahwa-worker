@@ -12796,8 +12796,19 @@ async function pickFreshItem(env, page, date, extraSeen = new Set(), extraMatche
   // success returns; the pick itself is in the pool too (its own
   // pubDate never counts as newer than itself).
   let searchPool = [];
+  // Slot-empty observability (11 Dec 2026 Haya silence): why the pick
+  // came back empty — per-feed supply, rejection counts by gate, and
+  // search-leg outcomes. Returned on every path; runSlot records it
+  // on the empty slot record so a dry slot is never silent again.
+  const pickStats = { feeds: [], rejected: {}, search: [] };
+  const rej = (k) => { pickStats.rejected[k] = (pickStats.rejected[k] || 0) + 1; };
   for (let fi = 0; fi < feeds.length; fi++) {
     const items = await fetchFeed(feeds[fi]);
+    {
+      const ages = items.map((it) => Date.now() - Date.parse(it.pubDate || "")).filter((a) => Number.isFinite(a) && a >= 0);
+      pickStats.feeds.push({ name: feeds[fi].name, items: items.length,
+        freshest_age_min: ages.length ? Math.round(Math.min(...ages) / 60000) : null });
+    }
     if (items.length === 0) continue;
     if (fi === 0) {
       candidates = items.map((it) => ({ ...it, sourceName: feeds[fi].name }));
@@ -12828,7 +12839,7 @@ async function pickFreshItem(env, page, date, extraSeen = new Set(), extraMatche
   try {
     seenRaw = await env.KAHWA_STATE.get(seenKey(date));
   } catch {
-    return { picked: null, reason: "seen-kv-unavailable", seen: new Set(), feedsChecked: feeds.length };
+    return { picked: null, reason: "seen-kv-unavailable", seen: new Set(), feedsChecked: feeds.length, pickStats };
   }
   // F-WAVE F-7 (27 Nov 2026) + w48-F01 fix (wave 6 w6w43): the parse
   // must fail CLOSED too. A corrupt day-key parsed as an empty set
@@ -12842,7 +12853,7 @@ async function pickFreshItem(env, page, date, extraSeen = new Set(), extraMatche
     if (!Array.isArray(parsed)) throw new TypeError("seen payload is not an array");
     seen = new Set(parsed);
   } catch {
-    return { picked: null, reason: "seen-corrupt", seen: new Set(), feedsChecked: feeds.length };
+    return { picked: null, reason: "seen-corrupt", seen: new Set(), feedsChecked: feeds.length, pickStats };
   }
   const nowMs = Date.now();
   // MATCH-DEDUP registry (2026-11-23): team pairs posted in the last
@@ -12877,7 +12888,7 @@ async function pickFreshItem(env, page, date, extraSeen = new Set(), extraMatche
   try {
     storyEvents = await readStoryEventsForPick(env, page, date, nowMs);
   } catch {
-    return { picked: null, reason: "story-events-unavailable", seen, feedsChecked: feeds.length };
+    return { picked: null, reason: "story-events-unavailable", seen, feedsChecked: feeds.length, pickStats };
   }
   // Guardian option (e) (Momo's approval 2026-11-22 19:31 CET):
   // upgrade Guardian items whose feed photo is under the 800 px gate
@@ -12911,20 +12922,20 @@ async function pickFreshItem(env, page, date, extraSeen = new Set(), extraMatche
       .sort((a, b) => (b.slotScore - a.slotScore) || ((b.corroborated ? 1 : 0) - (a.corroborated ? 1 : 0))), nowMs);
     for (const it of ordered) {
       const hash = fnv1a((it.guid || it.link || it.title).trim());
-      if (seen.has(hash) || extraSeen.has(hash)) continue;    // already posted today
-      if (containsBanned(it.title + " " + it.description)) continue; // HANDOVER §3
+      if (seen.has(hash) || extraSeen.has(hash)) { rej("seen"); continue; } // already posted today
+      if (containsBanned(it.title + " " + it.description)) { rej("banned"); continue; } // HANDOVER §3
       // Tech roundup filter (re-anchor 2026-11-22, option A): the GN
       // mirror returns multi-story digests ("العالم هذا الصباح.. story
       // .. story .. story") — one item, three stories, no single story
       // to write from. Two or more ".." separators = a roundup, never
       // a single-story headline (AIT: 0/10, GN: 2/100). Skip it so a
       // digest can never post on Haya; the search legs rescue the slot.
-      if (category === "tech" && (it.title || "").split("..").length > 2) continue;
-      if (category === "sports" && isNonSoccerSports(it.title + " " + it.description)) continue; // soccer-only (fix 2026-11-20)
+      if (category === "tech" && (it.title || "").split("..").length > 2) { rej("roundup"); continue; }
+      if (category === "sports" && isNonSoccerSports(it.title + " " + it.description)) { rej("non_soccer"); continue; } // soccer-only (fix 2026-11-20)
       const ageMs = nowMs - Date.parse(it.pubDate || "");
-      if (!it.pubDate || Number.isNaN(ageMs) || ageMs < 0 || ageMs > SLOT_MAX_AGE_MIN * 60000) continue; // stale or undated
-      if (it.slotScore < SLOT_MIN_SCORE) continue; // not news, not fresh enough
-      if (!hasConcreteFact(it)) continue; // no fact to write from
+      if (!it.pubDate || Number.isNaN(ageMs) || ageMs < 0 || ageMs > SLOT_MAX_AGE_MIN * 60000) { rej("age"); continue; } // stale or undated
+      if (it.slotScore < SLOT_MIN_SCORE) { rej("score"); continue; } // not news, not fresh enough
+      if (!hasConcreteFact(it)) { rej("fact"); continue; } // no fact to write from
       // MATCH-DEDUP pick-time (2026-11-23): a different article about
       // a match already posted in the last 72 h is a duplicate even
       // though its hash is new (Leeds–Chelsea, 21 Nov). Only match
@@ -12942,11 +12953,11 @@ async function pickFreshItem(env, page, date, extraSeen = new Set(), extraMatche
       if (mk) {
         it.matchKey = mk;
         const dupKey = (mkEn && postedMatchKeys.has(mkEn)) ? mkEn : (mkAr && postedMatchKeys.has(mkAr)) ? mkAr : null;
-        if (dupKey) { log("slot_skip_match_dup", { page, date, key: dupKey, title: (it.title || "").slice(0, 80) }); log("registry:duplicate_blocked", { page, date, site: "pick", key: dupKey, title: (it.title || "").slice(0, 80) }); continue; }
+        if (dupKey) { log("slot_skip_match_dup", { page, date, key: dupKey, title: (it.title || "").slice(0, 80) }); log("registry:duplicate_blocked", { page, date, site: "pick", key: dupKey, title: (it.title || "").slice(0, 80) }); rej("match_dup"); continue; }
         // W4-F5: with an unreadable registry EVERY match-keyed
         // candidate is refused (the registry is "everything
         // posted"); non-match candidates still pass below.
-        if (registryUnknown) { registryBlocked++; continue; }
+        if (registryUnknown) { registryBlocked++; rej("registry_unknown"); continue; }
       }
       // SHARED STORY-EVENT DEDUPE (fix 2026-11-26, FIFA 26 Nov): a
       // story already posted on THIS page — by a slot, a breaking
@@ -12965,7 +12976,7 @@ async function pickFreshItem(env, page, date, extraSeen = new Set(), extraMatche
       if (!mk) {
         const sid = extractStoryIdentity(it.title, it.description);
         if (sid) it.storyIdentity = sid;
-        if (storyEventMatches(sid, it.title, storyEvents, nowMs)) { log("slot_skip_story_dup", { page, date, identity: sid || null, title: (it.title || "").slice(0, 80) }); continue; }
+        if (storyEventMatches(sid, it.title, storyEvents, nowMs)) { log("slot_skip_story_dup", { page, date, identity: sid || null, title: (it.title || "").slice(0, 80) }); rej("story_dup"); continue; }
       }
       // Photo filter (fix 2026-11-20, slot-quality, revision before PR):
       // the size gate must ALSO run here, not only in postPickedItem —
@@ -12976,8 +12987,8 @@ async function pickFreshItem(env, page, date, extraSeen = new Set(), extraMatche
       // TEXT_ONLY (owner 2026-11-20): when on, the filter is skipped —
       // an imageless item may win the pick and posts as text.
       if (!isTextOnly(env)) {
-        if (!it.image) continue; // slot needs a photo (postPickedItem refuses text-only)
-        if (!(it.imageWidth >= 800 && it.imageHeight >= 450)) continue; // photo too small
+        if (!it.image) { rej("photo_missing"); continue; } // slot needs a photo (postPickedItem refuses text-only)
+        if (!(it.imageWidth >= 800 && it.imageHeight >= 450)) { rej("photo_small"); continue; } // photo too small
       }
       return { ...it, hash, corroborated: !!it.corroborated };
     }
@@ -12993,7 +13004,7 @@ async function pickFreshItem(env, page, date, extraSeen = new Set(), extraMatche
   // TEXT_ONLY its imageless items may post as text, and when photos
   // return the photo gate above blocks them again automatically.
   const picked = selectFrom(candidates) || (fallbackCandidates.length > 0 ? selectFrom(fallbackCandidates) : null);
-  if (picked) return { picked, seen, feedsChecked: feeds.length, allCandidates: dedupCandidatePool([...candidates, ...fallbackCandidates, ...searchPool]) };
+  if (picked) return { picked, seen, feedsChecked: feeds.length, pickStats, allCandidates: dedupCandidatePool([...candidates, ...fallbackCandidates, ...searchPool]) };
   // Search fallback (Keenable, 2026-11-22): the feeds yielded no pick —
   // one realtime search, same gates, never overrides a feed pick. A
   // search failure (or a 402) returns [] and the slot stays empty,
@@ -13003,7 +13014,8 @@ async function pickFreshItem(env, page, date, extraSeen = new Set(), extraMatche
   try {
     const searchItems = await searchKeenable(env, page);
     if (searchItems.length > 0) { searchPool.push(...searchItems); searchPicked = selectFrom(searchItems); }
-  } catch { /* the search leg never fails the slot */ }
+    pickStats.search.push({ leg: "keenable", attempted: true, items: searchItems.length, picked: !!searchPicked });
+  } catch { pickStats.search.push({ leg: "keenable", attempted: true, items: 0, picked: false, error: true }); /* the search leg never fails the slot */ }
   // Search fallback 2 (Serper, 2026-11-22): only when the feeds AND
   // Keenable yielded no pick — one Serper news search, same gates,
   // never overrides a feed or Keenable pick. A search failure (or a
@@ -13016,7 +13028,8 @@ async function pickFreshItem(env, page, date, extraSeen = new Set(), extraMatche
         searchPicked = selectFrom(serperItems);
         viaSerper = !!searchPicked;
       }
-    } catch { /* the search leg never fails the slot */ }
+      pickStats.search.push({ leg: "serper", attempted: true, items: serperItems.length, picked: !!searchPicked });
+    } catch { pickStats.search.push({ leg: "serper", attempted: true, items: 0, picked: false, error: true }); /* the search leg never fails the slot */ }
   }
   // Search fallback 3 (you.com, 2026-11-23): only when the feeds AND
   // Keenable AND Serper yielded no pick — one keyless MCP search,
@@ -13032,9 +13045,11 @@ async function pickFreshItem(env, page, date, extraSeen = new Set(), extraMatche
         searchPicked = selectFrom(youcomItems);
         viaYoucom = !!searchPicked;
       }
-    } catch { /* the search leg never fails the slot */ }
+      pickStats.search.push({ leg: "youcom", attempted: true, items: youcomItems.length, picked: !!searchPicked });
+    } catch { pickStats.search.push({ leg: "youcom", attempted: true, items: 0, picked: false, error: true }); /* the search leg never fails the slot */ }
   }
-  if (searchPicked) return { picked: searchPicked, seen, feedsChecked: feeds.length, viaSearch: true, viaSerper, viaYoucom, allCandidates: dedupCandidatePool([...candidates, ...fallbackCandidates, ...searchPool]) };
+  for (const leg of ["keenable", "serper", "youcom"]) if (!pickStats.search.some((x) => x.leg === leg)) pickStats.search.push({ leg, attempted: false, items: 0, picked: false });
+  if (searchPicked) return { picked: searchPicked, seen, feedsChecked: feeds.length, viaSearch: true, viaSerper, viaYoucom, pickStats, allCandidates: dedupCandidatePool([...candidates, ...fallbackCandidates, ...searchPool]) };
   // W4-F5: no pick, and at least one match-keyed candidate was
   // refused only because the registry is unreadable — hold the slot
   // with the registry reason (the T+90 sweep retries next tick). A
@@ -13042,9 +13057,9 @@ async function pickFreshItem(env, page, date, extraSeen = new Set(), extraMatche
   // "no fresh news item" reason.
   if (registryBlocked > 0) {
     log("registry:hold", { page, date, site: "pick", reason: reg.meta.reason, key: postedMatchesKey(page), entries: "unknown", blocked: registryBlocked, lkg: reg.meta.lkg || false });
-    return { picked: null, reason: "match_registry_" + reg.state, seen, feedsChecked: feeds.length };
+    return { picked: null, reason: "match_registry_" + reg.state, seen, feedsChecked: feeds.length, pickStats };
   }
-  return { picked: null, reason: "no fresh news item", seen, feedsChecked: feeds.length };
+  return { picked: null, reason: "no fresh news item", seen, feedsChecked: feeds.length, pickStats };
 }
 
 // --- Haya HC pinger (Hermes T2, radical-2 2026-11-19) ---
@@ -14214,21 +14229,52 @@ async function runSlot(env, page, slot, attempt, dateOverride) {
 
   // 4+5. Pick the next fresh, clean story (shared core — see
   // pickFreshItem above; the burst leg uses the same function).
-  const { picked, reason: pickReason, seen, feedsChecked, allCandidates } = await pickFreshItem(env, page, date);
+  const { picked, reason: pickReason, seen, feedsChecked, allCandidates, pickStats } = await pickFreshItem(env, page, date);
   if (!picked) {
-    // KV REDUCTION (2026-11-26, R2): no `empty` record write.
-    // status "empty" is in no skip list (runSlot dedups only on
-    // done / fresh claimed / failed>=2 / dry-run-done-while-off),
-    // /health treats missing the same as empty, the sweep recovers
-    // missing slots the same as empty ones, and the `attempts`
-    // increment was unused (the failed-twice cap needs "failed").
-    // The log stays — the empty slot is still visible in logs.
-    log("slot_empty", { ...base, attempts, feedsChecked, pickReason: pickReason || null });
+    // Slot-empty observability (11 Dec 2026 Haya silence, reversing
+    // KV REDUCTION R2 for this record only): slots 1+9 came back
+    // empty on dry supply and left NO record, so nothing — sweep,
+    // /slot-state, reconciler, dead-man — could see the failure for
+    // 13h+. An `empty` record is in no skip list (runSlot dedups
+    // only on done / fresh claimed / failed>=2 / dry-run-done), the
+    // sweep recovers it like a missing slot, and it now carries
+    // pick_reason + pick_stats (per-feed supply, rejection counts,
+    // search legs) so the cause is readable after the fact.
+    // Consecutive-empty streak per page (same-slot retries do not
+    // inflate it; a successful pick resets it) alerts at >= 2 —
+    // same log+KV-flag surface as the sweep null escalation.
+    const slotId = date + ":" + slot;
+    let streak = 1;
+    try {
+      const prev = await env.KAHWA_STATE.get("slot_empty_streak:" + page, "json").catch(() => null);
+      if (prev && typeof prev.n === "number" && now - (prev.at || 0) < 36 * 3600e3) {
+        streak = prev.last === slotId ? prev.n : prev.n + 1;
+      }
+      await env.KAHWA_STATE.put("slot_empty_streak:" + page,
+        JSON.stringify({ n: streak, last: slotId, at: now }), { expirationTtl: KV_TTL_SLOT_S });
+    } catch { /* streak is observability; the empty verdict stands */ }
+    try {
+      await env.KAHWA_STATE.put(slotKey(page, date, slot), JSON.stringify({
+        status: "empty", page, date, slot, attempts,
+        pick_reason: pickReason || null, pick_stats: pickStats || null,
+        empty_streak: streak, updated_utc: now,
+      }), { expirationTtl: KV_TTL_SLOT_S });
+    } catch {
+      log("slot_empty_record_failed", { ...base, attempts });
+    }
+    log("slot_empty", { ...base, attempts, feedsChecked, pickReason: pickReason || null, pickStats: pickStats || null, emptyStreak: streak });
+    if (streak >= 2) {
+      log("slot_empty_consecutive", { ...base, streak, pickReason: pickReason || null, pickStats: pickStats || null });
+    }
     // W4-F5: a registry hold surfaces as the slot reason (the T+90
     // sweep retries it); every other empty pick keeps the old reason.
     if (typeof pickReason === "string" && pickReason.startsWith("match_registry_")) return { ok: false, reason: pickReason };
     return { ok: false, reason: "no fresh clean item" };
   }
+  // A successful pick ends any consecutive-empty streak for the page.
+  try {
+    if (typeof env.KAHWA_STATE.delete === "function") await env.KAHWA_STATE.delete("slot_empty_streak:" + page);
+  } catch { /* best effort */ }
 
   // 6–8. Build the text and publish it (or dry-run it) — shared core.
   // Audit E6 (27 Nov 2026): the pick pool rides along so the

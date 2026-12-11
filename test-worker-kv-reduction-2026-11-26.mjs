@@ -184,20 +184,26 @@ installStub();
     JSON.stringify(putKeys(env.KAHWA_STATE)));
 }
 
-// ---------- (b) empty slot: ONE put (the youcom-day claim) ----------
+// ---------- (b) empty slot: youcom claim + empty record + streak ----------
 // Live runSlot claims the Youcom attempt UP FRONT (budgetClaim,
-// worker.js:11783-11795, key = YOUCOM_DAY_KEY + utcDayKey() = today's
-// UTC date) even when the slot finds nothing — so an empty slot
-// writes exactly one put, the youcom-day claim, and no `empty` record.
+// key = YOUCOM_DAY_KEY + utcDayKey() = today's UTC date) even when
+// the slot finds nothing. Slot-empty observability (11 Dec 2026 Haya
+// silence) reverses R2 for this record: an empty slot now also
+// writes its `empty` slot record (pick_reason + pick_stats) and the
+// per-page consecutive-empty streak — 3 puts total, still far inside
+// the KV write budget (empty slots are the exception, not the norm).
 {
   stubCfg = { feeds: "empty", llm: "slot", graph: "ok" };
   const env = makeEnv();
   const r = await runSlot(env, "haya", 9, "cron", "2026-11-26");
   check("b empty slot: returns no fresh clean item", r.ok === false && r.reason === "no fresh clean item", JSON.stringify(r));
   const utcToday = new Date().toISOString().slice(0, 10);
-  check("b empty slot: exactly one put, the youcom-day claim (no `empty` record)",
-    JSON.stringify(putKeys(env.KAHWA_STATE)) === JSON.stringify(["kahwa:youcom-day:" + utcToday]),
+  check("b empty slot: youcom-day claim + streak + empty record (3 puts)",
+    JSON.stringify(putKeys(env.KAHWA_STATE)) === JSON.stringify(["kahwa:youcom-day:" + utcToday, "slot_empty_streak:haya", "slot:haya:2026-11-26:9"]),
     JSON.stringify(putKeys(env.KAHWA_STATE)));
+  const rec = JSON.parse(env.KAHWA_STATE.store.get("slot:haya:2026-11-26:9") || "null");
+  check("b empty slot: record status empty with pick stats",
+    rec?.status === "empty" && Array.isArray(rec?.pick_stats?.feeds), JSON.stringify(rec));
 }
 
 // ---------- (c) successful slot: exactly claim + seen + done (3 puts) ----------
