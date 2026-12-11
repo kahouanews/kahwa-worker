@@ -1,0 +1,67 @@
+name: tests
+
+# Q-071 G5: wire every node test suite in kahwa-worker.
+# Dispatch-only for now (private-repo Actions minutes exhausted; PR/push
+# triggers are phase 2 after one green dispatch + minutes proof).
+# Plain `node <file>` per file: exit code is the verdict. No package.json,
+# no installs — every import is a Node builtin or a relative path.
+# Source-override env vars (WORKER_SRC/GW_SRC/GHRELAY_SRC/GBW_SRC) stay unset.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Run all node test files (P4, 240s per file)
+        shell: bash
+        run: |
+          set -uo pipefail
+          mapfile -t FILES < <(printf '%s\n' test*.mjs tests/test*.mjs | sort)
+          COUNT=${#FILES[@]}
+          echo "test files: $COUNT"
+          # Floor: a broken glob must never pass vacuously.
+          if [ "$COUNT" -lt 230 ]; then
+            echo "::error::only $COUNT test files found, floor is 230"
+            exit 1
+          fi
+          RESULTS="$(mktemp -d)"
+          export RESULTS
+          run_one() {
+            f="$1"
+            log="$RESULTS/$(echo "$f" | tr '/' '_').log"
+            if [ "$f" = "test_worker_legs.mjs" ]; then
+              timeout 240 node "$f" ./worker.js >"$log" 2>&1
+            else
+              timeout 240 node "$f" >"$log" 2>&1
+            fi
+            rc=$?
+            if [ $rc -eq 0 ]; then
+              echo "PASS $f"
+            else
+              echo "FAIL $f (exit $rc)"
+              echo "$f" >> "$RESULTS/failures.txt"
+            fi
+          }
+          export -f run_one
+          printf '%s\n' "${FILES[@]}" | xargs -P4 -I{} bash -c 'run_one "$@"' _ {}
+          echo "---- summary ----"
+          if [ -s "$RESULTS/failures.txt" ]; then
+            echo "failing files:"
+            sort "$RESULTS/failures.txt"
+            for f in $(sort "$RESULTS/failures.txt"); do
+              echo "==== $f (last 40 lines) ===="
+              tail -40 "$RESULTS/$(echo "$f" | tr '/' '_').log"
+            done
+            exit 1
+          fi
+          echo "all $COUNT test files passed"
