@@ -283,8 +283,7 @@ const FEEDS = {
     // Both feeds verified live 22 Nov (AIT 200, GN 200, 10/10 and
     // 100/100 Arabic titles). No other page changes (news/sports
     // order untouched).
-    { name: "AIT News", url: "https://aitnews.com/feed/", type: "rss" },
-    // Supply widening (11 Dec 2026 Haya silence, radical fix): AIT's
+        // Supply widening (11 Dec 2026 Haya silence, radical fix): AIT's
     // freshest item was 25h+ old live (10 Dec 09:56Z) and its top items
     // named a banned country, so feed 1 alone is a single point of
     // dryness. (1) The GN mirror query carried NO freshness operator —
@@ -295,8 +294,14 @@ const FEEDS = {
     // (عالم التقنية, WordPress RSS like AIT, verified live 11 Dec:
     // freshest item same-day 08:32Z) joins as corroboration/fallback —
     // the FEEDS ceiling is 3 per category, so this fills it.
-    { name: "أخبار جوجل تكنولوجيا", url: "https://news.google.com/rss/search?q=when%3A12h+(%D8%AA%D9%83%D9%86%D9%88%D9%84%D9%88%D8%AC%D9%8A%D8%A7%20OR%20%D8%AA%D9%82%D9%86%D9%8A%D8%A9%20OR%20%22%D8%B0%D9%83%D8%A7%D8%A1%20%D8%A7%D8%B5%D8%B7%D9%86%D8%A7%D8%B9%D9%8A%22)&hl=ar&gl=EG&ceid=EG:ar", type: "rss" },
+    { name: "عرب هاردوير", url: "https://arabhardware.net/feed", type: "rss" },
+    { name: "أخبار جوجل تكنولوجيا", url: "https://news.google.com/rss/search?q=when%3A6h+(%D8%AA%D9%83%D9%86%D9%88%D9%84%D9%88%D8%AC%D9%8A%D8%A7%20OR%20%D8%AA%D9%82%D9%86%D9%8A%D8%A9%20OR%20%22%D8%B0%D9%83%D8%A7%D8%A1%20%D8%A7%D8%B5%D8%B7%D9%86%D8%A7%D8%B9%D9%8A%22)&hl=ar&gl=EG&ceid=EG:ar", type: "rss" },
     { name: "عالم التقنية", url: "https://www.tech-wd.com/wd/feed/", type: "rss" },
+    // Widening-2 (11 Dec, Momo go-ahead): Arab Hardware verified live
+    // (freshest 09:20Z same day, 3/5 pass gates) becomes feed 1; AIT
+    // demoted to last (25h stale); GN tightened when:12h -> when:6h
+    // (63/99 fresh live). Feed-1 primary, rest fallback/corroboration.
+    { name: "AIT News", url: "https://aitnews.com/feed/", type: "rss" },
   ],
 };
 
@@ -12327,7 +12332,7 @@ const SLOT_NEWS_ENTITIES = ["ايران", "سوريا", "لبنان", "اليم�
 // 10 (digit only) live while the masculine form scored 30, and the
 // past tense أطلقت/طرحت (folded اطلقت) scored 0. Same event, same
 // signal, every gender/tense; English past forms likewise.
-const SLOT_TECH_VERBS = ["يطلق", "تطلق", "اطلق", "اطلقت", "يطرح", "تطرح", "طرحت", "launches", "launched", "unveils", "unveiled", "releases", "released", "rolls out", "debuts", "ships"];
+const SLOT_TECH_VERBS = ["يطلق", "تطلق", "اطلق", "اطلقت", "يطرح", "تطرح", "طرحت", "تكشف", "يكشف", "كشفت", "تحذر", "يحذر", "حذرت", "تبرم", "يبرم", "أبرمت", "تحديث", "ميزة جديدة", "launches", "launched", "unveils", "unveiled", "releases", "released", "rolls out", "debuts", "ships"];
 // Stopwords for hasNamedPerson: capitalized words that are competitions,
 // outlets, places or generic title words, not person names. (fix 2026-12-01,
 // w6w41, w46-F03: continents/countries/institutions counted as people, so a bare
@@ -12456,15 +12461,18 @@ const KEENABLE_QUERIES = {
   sports: "آخر أخبار كرة القدم",
   tech: "آخر أخبار التكنولوجيا",
 };
+// Widening-2: rotating tech queries (hour-bucketed) so consecutive
+// empty slots do not repeat the same rescue search; 20 results/call.
+const KEENABLE_TECH_ROTATION = ["آخر أخبار التكنولوجيا", "أخبار الذكاء الاصطناعي اليوم", "إطلاق هواتف وتحديثات جديدة", "أخبار شركات التقنية الكبرى"];
 async function searchKeenable(env, page) {
   const key = env.KEENABLE_API_KEY || "";
   if (!key) { log("search_keen_skip", { page, reason: "no key" }); return []; }
   const category = pageToCategory(page);
-  const query = KEENABLE_QUERIES[category] || KEENABLE_QUERIES.news;
+  const query = category === "tech" ? KEENABLE_TECH_ROTATION[Math.floor(Date.now() / 3600000) % KEENABLE_TECH_ROTATION.length] : (KEENABLE_QUERIES[category] || KEENABLE_QUERIES.news);
   try {
     const res = await fetch(KEENABLE_SEARCH_URL, { method: "POST",
       headers: { Authorization: "Bearer " + key, "Content-Type": "application/json", "User-Agent": "kahwa-worker/1.0" },
-      body: JSON.stringify({ query, mode: "realtime", max_results: 10 }), // supply widening 11 Dec: same 1 call, deeper rescue pool
+      body: JSON.stringify({ query, mode: "realtime", max_results: 20 }), // widening-2 11 Dec: same 1 call, 20-deep rescue pool
       signal: AbortSignal.timeout(10000) });
     if (res.status === 402) { log("search_keen_402", { page, reason: "allowance exhausted, leg stopped" }); return []; }
     if (!res.ok) { log("search_keen_fail", { page, status: res.status }); return []; }
@@ -12579,7 +12587,7 @@ async function searchSerper(env, page) {
     } catch { /* best-effort; proceed */ }
   }
   const category = pageToCategory(page);
-  const query = KEENABLE_QUERIES[category] || KEENABLE_QUERIES.news;
+  const query = category === "tech" ? KEENABLE_TECH_ROTATION[(Math.floor(Date.now() / 3600000) + 1) % KEENABLE_TECH_ROTATION.length] : (KEENABLE_QUERIES[category] || KEENABLE_QUERIES.news);
   try {
     const res = await fetch(SERPER_NEWS_URL, { method: "POST",
       headers: { "X-API-KEY": key, "Content-Type": "application/json", "User-Agent": "kahwa-worker/1.0" },
@@ -12704,7 +12712,7 @@ function mapYoucomResults(result) {
 }
 async function searchYoucom(env, page) {
   const category = pageToCategory(page);
-  const query = KEENABLE_QUERIES[category] || KEENABLE_QUERIES.news;
+  const query = category === "tech" ? KEENABLE_TECH_ROTATION[(Math.floor(Date.now() / 3600000) + 2) % KEENABLE_TECH_ROTATION.length] : (KEENABLE_QUERIES[category] || KEENABLE_QUERIES.news);
   const key = YOUCOM_DAY_KEY + utcDayKey();
   try {
     const youN = await budgetRead(env, key);
